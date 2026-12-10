@@ -36,6 +36,9 @@ import {
   typeTimezone,
   typeToString,
 } from '../types'
+import { CONSTANTS_FUNCTIONS } from './fns/constants'
+import { CONVERT_FUNCTIONS } from './fns/convert'
+import { HASH_FUNCTIONS } from './fns/hash'
 import { floatText, valueText } from './text'
 import { civil, compareValues, DAY, parseDate, parseDateTime, toEpochSeconds, toNumber, truthy, tzOffset } from './values'
 
@@ -482,6 +485,10 @@ function _sqlLiteralText(v: unknown, t: CHType, tz: string): string {
 }
 
 export const FUNCTIONS: Record<string, ScalarDef> = {
+  // Families in their own modules; definitions below take precedence.
+  ...CONSTANTS_FUNCTIONS,
+  ...CONVERT_FUNCTIONS,
+  ...HASH_FUNCTIONS,
   plus: arith('plus'),
   minus: arith('minus'),
   multiply: arith('multiply'),

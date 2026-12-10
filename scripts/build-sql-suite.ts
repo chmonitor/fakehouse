@@ -65,8 +65,9 @@ export function splitStatements(text: string): string[] {
 
 const SOURCES = /^(numbers(_mt)?|zeros(_mt)?|values|system\.one|system\.numbers(_mt)?|system\.zeros(_mt)?)$/i
 // Tokens whose answer changes between runs or servers.
+// Answers that depend on the clock, the machine or the connection, not on the query.
 const VOLATILE =
-  /\b(rand\w*|now\w*|today|yesterday|generateUUID\w*|generateULID|generateSnowflakeID|randomString\w*|fuzzBits|hostName|fqdn|version|uptime|queryID|initialQueryID|serverUUID|currentUser|sleep\w*|getSetting|getServerSetting|buildId|tcpPort|timezone|serverTimezone|currentProfiles|currentRoles|enabledRoles|defaultRoles|getMacro|file|url|s3|hdfs|mysql|postgresql|remote\w*|cluster\w*|dictGet\w*|joinGet\w*|filesystem\w*|globalVariable|blockSize|blockNumber|rowNumberInAllBlocks|runningAccumulate|neighbor|ignore|identity|transactionID|initializeAggregation|catboostEvaluate|evalMLMethod|addressToLine\w*|addressToSymbol|demangle|trace\w*|SHOW|EXPLAIN|INTO\s+OUTFILE|FORMAT|SETTINGS|INFILE|system\.(?!one\b|numbers\b|zeros\b))/i
+  /\b(getOSKernelVersion\b|getOSInformation\b|getServerPort\b|tid\b|zookeeperSessionUptime\b|UTCTimestamp\b|localtime\b|\w*QueryStartTime\w*|currentRequestURL\b|getClientHTTPHeader\b|connection_?id\b|displayName\b|hasThreadFuzzer\b|generateRandomStructure\b|rand\w*|now\w*|today|yesterday|generateUUID\w*|generateULID|generateSnowflakeID|randomString\w*|fuzzBits|hostName|fqdn|version|uptime|queryID|initialQueryID|serverUUID|currentUser|sleep\w*|getSetting|getServerSetting|buildId|tcpPort|timezone|serverTimezone|currentProfiles|currentRoles|enabledRoles|defaultRoles|getMacro|file|url|s3|hdfs|mysql|postgresql|remote\w*|cluster\w*|dictGet\w*|joinGet\w*|filesystem\w*|globalVariable|blockSize|blockNumber|rowNumberInAllBlocks|runningAccumulate|neighbor|ignore|identity|transactionID|initializeAggregation|catboostEvaluate|evalMLMethod|addressToLine\w*|addressToSymbol|demangle|trace\w*|SHOW|EXPLAIN|INTO\s+OUTFILE|FORMAT|SETTINGS|INFILE|system\.(?!one\b|numbers\b|zeros\b))/i
 
 /** True when every FROM / JOIN source is a stateless one. */
 function statelessSources(sql: string): boolean {

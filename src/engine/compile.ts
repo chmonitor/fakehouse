@@ -329,14 +329,19 @@ function evalConst(c: Compiled): unknown {
 
 const serverFunctions = new Map<string, Set<string>>()
 
-/** Whether the recorded server of this version lists the function. */
+/**
+ * Whether the recorded server of this version lists the function. Names are
+ * case-sensitive, except SQL-style aliases, which the server lists in upper
+ * case (DATE_TRUNC) and resolves in any case.
+ */
 function serverHasFunction(version: string, name: string): boolean {
   let set = serverFunctions.get(version)
   if (!set) {
-    set = new Set(profileFor(version).functions)
+    const names = profileFor(version).functions
+    set = new Set([...names, ...names.filter((f) => f === f.toUpperCase()).map((f) => `~${f.toLowerCase()}`)])
     serverFunctions.set(version, set)
   }
-  return set.has(name)
+  return set.has(name) || set.has(`~${name.toLowerCase()}`)
 }
 
 /**
@@ -345,11 +350,15 @@ function serverHasFunction(version: string, name: string): boolean {
  * those calls while analysing them: no arguments is error 42, the wrong kind
  * of argument is error 43.
  */
+/** Per function, how often a JavaScript crash was reported as an argument error; scripts/sql-report.ts lists them as engine bugs. */
+export const argCrashes = new Map<string, number>()
+
 function guarded<R>(name: string, nargs: number, f: () => R): R {
   try {
     return f()
   } catch (e) {
     if (e instanceof CHError || !(e instanceof TypeError || e instanceof RangeError || /has no argument/.test(String(e)))) throw e
+    argCrashes.set(name, (argCrashes.get(name) ?? 0) + 1)
     if (nargs === 0) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
     throw new CHError(43, `Illegal type of argument of function ${name}`)
   }
