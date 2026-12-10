@@ -214,31 +214,42 @@ const EVENTS: [string, number][] = [
   ['OSCPUVirtualTimeMicroseconds', 7_112_009_331_221],
 ]
 
+/**
+ * Hours of history the generated logs span: three years, so every dashboard
+ * preset (24h through 12M+) has rows. One constant, so a range change is one edit.
+ */
+const HISTORY_HOURS = 3 * 365 * 24
+
 /** Hours of history each log table holds, and its row count. */
 const LOG_SPAN: Record<string, [number, number]> = {
-  query_log: [24, 160],
-  query_thread_log: [24, 80],
-  part_log: [24, 120],
-  text_log: [24, 80],
-  metric_log: [24, 144],
-  asynchronous_metric_log: [24, 96],
-  trace_log: [6, 60],
-  session_log: [24, 60],
-  processors_profile_log: [6, 60],
-  query_views_log: [24, 30],
-  zookeeper_log: [6, 40],
-  zookeeper_connection_log: [24, 10],
-  crash_log: [168, 2],
-  backup_log: [168, 8],
-  error_log: [24, 48],
-  query_metric_log: [24, 60],
-  latency_log: [24, 48],
-  asynchronous_insert_log: [24, 40],
-  blob_storage_log: [24, 20],
-  opentelemetry_span_log: [6, 30],
-  background_schedule_pool_log: [6, 30],
-  filesystem_cache_log: [6, 20],
-  s3queue_log: [24, 10],
+  query_log: [HISTORY_HOURS, 160],
+  query_thread_log: [HISTORY_HOURS, 80],
+  part_log: [HISTORY_HOURS, 120],
+  text_log: [HISTORY_HOURS, 80],
+  metric_log: [HISTORY_HOURS, 144],
+  asynchronous_metric_log: [HISTORY_HOURS, 96],
+  trace_log: [HISTORY_HOURS, 60],
+  session_log: [HISTORY_HOURS, 60],
+  processors_profile_log: [HISTORY_HOURS, 60],
+  query_views_log: [HISTORY_HOURS, 30],
+  zookeeper_log: [HISTORY_HOURS, 40],
+  zookeeper_connection_log: [HISTORY_HOURS, 10],
+  crash_log: [HISTORY_HOURS, 2],
+  backup_log: [HISTORY_HOURS, 8],
+  error_log: [HISTORY_HOURS, 48],
+  query_metric_log: [HISTORY_HOURS, 60],
+  latency_log: [HISTORY_HOURS, 48],
+  asynchronous_insert_log: [HISTORY_HOURS, 40],
+  blob_storage_log: [HISTORY_HOURS, 20],
+  opentelemetry_span_log: [HISTORY_HOURS, 30],
+  background_schedule_pool_log: [HISTORY_HOURS, 30],
+  filesystem_cache_log: [HISTORY_HOURS, 20],
+  s3queue_log: [HISTORY_HOURS, 10],
+}
+
+/** [hours, rows] for a log table; other tables keep a day of rows. */
+function logSpan(table: string): [number, number] {
+  return LOG_SPAN[table] ?? (table.endsWith('_log') ? [HISTORY_HOURS, 30] : [24, 6])
 }
 
 const userTableName = (t: UserTable) => `${t.database}.${t.name}`
@@ -258,11 +269,21 @@ function uuid(seed: string): string {
   return id
 }
 
-/** Event time of row i of n spread over `hours` before now (newest first). */
+/** Age in seconds of row i of n on the history curve, reaching `span` at the oldest row. */
+function ageAt(i: number, n: number, span: number): number {
+  return n > 1 ? span * (i / (n - 1)) ** 3 : 0
+}
+
+/**
+ * Event time of row i of n spread over `hours` before now (newest first).
+ * Cubic spacing keeps the last day dense enough for 24h charts while the
+ * oldest row still fills the whole window.
+ */
 function spread(ctx: FixtureCtx, i: number, n: number, hours: number, r: () => number): number {
   const span = hours * 3600
-  const base = Math.floor(ctx.now) - Math.floor(((i + 0.5) * span) / n)
-  return base - Math.floor(r() * Math.min(60, span / n / 2))
+  const age = ageAt(i, n, span)
+  const gap = i < n - 1 ? ageAt(i + 1, n, span) - age : age - ageAt(Math.max(0, i - 1), n, span)
+  return Math.floor(ctx.now - age - Math.floor(r() * Math.min(60, gap / 2)))
 }
 
 function partsFor(t: UserTable, ctx: FixtureCtx): Row[] {
@@ -280,7 +301,8 @@ function partsFor(t: UserTable, ctx: FixtureCtx): Row[] {
   }
   let k = 0
   for (let p = 0; p < partitions; p++) {
-    const day = t.daily ? today - p : today - p * 30
+    // Daily tables keep a week (their TTLs are short); the rest span the history window.
+    const day = t.daily ? today - p : today - Math.round((p * HISTORY_HOURS) / 24 / (partitions - 1))
     const date = new Date(day * DAY * 1000)
     const ym = date.getUTCFullYear() * 100 + date.getUTCMonth() + 1
     const partition = t.daily ? String(ym * 100 + date.getUTCDate()) : String(ym)
@@ -348,7 +370,7 @@ function genericColumn(col: string, type: CHType, ctx: FixtureCtx, table: string
   const t = type.base === 'LowCardinality' ? inner(type) : type
   if (t.base === 'Nullable') return genericColumn(col, inner(t), ctx, table)
   const lc = col.toLowerCase()
-  const [hours, n] = LOG_SPAN[table] ?? [24, 30]
+  const [hours, n] = logSpan(table)
   const userTable = (i: number) => mergeTreeTables[i % mergeTreeTables.length] as UserTable
   const constant = (v: unknown) => () => v
   switch (t.base) {
@@ -884,12 +906,14 @@ function metricTable(names: string[], valueFn: (name: string, r: () => number) =
 }
 
 function asyncMetricLog(ctx: FixtureCtx): Row[] {
+  const [hours, pts] = LOG_SPAN.asynchronous_metric_log as [number, number]
   const r = rng(hashString(`aml:${ctx.inst.index}`))
-  const pts = 96
+  // One scrape writes every metric, so the timestamps are shared across metrics.
+  const times = Array.from({ length: pts }, (_, i) => spread(ctx, i, pts, hours, r))
   const out: Row[] = []
   for (const [metric, fn] of ASYNC_METRICS.slice(0, 20)) {
     for (let i = 0; i < pts; i++) {
-      const ts = Math.floor(ctx.now) - Math.floor(((i + 0.5) * 24 * 3600) / pts)
+      const ts = times[i] as number
       out.push({ event_date: Math.floor(ts / DAY), event_time: ts, metric, value: fn(r, ctx) })
     }
   }
@@ -900,7 +924,7 @@ function metricLog(ctx: FixtureCtx): Row[] {
   const [hours, n] = LOG_SPAN.metric_log as [number, number]
   const r = rng(hashString(`ml:${ctx.inst.index}`))
   return Array.from({ length: n }, (_, i) => {
-    const ts = Math.floor(ctx.now) - Math.floor(((i + 0.5) * hours * 3600) / n)
+    const ts = spread(ctx, i, n, hours, r)
     return {
       event_date: Math.floor(ts / DAY),
       event_time: ts,
@@ -1260,7 +1284,7 @@ function lazySystemTable(name: string, ctx: FixtureCtx): LazyTable {
   if (gen) objs = gen(ctx)
   else if (name === 'numbers' || name === 'zeros') objs = []
   else {
-    const [, n] = LOG_SPAN[name] ?? [24, name.endsWith('_log') ? 30 : 6]
+    const [, n] = logSpan(name)
     objs = Array.from({ length: n }, () => ({}))
   }
   return { cols, types, objs, columns: [], views: new Map() }
