@@ -270,7 +270,19 @@ function cmp(pred: (c: number) => boolean): ScalarDef {
 
 const str = (v: unknown) => (v === null || v === undefined ? '' : String(v))
 
+const likeCache = new Map<string, RegExp>()
 function likeToRegex(pattern: string, flags = ''): RegExp {
+  const key = `${flags}:${pattern}`
+  let hit = likeCache.get(key)
+  if (!hit) {
+    hit = compileLike(pattern, flags)
+    if (likeCache.size >= 500) likeCache.clear()
+    likeCache.set(key, hit)
+  }
+  return hit
+}
+
+function compileLike(pattern: string, flags: string): RegExp {
   let re = ''
   for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i] as string

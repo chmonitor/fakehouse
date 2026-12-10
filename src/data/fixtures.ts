@@ -243,10 +243,18 @@ const LOG_SPAN: Record<string, [number, number]> = {
 const userTableName = (t: UserTable) => `${t.database}.${t.name}`
 const mergeTreeTables = USER_TABLES.filter(isMergeTree)
 
+const uuids = new Map<string, string>()
+
+/** Deterministic UUID for a seed; memoized because tables rebuild every minute with the same seeds. */
 function uuid(seed: string): string {
+  const hit = uuids.get(seed)
+  if (hit) return hit
   const h = (n: number) => hashString(`${seed}:${n}`).toString(16).padStart(8, '0')
   const s = h(1) + h(2) + h(3) + h(4)
-  return `${s.slice(0, 8)}-${s.slice(8, 12)}-4${s.slice(13, 16)}-a${s.slice(17, 20)}-${s.slice(20, 32)}`
+  const id = `${s.slice(0, 8)}-${s.slice(8, 12)}-4${s.slice(13, 16)}-a${s.slice(17, 20)}-${s.slice(20, 32)}`
+  if (uuids.size >= 20_000) uuids.clear()
+  uuids.set(seed, id)
+  return id
 }
 
 /** Event time of row i of n spread over `hours` before now (newest first). */
@@ -1168,24 +1176,48 @@ const GENERATORS: Record<string, (ctx: FixtureCtx) => Row[]> = {
 
 /**
  * Generated tables, cached per instance, version and minute: rows are
- * relative to `now`, so a new minute regenerates them. Small enough to
- * keep in a Worker isolate (tens of tables per version).
+ * relative to `now`, so a new minute regenerates them. Columns are built on
+ * first use, so a query that reads 3 of metric_log's 1400+ columns pays for 3.
  */
-const cache = new Map<string, { cols: [string, string][]; rows: unknown[][] }>()
-const CACHE_LIMIT = 400
-
-/** Rows for system.<table> projected onto the version schema. */
-export function systemTable(name: string, ctx: FixtureCtx): { cols: [string, string][]; rows: unknown[][] } {
-  const key = `${name}|${ctx.inst.index}|${ctx.inst.hostName}|${ctx.profile.version}|${ctx.cluster.instances.length}|${Math.floor(ctx.now / 60)}`
-  const hit = cache.get(key)
-  if (hit) return hit
-  const t = buildSystemTable(name, ctx)
-  if (cache.size >= CACHE_LIMIT) cache.clear()
-  cache.set(key, t)
-  return t
+interface LazyTable {
+  cols: [string, string][]
+  types: CHType[]
+  objs: Row[]
+  columns: (unknown[] | undefined)[]
+  views: Map<string, { cols: [string, string][]; rows: unknown[][] }>
 }
 
-function buildSystemTable(name: string, ctx: FixtureCtx): { cols: [string, string][]; rows: unknown[][] } {
+const cache = new Map<string, LazyTable>()
+const CACHE_LIMIT = 400
+
+/**
+ * Rows for system.<table> projected onto the version schema. `demand` holds
+ * the lowercased column names a statement mentions; only those columns are
+ * built and returned. Omit it (or pass null) for every column.
+ */
+export function systemTable(name: string, ctx: FixtureCtx, demand?: ReadonlySet<string> | null): { cols: [string, string][]; rows: unknown[][] } {
+  const key = `${name}|${ctx.inst.index}|${ctx.inst.hostName}|${ctx.profile.version}|${ctx.cluster.instances.length}|${Math.floor(ctx.now / 60)}`
+  let t = cache.get(key)
+  if (!t) {
+    t = lazySystemTable(name, ctx)
+    if (cache.size >= CACHE_LIMIT) cache.clear()
+    cache.set(key, t)
+  }
+  const picked: number[] = []
+  for (let j = 0; j < t.cols.length; j++) {
+    if (!demand || demand.has((t.cols[j] as [string, string])[0].toLowerCase())) picked.push(j)
+  }
+  const viewKey = picked.length === t.cols.length ? '*' : picked.join(',')
+  const hit = t.views.get(viewKey)
+  if (hit) return hit
+  const data = picked.map((j) => columnData(t, j, name, ctx))
+  const rows = t.objs.map((_, i) => data.map((d) => d[i]))
+  const view = { cols: picked.map((j) => t.cols[j] as [string, string]), rows }
+  t.views.set(viewKey, view)
+  return view
+}
+
+function lazySystemTable(name: string, ctx: FixtureCtx): LazyTable {
   const cols = ctx.profile.columns[`system.${name}`]
   if (!cols) throw new CHError(60, '')
   const types = cols.map(([, t]) => parseType(t))
@@ -1197,14 +1229,19 @@ function buildSystemTable(name: string, ctx: FixtureCtx): { cols: [string, strin
     const [, n] = LOG_SPAN[name] ?? [24, name.endsWith('_log') ? 30 : 6]
     objs = Array.from({ length: n }, () => ({}))
   }
-  const r = rng(hashString(`generic:${name}:${ctx.inst.index}`))
-  const rows = objs.map((o, i) =>
-    cols.map(([c], j) => {
-      if (c in o) return normalize(o[c], types[j] as CHType)
-      return generic(c, types[j] as CHType, i, r, ctx, name)
-    })
-  )
-  return { cols, rows }
+  return { cols, types, objs, columns: [], views: new Map() }
+}
+
+/** One column of a lazy table; generic values use a per-column seed so build order never changes them. */
+function columnData(t: LazyTable, j: number, name: string, ctx: FixtureCtx): unknown[] {
+  const done = t.columns[j]
+  if (done) return done
+  const [c] = t.cols[j] as [string, string]
+  const type = t.types[j] as CHType
+  const r = rng(hashString(`generic:${name}:${ctx.inst.index}:${c}`))
+  const out = t.objs.map((o, i) => (c in o ? normalize(o[c], type) : generic(c, type, i, r, ctx, name)))
+  t.columns[j] = out
+  return out
 }
 
 /** Fit a generator value to the column type (e.g. ms → DateTime64 seconds). */

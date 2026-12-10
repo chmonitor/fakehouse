@@ -4,7 +4,7 @@ import type { Col } from '../engine/compile'
 import { CHError } from '../errors'
 import { bare, type CHType, tupleElements, typeToString } from '../types'
 import type { FormatProfile } from './profile'
-import { alignRight, csvFields, escapeTsv, jsonString, jsonValue, NULL_GLYPH, plainValue, sqlValue, tsvValue } from './values'
+import { alignRight, csvFields, escapeTsv, type JsonOpts, jsonString, jsonWriter, NULL_GLYPH, plainValue, sqlValue, tsvValue } from './values'
 
 export interface Output {
   cols: Col[]
@@ -85,38 +85,42 @@ function jsonOpts(o: Output, p: FormatProfile, indent: number) {
 
 const stringCell = (v: unknown, t: CHType, tz: string) => jsonString(plainValue(v, t, tz))
 
+/** One writer per column, resolved before the row loop. */
+function cellWriters(o: Output, strings: boolean, opts: JsonOpts): ((v: unknown) => string)[] {
+  return o.cols.map((c) => (strings ? (v: unknown) => stringCell(v, c.type, o.tz) : jsonWriter(c.type, opts)))
+}
+
 function jsonDocument(o: Output, p: FormatProfile, compact: boolean, strings: boolean): string {
+  // JSONCompact keeps composite values on one line in every version.
+  const write = cellWriters(o, strings, compact ? { quote64: p.quote64, tz: o.tz } : jsonOpts(o, p, 3))
+  const keys = o.cols.map((c) => `\t\t\t${jsonString(c.name)}: `)
   const rows = o.rows.map((r) => {
-    if (compact) {
-      // JSONCompact keeps composite values on one line in every version.
-      const cells = o.cols.map((c, i) => (strings ? stringCell(r[i], c.type, o.tz) : jsonValue(r[i], c.type, { quote64: p.quote64, tz: o.tz })))
-      return `\t\t[${cells.join(', ')}]`
-    }
-    const cells = o.cols.map((c, i) => `\t\t\t${jsonString(c.name)}: ${strings ? stringCell(r[i], c.type, o.tz) : jsonValue(r[i], c.type, jsonOpts(o, p, 3))}`)
-    return `\t\t{\n${cells.join(',\n')}\n\t\t}`
+    if (compact) return `\t\t[${write.map((w, i) => w(r[i])).join(', ')}]`
+    return `\t\t{\n${write.map((w, i) => keys[i] + w(r[i])).join(',\n')}\n\t\t}`
   })
   return `{\n${metaBlock(o.cols)}\t"data":\n\t[\n${rows.join(',\n')}\n\t],\n\n${tail(o)}`
 }
 
 function eachRow(o: Output, p: FormatProfile, strings: boolean): string {
-  const inline = { quote64: p.quote64, tz: o.tz }
-  return o.rows
-    .map((r) => `{${o.cols.map((c, i) => `${jsonString(c.name)}:${strings ? stringCell(r[i], c.type, o.tz) : jsonValue(r[i], c.type, inline)}`).join(',')}}\n`)
-    .join('')
+  const write = cellWriters(o, strings, { quote64: p.quote64, tz: o.tz })
+  const keys = o.cols.map((c) => `${jsonString(c.name)}:`)
+  let s = ''
+  for (const r of o.rows) s += `{${write.map((w, i) => keys[i] + w(r[i])).join(',')}}\n`
+  return s
 }
 
 function compactEachRow(o: Output, p: FormatProfile, strings: boolean, names: boolean, types: boolean): string {
-  const inline = { quote64: p.quote64, tz: o.tz }
+  const write = cellWriters(o, strings, { quote64: p.quote64, tz: o.tz })
   let s = ''
   if (names) s += `[${o.cols.map((c) => jsonString(c.name)).join(', ')}]\n`
   if (types) s += `[${o.cols.map((c) => jsonString(typeToString(c.type))).join(', ')}]\n`
-  for (const r of o.rows) s += `[${o.cols.map((c, i) => (strings ? stringCell(r[i], c.type, o.tz) : jsonValue(r[i], c.type, inline))).join(', ')}]\n`
+  for (const r of o.rows) s += `[${write.map((w, i) => w(r[i])).join(', ')}]\n`
   return s
 }
 
 function jsonColumns(o: Output, p: FormatProfile): string {
-  const inline = { quote64: p.quote64, tz: o.tz }
-  const body = o.cols.map((c, i) => `\t${jsonString(c.name)}: [${o.rows.map((r) => jsonValue(r[i], c.type, inline)).join(', ')}]`).join(',\n')
+  const write = cellWriters(o, false, { quote64: p.quote64, tz: o.tz })
+  const body = o.cols.map((c, i) => `\t${jsonString(c.name)}: [${o.rows.map((r) => (write[i] as (v: unknown) => string)(r[i])).join(', ')}]`).join(',\n')
   return `{\n${body}\n}\n`
 }
 

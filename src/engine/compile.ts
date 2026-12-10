@@ -110,6 +110,8 @@ export interface Session {
   database?: string
   /** The outermost SELECT records its row count before LIMIT here (JSON rows_before_limit_at_least). */
   limitProbe?: { sel: object; rows: number }
+  /** Lowercased column names the statement mentions; null when it needs every column (`*`, COLUMNS()). */
+  demand?: ReadonlySet<string> | null
 }
 
 export interface WindowSlot {

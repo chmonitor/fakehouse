@@ -9,6 +9,7 @@ const SIXTY_FOUR = /^U?Int(64|128|256)$/
 
 /** JSON string literal as ClickHouse writes it (escapes `/`, control characters as \uXXXX). */
 export function jsonString(s: string): string {
+  if (!needsJsonEscape(s)) return `"${s}"`
   let out = '"'
   for (const ch of s) {
     const c = ch.codePointAt(0) as number
@@ -24,6 +25,14 @@ export function jsonString(s: string): string {
     else out += ch
   }
   return `${out}"`
+}
+
+function needsJsonEscape(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    if (c < 0x20 || c === 0x22 || c === 0x2f || c === 0x5c || c === 0x7f) return true
+  }
+  return false
 }
 
 export interface JsonOpts {
@@ -53,6 +62,38 @@ export function jsonValue(v: unknown, t: CHType, o: JsonOpts): string {
   if (isDecimal(b)) return decimalText(Number(v), decimalScale(b))
   if (b.base === 'Array' || b.base === 'Tuple' || b.base === 'Map') return jsonComposite(v, b, o)
   return jsonString(valueText(v, b, typeTimezone(b) ?? o.tz))
+}
+
+/**
+ * jsonValue with the type resolved once: formats call this per column, then
+ * the returned writer per row.
+ */
+export function jsonWriter(t: CHType, o: JsonOpts): (v: unknown) => string {
+  const b = bare(t)
+  if (b.base === 'Bool') return (v) => (v === null || v === undefined ? 'null' : v ? 'true' : 'false')
+  if (isInt(b)) {
+    const quote = SIXTY_FOUR.test(b.base) && o.quote64
+    return (v) => {
+      if (v === null || v === undefined) return 'null'
+      const text = typeof v === 'bigint' ? v.toString() : String(Math.trunc(Number(v)))
+      return quote ? `"${text}"` : text
+    }
+  }
+  if (isFloat(b)) {
+    const f32 = b.base === 'Float32'
+    return (v) => {
+      if (v === null || v === undefined) return 'null'
+      const n = Number(v)
+      return Number.isFinite(n) ? floatText(n, f32) : 'null'
+    }
+  }
+  if (isDecimal(b)) {
+    const scale = decimalScale(b)
+    return (v) => (v === null || v === undefined ? 'null' : decimalText(Number(v), scale))
+  }
+  if (b.base === 'Array' || b.base === 'Tuple' || b.base === 'Map') return (v) => (v === null || v === undefined ? 'null' : jsonComposite(v, b, o))
+  const tz = typeTimezone(b) ?? o.tz
+  return (v) => (v === null || v === undefined ? 'null' : jsonString(valueText(v, b, tz)))
 }
 
 function jsonComposite(v: unknown, b: CHType, o: JsonOpts): string {

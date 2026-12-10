@@ -408,6 +408,9 @@ function computeWindows(slots: WindowSlot[], ctxs: Ctx[], s: Session): void {
       const lname = slot.name.toLowerCase()
       let rank = 0
       let dense = 0
+      // Frames that repeat (`OVER ()` covers the whole partition) reuse the last aggregate.
+      let lastFrame = ''
+      let lastValue: unknown
       for (let p = 0; p < n; p++) {
         const target = ctxs[sorted[p] as number] as Ctx
         const peerStart = p > 0 && sortedKeys[p] === sortedKeys[p - 1]
@@ -429,7 +432,14 @@ function computeWindows(slots: WindowSlot[], ctxs: Ctx[], s: Session): void {
           } else if (lname === 'first_value') value = (argRows[lo] as unknown[])?.[0]
           else if (lname === 'last_value') value = (argRows[hi] as unknown[])?.[0]
           else if (lname === 'nth_value') value = (argRows[lo + toNumber((argRows[p] as unknown[])[1]) - 1] as unknown[])?.[0] ?? defaultValue(slot.ret)
-          else if (slot.agg) value = runAggregate(slot.agg, argRows.slice(lo, hi + 1), slot.params, slot.argTypes, slot.ret, s.env)
+          else if (slot.agg) {
+            const frame = `${lo}:${hi}`
+            if (frame !== lastFrame) {
+              lastValue = runAggregate(slot.agg, argRows.slice(lo, hi + 1), slot.params, slot.argTypes, slot.ret, s.env)
+              lastFrame = frame
+            }
+            value = lastValue
+          }
         }
         ;(target.win as unknown[])[id] = value
       }

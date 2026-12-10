@@ -16,7 +16,8 @@
     "build:schemas": "bun scripts/build-schemas.ts",
     "extract:corpus": "bun scripts/extract-corpus.ts",
     "record:oracle": "bun scripts/record-oracle.ts",
-    "diff:report": "bun scripts/diff-report.ts"
+    "diff:report": "bun scripts/diff-report.ts",
+    "bench": "bun scripts/bench.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.3.14",

@@ -75,7 +75,7 @@ class FixtureCatalog implements Catalog {
         )
       }
       if (!ctx.profile.columns[`system.${name}`]) throw unknownTable(s, db, name)
-      const t = systemTable(name, ctx)
+      const t = systemTable(name, ctx, s.demand)
       return relation(t.cols, t.rows, ctx.profile.aliasColumns?.[`system.${name}`])
     }
     if (!DATABASES.some((d) => d.name === db)) throw unknownDatabase(s, db)
@@ -141,6 +141,36 @@ export function isWrite(sql: string): 'insert' | 'ddl' | null {
   return null
 }
 
+/**
+ * Lowercased names of every identifier in the statement, so fixture tables
+ * build only the columns it can read. Null when `*` or COLUMNS() needs them all.
+ */
+export function columnDemand(statement: Statement): Set<string> | null {
+  const names = new Set<string>()
+  let all = false
+  const walk = (node: unknown): void => {
+    if (all || node === null || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      for (const n of node) walk(n)
+      return
+    }
+    const o = node as Record<string, unknown>
+    if (o.k === 'star' || o.k === 'columns') {
+      all = true
+      return
+    }
+    if (o.k === 'id') {
+      // Nested columns are named with dots (`key.names`), so add every run of parts.
+      const parts = (o.parts as string[]).map((p) => p.toLowerCase())
+      for (let i = 0; i < parts.length; i++) for (let j = i + 1; j <= parts.length; j++) names.add(parts.slice(i, j).join('.'))
+    }
+    if (Array.isArray(o.using)) for (const u of o.using as string[]) names.add(u.toLowerCase())
+    for (const v of Object.values(o)) walk(v)
+  }
+  walk(statement.query)
+  return all ? null : names
+}
+
 function parseFor(sql: string, v: ClickHouseVersion): Statement {
   try {
     return parse(rewriteShow(sql) ?? sql)
@@ -178,6 +208,7 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
     scalarCache: new Map(),
     instance: inst.index,
     database: opts.database,
+    demand: columnDemand(statement),
   }
   if (opts.database && opts.database !== 'system' && !DATABASES.some((d) => d.name === opts.database)) throw unknownDatabase(session, opts.database)
   const last = statement.query.selects[statement.query.selects.length - 1] as Select
