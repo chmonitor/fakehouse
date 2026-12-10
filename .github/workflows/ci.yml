@@ -14,25 +14,36 @@ permissions:
   contents: read
 
 jobs:
-  unit:
-    name: Typecheck, lint, unit tests
+  # Every check is its own job so they all run at once; deploy waits for all of them.
+  checks:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Typecheck, run: pnpm typecheck }
+          - { name: Lint, run: pnpm lint }
+          - { name: Unit tests, run: pnpm test }
+          - { name: Size budgets, run: pnpm size }
+          - { name: Differential report (recorded oracles), run: 'bun scripts/diff-report.ts >> "$GITHUB_STEP_SUMMARY"' }
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - uses: oven-sh/setup-bun@v2
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm lint
-      - run: pnpm test
-      - name: SQL suite (no baseline case may regress)
-        run: pnpm test:sql
-      - name: Differential report (recorded oracles)
-        run: bun scripts/diff-report.ts >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup
+      - run: ${{ matrix.run }}
+
+  sql:
+    name: SQL suite ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['23.3', '24.8', '25.8', '26.10']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: No baseline case may regress
+        run: bun test test/sql/${{ matrix.version }}.test.ts
 
   differential:
     name: Differential vs ClickHouse ${{ matrix.tag }}
@@ -43,13 +54,7 @@ jobs:
         tag: [v23.3.22.3-lts, v24.8.14.39-lts, v25.8.33.6-lts, v26.10.2.103-stable]
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - uses: oven-sh/setup-bun@v2
-      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup
       - uses: actions/cache@v4
         with:
           path: ~/.cache/fakehouse/clickhouse/*.tgz
@@ -63,31 +68,18 @@ jobs:
   e2e:
     name: End-to-end (real client libraries)
     runs-on: ubuntu-latest
-    needs: [unit]
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: ./.github/actions/setup
         with:
-          node-version: 22
-          cache: pnpm
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.23'
-          cache-dependency-path: test/e2e/go/go.sum
-      - run: pnpm install --frozen-lockfile
-      - run: pip install -r test/e2e/python/requirements.txt
+          clients: 'true'
       - name: Run JS, Python and Go clients against wrangler dev
         run: scripts/e2e.sh
 
   deploy:
     name: Deploy Worker
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [unit, differential, e2e]
+    needs: [checks, sql, differential, e2e]
     runs-on: ubuntu-latest
     environment:
       name: production
@@ -97,21 +89,9 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: ./.github/actions/setup
         with:
-          node-version: 22
-          cache: pnpm
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.23'
-          cache-dependency-path: test/e2e/go/go.sum
-      - run: pnpm install --frozen-lockfile
-      - run: pip install -r test/e2e/python/requirements.txt
+          clients: 'true'
       - name: wrangler deploy
         run: pnpm exec wrangler deploy
         env:

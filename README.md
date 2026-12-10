@@ -326,7 +326,8 @@ finished `ok`.
 ```sh
 pnpm install
 pnpm test                       # unit tests: corpus, formats, errors, HTTP, cluster, fixtures
-pnpm test:sql                   # SQL suite: no case in the baseline may regress (~20 s)
+pnpm test:sql                   # SQL suite: no case in the baseline may regress (one file per version, 2 at a time)
+pnpm size                       # size budgets: Worker script (gzip) and hand-written src/
 pnpm sql:report                 # SQL suite pass rate per version and the largest failure groups
 pnpm typecheck && pnpm lint
 pnpm diff:report                # verdicts against the recorded oracles

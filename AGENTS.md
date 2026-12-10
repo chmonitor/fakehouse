@@ -21,6 +21,7 @@ bun scripts/q.ts 25.8 "SELECT ..."            # run SQL on the engine
 bun scripts/run-one.ts 25.8 chart:cpu-usage   # one corpus query against its oracle
 pnpm test:e2e        # real JS/Python/Go clients against wrangler dev, or FAKEHOUSE_URL=... for a deployed one
 pnpm test:sql        # ~23k recorded queries: no baseline case may regress. Must pass.
+pnpm size            # budgets for the Worker script (gzip) and src/. Must pass; raise a budget only on purpose
 pnpm sql:report      # SQL suite pass rate and largest failure groups; pnpm sql:baseline records new passes
 ```
 
@@ -44,7 +45,7 @@ Run `pnpm test`, `pnpm typecheck`, `pnpm lint` and `pnpm diff:report` before cal
    `.env`, `.env.local` and every `.env.*` except `.env.example` are gitignored. Keep it that way.
 5. **Stay within the free plan's CPU budget** (10 ms per request on Cloudflare). Fixture work must stay
    proportional to what a query reads; see "Performance" below.
-6. **Deploys go through CI.** A push to `main` deploys after unit and differential jobs pass. Do not run
+6. **Deploys go through CI.** A push to `main` deploys after every CI job passes (checks, SQL suite, differential, e2e; they run in parallel). Do not run
    `wrangler deploy` by hand unless the user asks.
 
 ## Where things live

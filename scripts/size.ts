@@ -1,0 +1,41 @@
+#!/usr/bin/env bun
+/**
+ * Size budgets, so every feature pays for its bytes:
+ * - the Worker script (gzip), which is what loads on every cold start;
+ * - the hand-written source in src/ (generated schemas excluded).
+ * Raise a budget on purpose, in its own commit, with the reason.
+ *
+ *   bun scripts/size.ts
+ */
+
+import { mkdtempSync, readdirSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const SCRIPT_GZIP_KIB = 215
+const SOURCE_KIB = 360
+
+const root = join(import.meta.dir, '..')
+const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))
+const r = Bun.spawnSync(['pnpm', 'exec', 'wrangler', 'deploy', '--dry-run', '--outdir', out], { cwd: root, stdout: 'pipe', stderr: 'pipe' })
+if (r.exitCode !== 0) {
+  console.error(r.stdout.toString(), r.stderr.toString())
+  process.exit(1)
+}
+const js = await Bun.file(join(out, 'index.js')).bytes()
+const gzip = Bun.gzipSync(js).length / 1024
+
+const sourceBytes = (dir: string): number =>
+  readdirSync(dir, { withFileTypes: true }).reduce((sum, e) => {
+    const p = join(dir, e.name)
+    if (e.isDirectory()) return p.endsWith(join('data', 'schemas')) ? sum : sum + sourceBytes(p)
+    return e.name.endsWith('.ts') ? sum + statSync(p).size : sum
+  }, 0)
+const source = sourceBytes(join(root, 'src')) / 1024
+
+console.log(`worker script: ${(js.length / 1024).toFixed(0)} KiB, gzip ${gzip.toFixed(1)} KiB (budget ${SCRIPT_GZIP_KIB})`)
+console.log(`source (src/*.ts): ${source.toFixed(1)} KiB (budget ${SOURCE_KIB})`)
+if (gzip > SCRIPT_GZIP_KIB || source > SOURCE_KIB) {
+  console.error('over budget')
+  process.exit(1)
+}

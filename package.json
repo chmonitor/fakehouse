@@ -9,9 +9,10 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "bun test test/unit --isolate",
+    "test": "bun test test/unit --parallel=4",
     "test:differential": "bun test test/differential --isolate",
-    "test:sql": "bun test test/sql",
+    "test:sql": "bun test test/sql --parallel=2",
+    "size": "bun scripts/size.ts",
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
     "build:schemas": "bun scripts/build-schemas.ts",

@@ -1,0 +1,31 @@
+name: Setup
+description: pnpm, Node, Bun and dependencies; optionally Python and Go for the client e2e suites.
+inputs:
+  clients:
+    description: Also set up Python and Go for test/e2e
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: pnpm
+    - uses: oven-sh/setup-bun@v2
+    - run: pnpm install --frozen-lockfile
+      shell: bash
+    - if: inputs.clients == 'true'
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+        cache: pip
+        cache-dependency-path: test/e2e/python/requirements.txt
+    - if: inputs.clients == 'true'
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.23'
+        cache-dependency-path: test/e2e/go/go.sum
+    - if: inputs.clients == 'true'
+      run: pip install -r test/e2e/python/requirements.txt
+      shell: bash
