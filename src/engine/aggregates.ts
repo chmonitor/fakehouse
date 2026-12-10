@@ -5,7 +5,22 @@
  */
 
 import { CHError } from '../errors'
-import { bare, type CHType, hasNullable, inner, isDate, isDateTime, isDateTime64, isFloat, isInt, isNothing, makeNullable, stripLC, stripNullable, T } from '../types'
+import {
+  bare,
+  type CHType,
+  hasNullable,
+  inner,
+  isDate,
+  isDateTime,
+  isDateTime64,
+  isFloat,
+  isInt,
+  isNothing,
+  makeNullable,
+  stripLC,
+  stripNullable,
+  T,
+} from '../types'
 import type { Env } from './functions'
 import { sumType } from './functions'
 import { compareValues, rowKey, toNumber, valueKey } from './values'
@@ -160,7 +175,10 @@ export const AGGREGATES: Record<string, AggDef> = {
         if (c) c[1]++
         else counts.set(k, [r[0], 1])
       }
-      return [...counts.values()].sort((a, b) => b[1] - a[1]).slice(0, params.length ? toNumber(params[0]) : 10).map((x) => x[0])
+      return [...counts.values()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, params.length ? toNumber(params[0]) : 10)
+        .map((x) => x[0])
     },
     notNullable: true,
   },
@@ -229,7 +247,10 @@ export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[])
   if (r.combinators.includes('If')) a = a.slice(0, -1)
   if (r.combinators.includes('Array') || r.combinators.includes('ForEach')) a = a.map((t) => inner(bare(t)))
   const anyNullable = a.some((t) => hasNullable(t))
-  let ret = r.def.ret(a.map((t) => (r.def.nullAware ? t : stripNullable(t))), params)
+  let ret = r.def.ret(
+    a.map((t) => (r.def.nullAware ? t : stripNullable(t))),
+    params
+  )
   if (anyNullable && !r.def.notNullable && !r.def.nullAware && !r.combinators.includes('OrDefault')) ret = makeNullable(ret)
   if (r.combinators.includes('OrNull') && !isNothing(ret)) ret = makeNullable(ret)
   if (r.combinators.includes('ForEach')) ret = { base: 'Array', args: [ret] }
@@ -240,10 +261,12 @@ export function runAggregate(r: ResolvedAgg, rows: unknown[][], params: unknown[
   let data = rows
   let types = [...args]
   if (r.combinators.includes('If')) {
-    data = data.filter((row) => {
-      const c = row[row.length - 1]
-      return c !== null && c !== 0 && c !== false
-    }).map((row) => row.slice(0, -1))
+    data = data
+      .filter((row) => {
+        const c = row[row.length - 1]
+        return c !== null && c !== 0 && c !== false
+      })
+      .map((row) => row.slice(0, -1))
     types = types.slice(0, -1)
   }
   if (r.combinators.includes('Array')) {
@@ -258,7 +281,14 @@ export function runAggregate(r: ResolvedAgg, rows: unknown[][], params: unknown[
     const elemTypes = types.map((t) => inner(bare(t)))
     const inner1 = { ...r, combinators: r.combinators.filter((c) => c !== 'ForEach') }
     return Array.from({ length: width }, (_, i) =>
-      runAggregate(inner1, data.map((row) => (row as unknown[][]).map((a) => a[i])).filter((x) => x[0] !== undefined), params, elemTypes, inner(ret), env)
+      runAggregate(
+        inner1,
+        data.map((row) => (row as unknown[][]).map((a) => a[i])).filter((x) => x[0] !== undefined),
+        params,
+        elemTypes,
+        inner(ret),
+        env
+      )
     )
   }
   if (!r.def.nullAware) data = data.filter((row) => row.every((x) => x !== null))
@@ -271,7 +301,7 @@ export function runAggregate(r: ResolvedAgg, rows: unknown[][], params: unknown[
       return true
     })
   }
-  if (data.length === 0 && (stripLC(ret).base === 'Nullable') && r.base !== 'count') return null
+  if (data.length === 0 && stripLC(ret).base === 'Nullable' && r.base !== 'count') return null
   const plain = types.map((t) => stripNullable(t))
   const out = r.def.run(data, params, plain, env)
   return out

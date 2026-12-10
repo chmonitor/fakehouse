@@ -10,16 +10,41 @@
 import { CHError } from '../errors'
 import type { Expr, OrderItem, Query, WindowSpec } from '../sql/ast'
 import {
-  bare, type CHType, canBeNullable, hasNullable, inner, isArray, isDate, isDateTime, isDateTime64, isDecimal, isFloat, isInt,
-  isLowCardinality, isNothing, isStringType, isTuple, literalIntType, makeNullable, parseType, stripLC, stripNullable, supertype, T,
-  tupleElements, typeTimezone, typeToString, canBeInsideLowCardinality, removeLowCardinality,
+  bare,
+  type CHType,
+  canBeInsideLowCardinality,
+  canBeNullable,
+  hasNullable,
+  inner,
+  isArray,
+  isDate,
+  isDateTime,
+  isDateTime64,
+  isDecimal,
+  isFloat,
+  isInt,
+  isLowCardinality,
+  isNothing,
+  isStringType,
+  isTuple,
+  literalIntType,
+  makeNullable,
+  parseType,
+  removeLowCardinality,
+  stripLC,
+  stripNullable,
+  supertype,
+  T,
+  tupleElements,
+  typeTimezone,
+  typeToString,
 } from '../types'
 import type { ClickHouseVersion } from '../versions'
-import { aggregateType, resolveAggregate, type ResolvedAgg, runAggregate } from './aggregates'
+import { aggregateType, type ResolvedAgg, resolveAggregate, runAggregate } from './aggregates'
 import { type Arg, type Env, lookupFunction } from './functions'
+import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError } from './messages'
 import { exprName } from './naming'
 import { valueText } from './text'
-import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError } from './messages'
 import { compareValues as cmpForSort, DAY, parseDate, parseDateTime, rowKey, toNumber, truthy, valueKey } from './values'
 
 export interface Col {
@@ -35,6 +60,16 @@ export interface Relation {
   cols: Col[]
   rows: unknown[][]
 }
+
+/**
+ * Rows read through clusterAllReplicas/remote carry the environment of the
+ * instance that produced them, so hostName(), uptime() and version() answer
+ * per row as they do when ClickHouse pushes the query down to each replica.
+ */
+export const ROW_ENV: unique symbol = Symbol('fakehouse.rowEnv')
+export type TaggedRow = unknown[] & { [ROW_ENV]?: Env }
+const PER_INSTANCE = new Set(['version', 'hostName', 'hostname', 'fqdn', 'uptime', 'zookeeperSessionUptime'])
+const rowEnv = (c: Ctx): Env | undefined => (c.row as TaggedRow | undefined)?.[ROW_ENV] ?? (c.group?.[0] as TaggedRow | undefined)?.[ROW_ENV]
 
 export interface Ctx {
   row: unknown[]
@@ -305,17 +340,24 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
   // ClickHouse's default LowCardinality implementation: LowCardinality (or constant) arguments give a LowCardinality result.
   if (def.lc !== false && lcAll && !isLowCardinality(ret) && canBeInsideLowCardinality(ret)) ret = { base: 'LowCardinality', args: [ret] }
   const env = sc.s.env
+  const perInstance = PER_INSTANCE.has(name)
   const ev = (c: Ctx) => {
     const vals = args.map((a) => a.ev(c))
     if (!skip && vals.some((v) => v === null)) return null
-    return def.run(vals, plain, ret, env)
+    return def.run(vals, plain, ret, (perInstance && rowEnv(c)) || env)
   }
+  if (perInstance) return { type: ret, ev }
   if (args.every((a) => a.konst) && !/^(now|now64|rand|rowNumberInAllBlocks)$/.test(name)) {
     let value: unknown
     try {
       value = ev({ row: [] })
     } catch (err) {
-      return { type: ret, ev: () => { throw err } }
+      return {
+        type: ret,
+        ev: () => {
+          throw err
+        },
+      }
     }
     return konst(ret, value)
   }
@@ -330,7 +372,21 @@ function lambdaTypes(fnName: string, lam: Expr & { k: 'lambda' }, arrays: Compil
   })
 }
 
-const HIGHER_ORDER = new Set(['arrayMap', 'arrayFilter', 'arrayExists', 'arrayAll', 'arrayCount', 'arrayFirst', 'arrayFirstIndex', 'arraySort', 'arrayReverseSort', 'arraySum', 'arrayMax', 'arrayMin', 'arrayLast'])
+const HIGHER_ORDER = new Set([
+  'arrayMap',
+  'arrayFilter',
+  'arrayExists',
+  'arrayAll',
+  'arrayCount',
+  'arrayFirst',
+  'arrayFirstIndex',
+  'arraySort',
+  'arrayReverseSort',
+  'arraySum',
+  'arrayMax',
+  'arrayMin',
+  'arrayLast',
+])
 
 function compileHigherOrder(e: Expr & { k: 'fn' }, sc: Scope): Compiled | null {
   const lam = e.args[0]
@@ -349,19 +405,64 @@ function compileHigherOrder(e: Expr & { k: 'fn' }, sc: Scope): Compiled | null {
   const arrT = arrays[0]?.type as CHType
   switch (e.name) {
     case 'arrayMap':
-      return { type: { base: 'Array', args: [body.type] }, ev: (c) => { const { arrs, n } = run(c); return idx(n).map((i) => apply(c, arrs, i)) } }
+      return {
+        type: { base: 'Array', args: [body.type] },
+        ev: (c) => {
+          const { arrs, n } = run(c)
+          return idx(n).map((i) => apply(c, arrs, i))
+        },
+      }
     case 'arrayFilter':
-      return { type: bare(arrT), ev: (c) => { const { arrs, n } = run(c); return idx(n).filter((i) => truthy(apply(c, arrs, i))).map((i) => arrs[0]?.[i]) } }
+      return {
+        type: bare(arrT),
+        ev: (c) => {
+          const { arrs, n } = run(c)
+          return idx(n)
+            .filter((i) => truthy(apply(c, arrs, i)))
+            .map((i) => arrs[0]?.[i])
+        },
+      }
     case 'arrayExists':
-      return { type: U8, ev: (c) => { const { arrs, n } = run(c); return idx(n).some((i) => truthy(apply(c, arrs, i))) ? 1 : 0 } }
+      return {
+        type: U8,
+        ev: (c) => {
+          const { arrs, n } = run(c)
+          return idx(n).some((i) => truthy(apply(c, arrs, i))) ? 1 : 0
+        },
+      }
     case 'arrayAll':
-      return { type: U8, ev: (c) => { const { arrs, n } = run(c); return idx(n).every((i) => truthy(apply(c, arrs, i))) ? 1 : 0 } }
+      return {
+        type: U8,
+        ev: (c) => {
+          const { arrs, n } = run(c)
+          return idx(n).every((i) => truthy(apply(c, arrs, i))) ? 1 : 0
+        },
+      }
     case 'arrayCount':
-      return { type: T('UInt32'), ev: (c) => { const { arrs, n } = run(c); return idx(n).filter((i) => truthy(apply(c, arrs, i))).length } }
+      return {
+        type: T('UInt32'),
+        ev: (c) => {
+          const { arrs, n } = run(c)
+          return idx(n).filter((i) => truthy(apply(c, arrs, i))).length
+        },
+      }
     case 'arrayFirst':
-      return { type: types[0] as CHType, ev: (c) => { const { arrs, n } = run(c); const i = idx(n).find((j) => truthy(apply(c, arrs, j))); return i === undefined ? '' : arrs[0]?.[i] } }
+      return {
+        type: types[0] as CHType,
+        ev: (c) => {
+          const { arrs, n } = run(c)
+          const i = idx(n).find((j) => truthy(apply(c, arrs, j)))
+          return i === undefined ? '' : arrs[0]?.[i]
+        },
+      }
     case 'arrayFirstIndex':
-      return { type: T('UInt32'), ev: (c) => { const { arrs, n } = run(c); return idx(n).findIndex((j) => truthy(apply(c, arrs, j))) + 1 } }
+      return {
+        type: T('UInt32'),
+        ev: (c) => {
+          const { arrs, n } = run(c)
+          return idx(n).findIndex((j) => truthy(apply(c, arrs, j))) + 1
+        },
+      }
     case 'arraySort':
     case 'arrayReverseSort':
       return {
@@ -374,7 +475,13 @@ function compileHigherOrder(e: Expr & { k: 'fn' }, sc: Scope): Compiled | null {
         },
       }
     case 'arraySum':
-      return { type: isFloat(body.type) ? T('Float64') : T('UInt64'), ev: (c) => { const { arrs, n } = run(c); return idx(n).reduce((s, i) => s + toNumber(apply(c, arrs, i)), 0) } }
+      return {
+        type: isFloat(body.type) ? T('Float64') : T('UInt64'),
+        ev: (c) => {
+          const { arrs, n } = run(c)
+          return idx(n).reduce((s, i) => s + toNumber(apply(c, arrs, i)), 0)
+        },
+      }
     case 'arrayMax':
     case 'arrayMin':
       return {
@@ -390,7 +497,6 @@ function compileHigherOrder(e: Expr & { k: 'fn' }, sc: Scope): Compiled | null {
   }
 }
 
-
 function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean): Compiled {
   const left = compile(e.args[0] as Expr, sc)
   const rhs = e.args[1] as Expr
@@ -399,7 +505,8 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean): Compiled 
   const toKey = (v: unknown) => (Array.isArray(v) ? rowKey(v.map(normalizeForKey)) : valueKey(normalizeForKey(v)))
   const fromRelation = (rel: Relation) => new Set(rel.rows.map((r) => (r.length === 1 ? toKey(r[0]) : toKey(r))))
   if (rhs.k === 'subq') keys = fromRelation(sc.run(rhs.q, sc.ctes))
-  else if (rhs.k === 'id' && rhs.parts.length === 1 && sc.ctes.has(rhs.parts[0] as string)) keys = fromRelation(sc.run(sc.ctes.get(rhs.parts[0] as string) as Query, sc.ctes))
+  else if (rhs.k === 'id' && rhs.parts.length === 1 && sc.ctes.has(rhs.parts[0] as string))
+    keys = fromRelation(sc.run(sc.ctes.get(rhs.parts[0] as string) as Query, sc.ctes))
   else if (rhs.k === 'tuple') {
     const items = rhs.items.map((x) => compile(x, sc))
     if (items.every((x) => x.konst)) keys = new Set(items.map((x) => toKey(evalConst(x))))
@@ -458,7 +565,10 @@ function compileLogical(e: Expr & { k: 'fn' }, sc: Scope, op: 'and' | 'or'): Com
 function compileIf(conds: Compiled[], branches: Compiled[], sc: Scope): Compiled {
   const st = supertype(branches.map((b) => b.type))
   if (!st) {
-    throw new CHError(386, `There is no supertype for types ${branches.map((b) => typeToString(b.type)).join(', ')} because some of them are String/FixedString/Enum and some of them are not`)
+    throw new CHError(
+      386,
+      `There is no supertype for types ${branches.map((b) => typeToString(b.type)).join(', ')} because some of them are String/FixedString/Enum and some of them are not`
+    )
   }
   let type = st
   if (isNothing(bare(type)) && branches.length) type = makeNullable(T('Nothing'))
@@ -467,7 +577,8 @@ function compileIf(conds: Compiled[], branches: Compiled[], sc: Scope): Compiled
   return {
     type,
     ev: (c) => {
-      for (let i = 0; i < conds.length; i++) if (truthy((conds[i] as Compiled).ev(c))) return (conv[i] as (v: unknown) => unknown)((branches[i] as Compiled).ev(c))
+      for (let i = 0; i < conds.length; i++)
+        if (truthy((conds[i] as Compiled).ev(c))) return (conv[i] as (v: unknown) => unknown)((branches[i] as Compiled).ev(c))
       return (conv[conds.length] as (v: unknown) => unknown)((branches[conds.length] as Compiled).ev(c))
     },
   }
@@ -488,7 +599,12 @@ function compileWindow(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   if (spec.ref) {
     const base = sc.windows[spec.ref]
     if (!base) throw new CHError(36, `Window '${spec.ref}' is not defined`)
-    spec = { ...base, partitionBy: spec.partitionBy.length ? spec.partitionBy : base.partitionBy, orderBy: spec.orderBy.length ? spec.orderBy : base.orderBy, frame: spec.frame ?? base.frame }
+    spec = {
+      ...base,
+      partitionBy: spec.partitionBy.length ? spec.partitionBy : base.partitionBy,
+      orderBy: spec.orderBy.length ? spec.orderBy : base.orderBy,
+      frame: spec.frame ?? base.frame,
+    }
   }
   const args = e.args.map((a) => compile(a, sc))
   const params = (e.params ?? []).map((p) => evalConst(compile(p, sc)))
@@ -498,8 +614,14 @@ function compileWindow(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   const lower = name.toLowerCase()
   if (['row_number', 'rank', 'dense_rank', 'ntile'].includes(lower)) ret = T('UInt64')
   else if (['percent_rank', 'cume_dist'].includes(lower)) ret = T('Float64')
-  else if (['laginframe', 'leadinframe', 'first_value', 'last_value', 'nth_value', 'any', 'anylast'].includes(lower) && !agg?.combinators.length) ret = removeLowCardinality((args[0] as Compiled).type)
-  else if (agg) ret = aggregateType(agg, args.map((a) => removeLowCardinality(a.type)), params)
+  else if (['laginframe', 'leadinframe', 'first_value', 'last_value', 'nth_value', 'any', 'anylast'].includes(lower) && !agg?.combinators.length)
+    ret = removeLowCardinality((args[0] as Compiled).type)
+  else if (agg)
+    ret = aggregateType(
+      agg,
+      args.map((a) => removeLowCardinality(a.type)),
+      params
+    )
   else throw new CHError(63, `Unknown aggregate function ${name}`)
   const slot: WindowSlot = {
     name,
@@ -574,10 +696,11 @@ function compileNode(e: Expr, sc: Scope): Compiled {
       if (!el) throw new CHError(386, 'There is no supertype for array elements')
       const type: CHType = { base: 'Array', args: [el] }
       const env = sc.s.env
-      const ev = (c: Ctx) => items.map((x) => {
-        const v = x.ev(c)
-        return v === null || sameKind(x.type, el) ? v : castValue(v, x.type, el, env)
-      })
+      const ev = (c: Ctx) =>
+        items.map((x) => {
+          const v = x.ev(c)
+          return v === null || sameKind(x.type, el) ? v : castValue(v, x.type, el, env)
+        })
       return items.every((x) => x.konst) ? konst(type, ev({ row: [] })) : { type, ev }
     }
     case 'tuple': {
@@ -609,9 +732,7 @@ function compileNode(e: Expr, sc: Scope): Compiled {
       return x.konst ? konst(to, ev({ row: [] })) : { type: to, ev }
     }
     case 'case': {
-      const whens = e.base
-        ? e.whens.map(([w]) => compile({ k: 'fn', name: 'equals', args: [e.base as Expr, w] }, sc))
-        : e.whens.map(([w]) => compile(w, sc))
+      const whens = e.base ? e.whens.map(([w]) => compile({ k: 'fn', name: 'equals', args: [e.base as Expr, w] }, sc)) : e.whens.map(([w]) => compile(w, sc))
       const thens = e.whens.map(([, t]) => compile(t, sc))
       const els = e.else ? compile(e.else, sc) : konst(T('Nullable(Nothing)'), null)
       return compileIf(whens, [...thens, els], sc)
@@ -655,7 +776,12 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     const agg = resolveAggregate(name)
     if (agg) return compileAggregate(e, sc, agg)
   }
-  return compileScalar(name, e.args.map((a) => compile(a, sc)), sc, exprName(e))
+  return compileScalar(
+    name,
+    e.args.map((a) => compile(a, sc)),
+    sc,
+    exprName(e)
+  )
 }
 
 /** Does this expression (through aliases) contain a non-window aggregate? */
@@ -672,7 +798,13 @@ export function hasAggregate(e: Expr, sc: Pick<Scope, 'aliases'>, seen = new Set
       return false
     }
     case 'fn': {
-      if (!e.over && !lookupFunction(e.name) && !/^(if|multiIf|and|or|in|notIn|globalIn|globalNotIn|arrayJoin|exists)$/i.test(e.name) && resolveAggregate(e.name)) return true
+      if (
+        !e.over &&
+        !lookupFunction(e.name) &&
+        !/^(if|multiIf|and|or|in|notIn|globalIn|globalNotIn|arrayJoin|exists)$/i.test(e.name) &&
+        resolveAggregate(e.name)
+      )
+        return true
       return e.args.some((a) => hasAggregate(a, sc, seen))
     }
     case 'array':
@@ -681,7 +813,11 @@ export function hasAggregate(e: Expr, sc: Pick<Scope, 'aliases'>, seen = new Set
     case 'cast':
       return hasAggregate(e.e, sc, seen)
     case 'case':
-      return Boolean((e.base && hasAggregate(e.base, sc, seen)) || e.whens.some(([a, b]) => hasAggregate(a, sc, seen) || hasAggregate(b, sc, seen)) || (e.else && hasAggregate(e.else, sc, seen)))
+      return Boolean(
+        (e.base && hasAggregate(e.base, sc, seen)) ||
+          e.whens.some(([a, b]) => hasAggregate(a, sc, seen) || hasAggregate(b, sc, seen)) ||
+          (e.else && hasAggregate(e.else, sc, seen))
+      )
     case 'lambda':
       return hasAggregate(e.body, sc, seen)
     default:

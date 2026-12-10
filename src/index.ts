@@ -7,8 +7,8 @@
 
 import { addressedInstance, type ClusterConfig, instanceInfo, parseClusterConfig } from './cluster'
 import { profileFor, SUPPORTED_VERSIONS } from './data/schema'
-import { isWrite, runSql } from './engine/run'
 import { unknownSetting } from './engine/messages'
+import { isWrite, runSql } from './engine/run'
 import { CHError, httpStatusFor } from './errors'
 import { render, resolveFormat } from './formats/index'
 import { formatProfile } from './formats/profile'
@@ -29,12 +29,34 @@ const DEFAULT_VERSION = '25.8'
 
 /** URL parameters that are HTTP-interface options, not settings. */
 const HTTP_PARAMS = new Set([
-  'query', 'database', 'default_format', 'user', 'password', 'quota_key', 'query_id', 'session_id', 'session_timeout',
-  'session_check', 'compress', 'decompress', 'buffer_size', 'wait_end_of_query', 'stacktrace', 'role', 'client_protocol_version',
+  'query',
+  'database',
+  'default_format',
+  'user',
+  'password',
+  'quota_key',
+  'query_id',
+  'session_id',
+  'session_timeout',
+  'session_check',
+  'compress',
+  'decompress',
+  'buffer_size',
+  'wait_end_of_query',
+  'stacktrace',
+  'role',
+  'client_protocol_version',
   'version',
 ])
 
-const EXPOSE = ['X-ClickHouse-Query-Id', 'X-ClickHouse-Summary', 'X-ClickHouse-Server-Display-Name', 'X-ClickHouse-Format', 'X-ClickHouse-Timezone', 'X-ClickHouse-Exception-Code']
+const EXPOSE = [
+  'X-ClickHouse-Query-Id',
+  'X-ClickHouse-Summary',
+  'X-ClickHouse-Server-Display-Name',
+  'X-ClickHouse-Format',
+  'X-ClickHouse-Timezone',
+  'X-ClickHouse-Exception-Code',
+]
 
 function credentials(req: Request, url: URL): { user: string; password: string } {
   const basic = req.headers.get('authorization')
@@ -93,7 +115,8 @@ export async function handle(req: Request, env: Env): Promise<Response> {
       headers: {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-ClickHouse-User, X-ClickHouse-Key, X-ClickHouse-Format, X-ClickHouse-Version, X-Fakehouse-Instance',
+        'Access-Control-Allow-Headers':
+          'Authorization, Content-Type, X-ClickHouse-User, X-ClickHouse-Key, X-ClickHouse-Format, X-ClickHouse-Version, X-Fakehouse-Instance',
         'Access-Control-Max-Age': '86400',
       },
     })
@@ -126,7 +149,10 @@ export async function handle(req: Request, env: Env): Promise<Response> {
   if (instance === null) return fail(new CHError(36, `fakehouse has ${cfg.instances} instances; address them as /i/0 .. /i/${cfg.instances - 1}`))
   if (cfg.down.has(instance)) {
     // A stopped server does not answer at all; this is the closest a Worker can get.
-    return new Response(`fakehouse: instance ${instance} (${inst.hostName}) is down: connection refused\n`, { status: 502, headers: { 'Content-Type': 'text/plain; charset=UTF-8' } })
+    return new Response(`fakehouse: instance ${instance} (${inst.hostName}) is down: connection refused\n`, {
+      status: 502,
+      headers: { 'Content-Type': 'text/plain; charset=UTF-8' },
+    })
   }
 
   const { user, password } = credentials(req, url)
@@ -165,14 +191,18 @@ export async function handle(req: Request, env: Env): Promise<Response> {
     const fp = formatProfile(parseVersion(inst.version), { ...settings, ...stringSettings(result.statement.settings) })
     const bytesRead = result.rows.length * Math.max(1, result.cols.length) * 8
     const elapsed = (Date.now() - started) / 1000
-    const out = render(formatName, {
-      cols: result.cols,
-      rows: result.rows,
-      stats: { elapsed, rowsRead: result.rows.length, bytesRead },
-      limited: result.limited,
-      rowsBeforeLimit: result.rowsBeforeLimit,
-      tz,
-    }, fp)
+    const out = render(
+      formatName,
+      {
+        cols: result.cols,
+        rows: result.rows,
+        stats: { elapsed, rowsRead: result.rows.length, bytesRead },
+        limited: result.limited,
+        rowsBeforeLimit: result.rowsBeforeLimit,
+        tz,
+      },
+      fp
+    )
     headers.set('Content-Type', out.contentType)
     // ClickHouse echoes the format name as written (TSV stays TSV), with its canonical case.
     headers.set('X-ClickHouse-Format', canonicalCase(formatName, resolved))
@@ -185,8 +215,7 @@ export async function handle(req: Request, env: Env): Promise<Response> {
   }
 }
 
-const canonicalCase = (written: string, resolved: string | null) =>
-  resolved && resolved.toLowerCase() === written.toLowerCase() ? resolved : written
+const canonicalCase = (written: string, resolved: string | null) => (resolved && resolved.toLowerCase() === written.toLowerCase() ? resolved : written)
 
 const stringSettings = (s: Record<string, unknown>) => Object.fromEntries(Object.entries(s).map(([k, v]) => [k, String(v)]))
 

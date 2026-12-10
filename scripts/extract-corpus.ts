@@ -51,8 +51,7 @@ function parseArgs(argv: string[]) {
   return { chmonitor: resolve(chmonitor), out }
 }
 
-const toList = (v: string | string[] | undefined): string[] =>
-  v === undefined ? [] : ([] as string[]).concat(v)
+const toList = (v: string | string[] | undefined): string[] => (v === undefined ? [] : ([] as string[]).concat(v))
 
 function plainObject(v: unknown): Record<string, string | number | boolean> {
   const out: Record<string, string | number | boolean> = {}
@@ -121,11 +120,7 @@ async function registryEntries(root: string): Promise<CorpusEntry[]> {
 }
 
 /** Static SQL string literals (no \${} substitutions) under a directory. */
-async function literalEntries(
-  root: string,
-  dir: string,
-  source: 'agent' | 'client'
-): Promise<{ entries: CorpusEntry[]; skipped: string[] }> {
+async function literalEntries(root: string, dir: string, source: 'agent' | 'client'): Promise<{ entries: CorpusEntry[]; skipped: string[] }> {
   const ts = (await import(join(root, 'node_modules/typescript/lib/typescript.js'))).default
   const files = readdirSync(join(root, dir), { recursive: true })
     .map(String)
@@ -160,7 +155,7 @@ async function literalEntries(
         }
       } else if (ts.isTemplateExpression(node)) {
         const head = node.head.text
-        if (isSql(head + ' FROM')) skipped.push(`${rel}:${sf.getLineAndCharacterOfPosition(node.pos).line + 1}`)
+        if (isSql(`${head} FROM`)) skipped.push(`${rel}:${sf.getLineAndCharacterOfPosition(node.pos).line + 1}`)
       }
       ts.forEachChild(node, visit)
     }

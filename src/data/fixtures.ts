@@ -8,10 +8,10 @@
  * versions that have it. Times are relative to the query's `now`.
  */
 
-import { CHError } from '../errors'
-import { bare, type CHType, inner, isDate, isDateTime, isDateTime64, isFloat, isInt, parseType, tupleElements } from '../types'
 import { hash64 } from '../engine/functions'
 import { DAY, hashString, rng } from '../engine/values'
+import { CHError } from '../errors'
+import { bare, type CHType, inner, isDate, isDateTime, isDateTime64, isFloat, isInt, parseType, tupleElements } from '../types'
 import { DATABASES, ERROR_SAMPLES, isMergeTree, SAMPLE_QUERIES, USER_TABLES, USERS, type UserTable } from './model'
 import type { SchemaProfile } from './schema'
 
@@ -34,9 +34,97 @@ export interface FixtureCtx {
 
 type Row = Record<string, unknown>
 
-const PROFILE_EVENTS = ['Query', 'SelectQuery', 'InsertQuery', 'FileOpen', 'ReadBufferFromFileDescriptorReadBytes', 'SelectedParts', 'SelectedRanges', 'SelectedMarks', 'SelectedRows', 'SelectedBytes', 'RealTimeMicroseconds', 'UserTimeMicroseconds', 'SystemTimeMicroseconds', 'OSCPUVirtualTimeMicroseconds', 'OSCPUWaitMicroseconds', 'OSReadBytes', 'OSWriteBytes', 'NetworkReceiveBytes', 'NetworkSendBytes', 'Merge', 'MergedRows', 'MarkCacheHits', 'MarkCacheMisses', 'DiskReadElapsedMicroseconds', 'QueryProfilerRuns']
+const PROFILE_EVENTS = [
+  'Query',
+  'SelectQuery',
+  'InsertQuery',
+  'FileOpen',
+  'ReadBufferFromFileDescriptorReadBytes',
+  'SelectedParts',
+  'SelectedRanges',
+  'SelectedMarks',
+  'SelectedRows',
+  'SelectedBytes',
+  'RealTimeMicroseconds',
+  'UserTimeMicroseconds',
+  'SystemTimeMicroseconds',
+  'OSCPUVirtualTimeMicroseconds',
+  'OSCPUWaitMicroseconds',
+  'OSReadBytes',
+  'OSWriteBytes',
+  'NetworkReceiveBytes',
+  'NetworkSendBytes',
+  'Merge',
+  'MergedRows',
+  'MarkCacheHits',
+  'MarkCacheMisses',
+  'DiskReadElapsedMicroseconds',
+  'QueryProfilerRuns',
+]
 
-const METRICS = ['Query', 'Merge', 'MergeParts', 'Move', 'PartMutation', 'ReplicatedFetch', 'ReplicatedSend', 'ReplicatedChecks', 'BackgroundMergesAndMutationsPoolTask', 'BackgroundFetchesPoolTask', 'BackgroundCommonPoolTask', 'BackgroundMovePoolTask', 'BackgroundSchedulePoolTask', 'DiskSpaceReservedForMerge', 'DistributedSend', 'QueryPreempted', 'TCPConnection', 'MySQLConnection', 'HTTPConnection', 'InterserverConnection', 'PostgreSQLConnection', 'OpenFileForRead', 'OpenFileForWrite', 'Read', 'Write', 'NetworkReceive', 'NetworkSend', 'SendScalars', 'SendExternalTables', 'QueryThread', 'ReadonlyReplica', 'MemoryTracking', 'EphemeralNode', 'ZooKeeperSession', 'ZooKeeperWatch', 'ZooKeeperRequest', 'DelayedInserts', 'ContextLockWait', 'StorageBufferRows', 'StorageBufferBytes', 'DictCacheRequests', 'Revision', 'VersionInteger', 'RWLockWaitingReaders', 'RWLockActiveReaders', 'GlobalThread', 'GlobalThreadActive', 'LocalThread', 'LocalThreadActive', 'PartsActive', 'PartsOutdated', 'PartsTemporary', 'PartsPreActive', 'PartsCompact', 'PartsWide', 'MaxPushedDDLEntryID', 'KafkaConsumers', 'AsyncInsertCacheSize', 'MMappedFiles', 'CacheDetachedFileSegments', 'FilesystemCacheSize']
+const METRICS = [
+  'Query',
+  'Merge',
+  'MergeParts',
+  'Move',
+  'PartMutation',
+  'ReplicatedFetch',
+  'ReplicatedSend',
+  'ReplicatedChecks',
+  'BackgroundMergesAndMutationsPoolTask',
+  'BackgroundFetchesPoolTask',
+  'BackgroundCommonPoolTask',
+  'BackgroundMovePoolTask',
+  'BackgroundSchedulePoolTask',
+  'DiskSpaceReservedForMerge',
+  'DistributedSend',
+  'QueryPreempted',
+  'TCPConnection',
+  'MySQLConnection',
+  'HTTPConnection',
+  'InterserverConnection',
+  'PostgreSQLConnection',
+  'OpenFileForRead',
+  'OpenFileForWrite',
+  'Read',
+  'Write',
+  'NetworkReceive',
+  'NetworkSend',
+  'SendScalars',
+  'SendExternalTables',
+  'QueryThread',
+  'ReadonlyReplica',
+  'MemoryTracking',
+  'EphemeralNode',
+  'ZooKeeperSession',
+  'ZooKeeperWatch',
+  'ZooKeeperRequest',
+  'DelayedInserts',
+  'ContextLockWait',
+  'StorageBufferRows',
+  'StorageBufferBytes',
+  'DictCacheRequests',
+  'Revision',
+  'VersionInteger',
+  'RWLockWaitingReaders',
+  'RWLockActiveReaders',
+  'GlobalThread',
+  'GlobalThreadActive',
+  'LocalThread',
+  'LocalThreadActive',
+  'PartsActive',
+  'PartsOutdated',
+  'PartsTemporary',
+  'PartsPreActive',
+  'PartsCompact',
+  'PartsWide',
+  'MaxPushedDDLEntryID',
+  'KafkaConsumers',
+  'AsyncInsertCacheSize',
+  'MMappedFiles',
+  'CacheDetachedFileSegments',
+  'FilesystemCacheSize',
+]
 
 const ASYNC_METRICS: [string, (r: () => number, ctx: FixtureCtx) => number][] = [
   ['OSMemoryTotal', () => 68_719_476_736],
@@ -93,23 +181,63 @@ const ASYNC_METRICS: [string, (r: () => number, ctx: FixtureCtx) => number][] = 
 ]
 
 const EVENTS: [string, number][] = [
-  ['Query', 1_284_331], ['SelectQuery', 1_102_920], ['InsertQuery', 181_411], ['FailedQuery', 1_822], ['FailedSelectQuery', 1_510],
-  ['FailedInsertQuery', 312], ['QueryTimeMicroseconds', 912_337_120_331], ['SelectQueryTimeMicroseconds', 801_220_771_019],
-  ['InsertQueryTimeMicroseconds', 111_116_349_312], ['InsertedRows', 98_331_200_771], ['InsertedBytes', 7_801_110_334_221],
-  ['MergedRows', 412_009_331_221], ['MergedUncompressedBytes', 33_120_997_221_001], ['Merge', 88_412], ['SelectedRows', 3_412_009_331_221],
-  ['SelectedBytes', 211_009_331_221_312], ['ReplicatedPartFetches', 4_120], ['ReplicatedPartFailedFetches', 3], ['DelayedInserts', 12],
-  ['RejectedInserts', 0], ['ZooKeeperTransactions', 1_220_331], ['ZooKeeperWatchResponse', 41_201], ['MarkCacheHits', 88_120_331],
-  ['MarkCacheMisses', 1_203_311], ['QueryMemoryLimitExceeded', 4], ['DistributedConnectionFailTry', 2], ['ContextLock', 18_331_201],
-  ['NetworkReceiveBytes', 91_220_331_120], ['NetworkSendBytes', 211_330_221_008], ['OSCPUVirtualTimeMicroseconds', 7_112_009_331_221],
+  ['Query', 1_284_331],
+  ['SelectQuery', 1_102_920],
+  ['InsertQuery', 181_411],
+  ['FailedQuery', 1_822],
+  ['FailedSelectQuery', 1_510],
+  ['FailedInsertQuery', 312],
+  ['QueryTimeMicroseconds', 912_337_120_331],
+  ['SelectQueryTimeMicroseconds', 801_220_771_019],
+  ['InsertQueryTimeMicroseconds', 111_116_349_312],
+  ['InsertedRows', 98_331_200_771],
+  ['InsertedBytes', 7_801_110_334_221],
+  ['MergedRows', 412_009_331_221],
+  ['MergedUncompressedBytes', 33_120_997_221_001],
+  ['Merge', 88_412],
+  ['SelectedRows', 3_412_009_331_221],
+  ['SelectedBytes', 211_009_331_221_312],
+  ['ReplicatedPartFetches', 4_120],
+  ['ReplicatedPartFailedFetches', 3],
+  ['DelayedInserts', 12],
+  ['RejectedInserts', 0],
+  ['ZooKeeperTransactions', 1_220_331],
+  ['ZooKeeperWatchResponse', 41_201],
+  ['MarkCacheHits', 88_120_331],
+  ['MarkCacheMisses', 1_203_311],
+  ['QueryMemoryLimitExceeded', 4],
+  ['DistributedConnectionFailTry', 2],
+  ['ContextLock', 18_331_201],
+  ['NetworkReceiveBytes', 91_220_331_120],
+  ['NetworkSendBytes', 211_330_221_008],
+  ['OSCPUVirtualTimeMicroseconds', 7_112_009_331_221],
 ]
 
 /** Hours of history each log table holds, and its row count. */
 const LOG_SPAN: Record<string, [number, number]> = {
-  query_log: [24, 160], query_thread_log: [24, 80], part_log: [24, 120], text_log: [24, 80], metric_log: [24, 144],
-  asynchronous_metric_log: [24, 96], trace_log: [6, 60], session_log: [24, 60], processors_profile_log: [6, 60],
-  query_views_log: [24, 30], zookeeper_log: [6, 40], zookeeper_connection_log: [24, 10], crash_log: [168, 2], backup_log: [168, 8],
-  error_log: [24, 48], query_metric_log: [24, 60], latency_log: [24, 48], asynchronous_insert_log: [24, 40], blob_storage_log: [24, 20],
-  opentelemetry_span_log: [6, 30], background_schedule_pool_log: [6, 30], filesystem_cache_log: [6, 20], s3queue_log: [24, 10],
+  query_log: [24, 160],
+  query_thread_log: [24, 80],
+  part_log: [24, 120],
+  text_log: [24, 80],
+  metric_log: [24, 144],
+  asynchronous_metric_log: [24, 96],
+  trace_log: [6, 60],
+  session_log: [24, 60],
+  processors_profile_log: [6, 60],
+  query_views_log: [24, 30],
+  zookeeper_log: [6, 40],
+  zookeeper_connection_log: [24, 10],
+  crash_log: [168, 2],
+  backup_log: [168, 8],
+  error_log: [24, 48],
+  query_metric_log: [24, 60],
+  latency_log: [24, 48],
+  asynchronous_insert_log: [24, 40],
+  blob_storage_log: [24, 20],
+  opentelemetry_span_log: [6, 30],
+  background_schedule_pool_log: [6, 30],
+  filesystem_cache_log: [6, 20],
+  s3queue_log: [24, 10],
 }
 
 const userTableName = (t: UserTable) => `${t.database}.${t.name}`
@@ -219,7 +347,7 @@ function generic(col: string, type: CHType, i: number, r: () => number, ctx: Fix
       if (lc === 'name') return `${table}_${i + 1}`
       if (lc === 'description' || lc === 'comment') return ''
       if (/interface|client_name/.test(lc)) return 'ClickHouse client'
-      if (/address/.test(lc)) return '10.0.0.' + (10 + (i % 20))
+      if (/address/.test(lc)) return `10.0.0.${10 + (i % 20)}`
       return ''
     }
     case 'UUID':
@@ -366,45 +494,104 @@ function processes(ctx: FixtureCtx): Row[] {
     const elapsed = Math.round((0.2 + r() * (i === 0 ? 95 : 12)) * 1e6) / 1e6
     const read = Math.floor(r() * 3e8)
     return {
-      is_initial_query: 1, user: USERS[i % USERS.length], query_id: uuid(`p:${ctx.inst.index}:${i}`), address: '::ffff:10.0.1.21', port: 50000 + i,
-      initial_user: USERS[i % USERS.length], initial_query_id: uuid(`p:${ctx.inst.index}:${i}`), interface: 1 + (i % 2), elapsed, is_cancelled: 0,
-      read_rows: read, read_bytes: read * 48, total_rows_approx: read * 2, written_rows: 0, written_bytes: 0, memory_usage: Math.floor(1e8 + r() * 3e9),
-      peak_memory_usage: Math.floor(2e8 + r() * 4e9), query: sample.query, query_kind: sample.kind, current_database: sample.databases[0], thread_ids: [10 + i, 20 + i, 30 + i],
-      client_name: 'ClickHouse client', client_hostname: 'app-1', os_user: 'app', distributed_depth: 0,
+      is_initial_query: 1,
+      user: USERS[i % USERS.length],
+      query_id: uuid(`p:${ctx.inst.index}:${i}`),
+      address: '::ffff:10.0.1.21',
+      port: 50000 + i,
+      initial_user: USERS[i % USERS.length],
+      initial_query_id: uuid(`p:${ctx.inst.index}:${i}`),
+      interface: 1 + (i % 2),
+      elapsed,
+      is_cancelled: 0,
+      read_rows: read,
+      read_bytes: read * 48,
+      total_rows_approx: read * 2,
+      written_rows: 0,
+      written_bytes: 0,
+      memory_usage: Math.floor(1e8 + r() * 3e9),
+      peak_memory_usage: Math.floor(2e8 + r() * 4e9),
+      query: sample.query,
+      query_kind: sample.kind,
+      current_database: sample.databases[0],
+      thread_ids: [10 + i, 20 + i, 30 + i],
+      client_name: 'ClickHouse client',
+      client_hostname: 'app-1',
+      os_user: 'app',
+      distributed_depth: 0,
     }
   })
 }
 
 function tables(ctx: FixtureCtx): Row[] {
   const sys = ctx.profile.systemTables.map((full) => ({
-    database: 'system', name: full.slice('system.'.length), engine: /_log$/.test(full) ? 'MergeTree' : `System${full.slice(7).replace(/(^|_)(\w)/g, (_m, _a, c: string) => c.toUpperCase())}`,
-    is_temporary: 0, metadata_modification_time: Math.floor(ctx.now) - ctx.inst.uptime, total_rows: null, total_bytes: null,
-    data_paths: [], create_table_query: '', storage_policy: '', partition_key: '', sorting_key: '', primary_key: '', comment: '',
-    uuid: uuid(full), dependencies_database: [], dependencies_table: [], has_own_data: 1,
+    database: 'system',
+    name: full.slice('system.'.length),
+    engine: /_log$/.test(full) ? 'MergeTree' : `System${full.slice(7).replace(/(^|_)(\w)/g, (_m, _a, c: string) => c.toUpperCase())}`,
+    is_temporary: 0,
+    metadata_modification_time: Math.floor(ctx.now) - ctx.inst.uptime,
+    total_rows: null,
+    total_bytes: null,
+    data_paths: [],
+    create_table_query: '',
+    storage_policy: '',
+    partition_key: '',
+    sorting_key: '',
+    primary_key: '',
+    comment: '',
+    uuid: uuid(full),
+    dependencies_database: [],
+    dependencies_table: [],
+    has_own_data: 1,
   }))
   const user = USER_TABLES.map((t) => {
     const parts = partsFor(t, ctx)
     const cols = t.columns.map(([n, ty]) => `${n} ${ty}`).join(', ')
     const engineClause = isMergeTree(t)
       ? `ENGINE = ${t.engine}${t.engine.startsWith('Replicated') ? `('/clickhouse/tables/{shard}/${t.database}/${t.name}', '{replica}')` : ''}${t.partitionKey ? ` PARTITION BY ${t.partitionKey}` : ''} ORDER BY (${t.sortingKey})${t.ttl ? ` TTL ${t.ttl}` : ''} SETTINGS index_granularity = 8192`
-      : t.engine === 'Distributed' ? `ENGINE = Distributed('${ctx.cluster.name}', 'default', 'orders', rand())` : ''
-    const create = t.engine === 'MaterializedView'
-      ? `CREATE MATERIALIZED VIEW ${t.database}.${t.name} TO analytics.daily_stats (${cols}) AS SELECT toDate(event_time) AS day, event_type, count() AS events, uniq(user_id) AS users FROM analytics.events GROUP BY day, event_type`
-      : `CREATE TABLE ${t.database}.${t.name} (${cols}) ${engineClause}`
+      : t.engine === 'Distributed'
+        ? `ENGINE = Distributed('${ctx.cluster.name}', 'default', 'orders', rand())`
+        : ''
+    const create =
+      t.engine === 'MaterializedView'
+        ? `CREATE MATERIALIZED VIEW ${t.database}.${t.name} TO analytics.daily_stats (${cols}) AS SELECT toDate(event_time) AS day, event_type, count() AS events, uniq(user_id) AS users FROM analytics.events GROUP BY day, event_type`
+        : `CREATE TABLE ${t.database}.${t.name} (${cols}) ${engineClause}`
     return {
-      database: t.database, name: t.name, engine: t.engine, is_temporary: 0, uuid: uuid(userTableName(t)),
+      database: t.database,
+      name: t.name,
+      engine: t.engine,
+      is_temporary: 0,
+      uuid: uuid(userTableName(t)),
       data_paths: isMergeTree(t) ? [`/var/lib/clickhouse/store/${uuid(userTableName(t)).slice(0, 3)}/${uuid(userTableName(t))}/`] : [],
-      metadata_path: `/var/lib/clickhouse/metadata/${t.database}/${t.name}.sql`, metadata_modification_time: Math.floor(ctx.now) - 40 * DAY,
-      create_table_query: create, engine_full: engineClause.replace(/^ENGINE = /, ''), partition_key: t.partitionKey, sorting_key: t.sortingKey,
-      primary_key: t.sortingKey, sampling_key: '', storage_policy: isMergeTree(t) ? 'default' : '',
+      metadata_path: `/var/lib/clickhouse/metadata/${t.database}/${t.name}.sql`,
+      metadata_modification_time: Math.floor(ctx.now) - 40 * DAY,
+      create_table_query: create,
+      engine_full: engineClause.replace(/^ENGINE = /, ''),
+      partition_key: t.partitionKey,
+      sorting_key: t.sortingKey,
+      primary_key: t.sortingKey,
+      sampling_key: '',
+      storage_policy: isMergeTree(t) ? 'default' : '',
       total_rows: isMergeTree(t) ? parts.reduce((s, p) => s + (p.rows as number), 0) : null,
       total_bytes: isMergeTree(t) ? parts.reduce((s, p) => s + (p.bytes_on_disk as number), 0) : null,
       total_bytes_uncompressed: isMergeTree(t) ? parts.reduce((s, p) => s + (p.data_uncompressed_bytes as number), 0) : null,
-      parts: isMergeTree(t) ? parts.length : null, active_parts: isMergeTree(t) ? parts.length : null, total_marks: isMergeTree(t) ? parts.reduce((s, p) => s + (p.marks as number), 0) : null,
-      lifetime_rows: null, lifetime_bytes: null, comment: t.comment ?? '', has_own_data: isMergeTree(t) ? 1 : 0,
-      loading_dependencies_database: [], loading_dependencies_table: [], loading_dependent_database: [], loading_dependent_table: [],
-      dependencies_database: t.name === 'events' ? ['analytics'] : [], dependencies_table: t.name === 'events' ? ['events_daily_mv'] : [],
-      as_select: t.engine === 'MaterializedView' ? 'SELECT toDate(event_time) AS day, event_type, count() AS events, uniq(user_id) AS users FROM analytics.events GROUP BY day, event_type' : '',
+      parts: isMergeTree(t) ? parts.length : null,
+      active_parts: isMergeTree(t) ? parts.length : null,
+      total_marks: isMergeTree(t) ? parts.reduce((s, p) => s + (p.marks as number), 0) : null,
+      lifetime_rows: null,
+      lifetime_bytes: null,
+      comment: t.comment ?? '',
+      has_own_data: isMergeTree(t) ? 1 : 0,
+      loading_dependencies_database: [],
+      loading_dependencies_table: [],
+      loading_dependent_database: [],
+      loading_dependent_table: [],
+      dependencies_database: t.name === 'events' ? ['analytics'] : [],
+      dependencies_table: t.name === 'events' ? ['events_daily_mv'] : [],
+      as_select:
+        t.engine === 'MaterializedView'
+          ? 'SELECT toDate(event_time) AS day, event_type, count() AS events, uniq(user_id) AS users FROM analytics.events GROUP BY day, event_type'
+          : '',
     }
   })
   return [...user, ...sys]
@@ -417,35 +604,91 @@ function columns(ctx: FixtureCtx): Row[] {
       const r = rng(hashString(`col:${t.name}:${name}`))
       const comp = isMergeTree(t) ? Math.floor((t.totalBytes / t.columns.length) * (0.5 + r())) : 0
       out.push({
-        database: t.database, table: t.name, name, type, position: i + 1, default_kind: '', default_expression: '',
-        data_compressed_bytes: comp, data_uncompressed_bytes: comp * (3 + Math.floor(r() * 6)), marks_bytes: Math.floor(comp / 1000),
-        comment: '', is_in_partition_key: t.partitionKey.includes(name) ? 1 : 0, is_in_sorting_key: t.sortingKey.includes(name) ? 1 : 0,
-        is_in_primary_key: t.sortingKey.includes(name) ? 1 : 0, is_in_sampling_key: 0, compression_codec: '',
+        database: t.database,
+        table: t.name,
+        name,
+        type,
+        position: i + 1,
+        default_kind: '',
+        default_expression: '',
+        data_compressed_bytes: comp,
+        data_uncompressed_bytes: comp * (3 + Math.floor(r() * 6)),
+        marks_bytes: Math.floor(comp / 1000),
+        comment: '',
+        is_in_partition_key: t.partitionKey.includes(name) ? 1 : 0,
+        is_in_sorting_key: t.sortingKey.includes(name) ? 1 : 0,
+        is_in_primary_key: t.sortingKey.includes(name) ? 1 : 0,
+        is_in_sampling_key: 0,
+        compression_codec: '',
       })
     })
   }
   for (const [full, cols] of Object.entries(ctx.profile.columns)) {
     cols.forEach(([name, type], i) => {
-      out.push({ database: 'system', table: full.slice(7), name, type, position: i + 1, default_kind: '', default_expression: '', data_compressed_bytes: 0, data_uncompressed_bytes: 0, marks_bytes: 0, comment: '' })
+      out.push({
+        database: 'system',
+        table: full.slice(7),
+        name,
+        type,
+        position: i + 1,
+        default_kind: '',
+        default_expression: '',
+        data_compressed_bytes: 0,
+        data_uncompressed_bytes: 0,
+        marks_bytes: 0,
+        comment: '',
+      })
     })
   }
   return out
 }
 
 function settingsRows(list: [string, string, string][], tableKey: string): Row[] {
-  const changed: Record<string, string> = { max_threads: '16', max_memory_usage: '10000000000', max_execution_time: '300', parts_to_throw_insert: '600', parts_to_delay_insert: '300' }
+  const changed: Record<string, string> = {
+    max_threads: '16',
+    max_memory_usage: '10000000000',
+    max_execution_time: '300',
+    parts_to_throw_insert: '600',
+    parts_to_delay_insert: '300',
+  }
   return list.map(([name, value, type]) => ({
-    name, value: changed[name] ?? value, changed: changed[name] ? 1 : 0, description: `${tableKey} setting ${name}`,
-    min: null, max: null, readonly: 0, type, default: value, alias_for: '', is_obsolete: 0, tier: 'Production',
+    name,
+    value: changed[name] ?? value,
+    changed: changed[name] ? 1 : 0,
+    description: `${tableKey} setting ${name}`,
+    min: null,
+    max: null,
+    readonly: 0,
+    type,
+    default: value,
+    alias_for: '',
+    is_obsolete: 0,
+    tier: 'Production',
   }))
 }
 
 function clusters(ctx: FixtureCtx): Row[] {
   return ctx.cluster.instances.map((inst) => ({
-    cluster: ctx.cluster.name, shard_num: inst.shard, shard_weight: 1, internal_replication: 1, replica_num: inst.replica,
-    host_name: inst.hostName, host_address: `10.0.0.${10 + inst.index}`, port: 9000, is_local: inst.index === ctx.inst.index ? 1 : 0,
-    user: 'default', default_database: '', errors_count: 0, slowdowns_count: 0, estimated_recovery_time: 0, database_shard_name: '', database_replica_name: '',
-    is_active: null, replication_lag: null, recovery_time: null, shard_name: String(inst.shard),
+    cluster: ctx.cluster.name,
+    shard_num: inst.shard,
+    shard_weight: 1,
+    internal_replication: 1,
+    replica_num: inst.replica,
+    host_name: inst.hostName,
+    host_address: `10.0.0.${10 + inst.index}`,
+    port: 9000,
+    is_local: inst.index === ctx.inst.index ? 1 : 0,
+    user: 'default',
+    default_database: '',
+    errors_count: 0,
+    slowdowns_count: 0,
+    estimated_recovery_time: 0,
+    database_shard_name: '',
+    database_replica_name: '',
+    is_active: null,
+    replication_lag: null,
+    recovery_time: null,
+    shard_name: String(inst.shard),
   }))
 }
 
@@ -454,13 +697,37 @@ function replicas(ctx: FixtureCtx): Row[] {
     const r = rng(hashString(`rep:${t.name}:${ctx.inst.index}`))
     const peers = ctx.cluster.instances.filter((x) => x.shard === ctx.inst.shard)
     return {
-      database: t.database, table: t.name, engine: t.engine, is_leader: ctx.inst.replica === 1 ? 1 : 0, can_become_leader: 1, is_readonly: 0,
-      is_session_expired: 0, future_parts: Math.floor(r() * 2), parts_to_check: 0, zookeeper_name: 'default', zookeeper_path: `/clickhouse/tables/${ctx.inst.shard}/${t.database}/${t.name}`,
-      replica_name: ctx.inst.hostName, replica_path: `/clickhouse/tables/${ctx.inst.shard}/${t.database}/${t.name}/replicas/${ctx.inst.hostName}`,
-      columns_version: -1, queue_size: Math.floor(r() * 4), inserts_in_queue: Math.floor(r() * 2), merges_in_queue: Math.floor(r() * 3), part_mutations_in_queue: 0,
-      queue_oldest_time: Math.floor(ctx.now) - Math.floor(r() * 120), inserts_oldest_time: 0, merges_oldest_time: 0, part_mutations_oldest_time: 0,
-      log_max_index: 120_331 + i, log_pointer: 120_332 + i, last_queue_update: Math.floor(ctx.now) - 2, absolute_delay: Math.floor(r() * 3),
-      total_replicas: peers.length, active_replicas: peers.length, lost_part_count: 0, last_queue_update_exception: '', zookeeper_exception: '',
+      database: t.database,
+      table: t.name,
+      engine: t.engine,
+      is_leader: ctx.inst.replica === 1 ? 1 : 0,
+      can_become_leader: 1,
+      is_readonly: 0,
+      is_session_expired: 0,
+      future_parts: Math.floor(r() * 2),
+      parts_to_check: 0,
+      zookeeper_name: 'default',
+      zookeeper_path: `/clickhouse/tables/${ctx.inst.shard}/${t.database}/${t.name}`,
+      replica_name: ctx.inst.hostName,
+      replica_path: `/clickhouse/tables/${ctx.inst.shard}/${t.database}/${t.name}/replicas/${ctx.inst.hostName}`,
+      columns_version: -1,
+      queue_size: Math.floor(r() * 4),
+      inserts_in_queue: Math.floor(r() * 2),
+      merges_in_queue: Math.floor(r() * 3),
+      part_mutations_in_queue: 0,
+      queue_oldest_time: Math.floor(ctx.now) - Math.floor(r() * 120),
+      inserts_oldest_time: 0,
+      merges_oldest_time: 0,
+      part_mutations_oldest_time: 0,
+      log_max_index: 120_331 + i,
+      log_pointer: 120_332 + i,
+      last_queue_update: Math.floor(ctx.now) - 2,
+      absolute_delay: Math.floor(r() * 3),
+      total_replicas: peers.length,
+      active_replicas: peers.length,
+      lost_part_count: 0,
+      last_queue_update_exception: '',
+      zookeeper_exception: '',
       replica_is_active: new Map(peers.map((p) => [p.hostName, 1])),
     }
   })
@@ -473,19 +740,66 @@ function merges(ctx: FixtureCtx): Row[] {
     const total = 2e6 + Math.floor(r() * 5e7)
     const progress = Math.round(r() * 1e4) / 1e4
     return {
-      database: t.database, table: t.name, elapsed: Math.round((1 + r() * 60) * 1e6) / 1e6, progress, num_parts: 3 + i,
-      source_part_names: parts.slice(0, 3).map((p) => p.name), result_part_name: `${parts[0]?.partition}_1_${200 + i}_${4 + i}`,
-      partition_id: parts[0]?.partition, partition: parts[0]?.partition, is_mutation: 0, total_size_bytes_compressed: total * 12, total_size_bytes_uncompressed: total * 64,
-      total_size_marks: Math.ceil(total / 8192), bytes_read_uncompressed: Math.floor(total * 64 * progress), rows_read: Math.floor(total * progress), bytes_written_uncompressed: Math.floor(total * 60 * progress),
-      rows_written: Math.floor(total * progress), columns_written: 0, memory_usage: Math.floor(5e7 + r() * 4e8), thread_id: 3000 + i, merge_type: 'Regular', merge_algorithm: i % 2 ? 'Vertical' : 'Horizontal',
+      database: t.database,
+      table: t.name,
+      elapsed: Math.round((1 + r() * 60) * 1e6) / 1e6,
+      progress,
+      num_parts: 3 + i,
+      source_part_names: parts.slice(0, 3).map((p) => p.name),
+      result_part_name: `${parts[0]?.partition}_1_${200 + i}_${4 + i}`,
+      partition_id: parts[0]?.partition,
+      partition: parts[0]?.partition,
+      is_mutation: 0,
+      total_size_bytes_compressed: total * 12,
+      total_size_bytes_uncompressed: total * 64,
+      total_size_marks: Math.ceil(total / 8192),
+      bytes_read_uncompressed: Math.floor(total * 64 * progress),
+      rows_read: Math.floor(total * progress),
+      bytes_written_uncompressed: Math.floor(total * 60 * progress),
+      rows_written: Math.floor(total * progress),
+      columns_written: 0,
+      memory_usage: Math.floor(5e7 + r() * 4e8),
+      thread_id: 3000 + i,
+      merge_type: 'Regular',
+      merge_algorithm: i % 2 ? 'Vertical' : 'Horizontal',
     }
   })
 }
 
 function mutations(ctx: FixtureCtx): Row[] {
   return [
-    { database: 'analytics', table: 'sessions', mutation_id: '0000000012', command: 'DELETE WHERE ended_at < (now() - toIntervalDay(400))', create_time: Math.floor(ctx.now) - 3600, block_numbers: new Map(), parts_to_do_names: ['202412_1_120_5'], parts_to_do: 1, is_done: 0, latest_failed_part: '', latest_fail_time: 0, latest_fail_reason: '', is_killed: 0, parts_in_progress_names: ['202412_1_120_5'] },
-    { database: 'default', table: 'orders', mutation_id: 'mutation_41.txt', command: "UPDATE status = 'archived' WHERE created_at < '2024-01-01'", create_time: Math.floor(ctx.now) - 86400, block_numbers: new Map(), parts_to_do_names: [], parts_to_do: 0, is_done: 1, latest_failed_part: '', latest_fail_time: 0, latest_fail_reason: '', is_killed: 0, parts_in_progress_names: [] },
+    {
+      database: 'analytics',
+      table: 'sessions',
+      mutation_id: '0000000012',
+      command: 'DELETE WHERE ended_at < (now() - toIntervalDay(400))',
+      create_time: Math.floor(ctx.now) - 3600,
+      block_numbers: new Map(),
+      parts_to_do_names: ['202412_1_120_5'],
+      parts_to_do: 1,
+      is_done: 0,
+      latest_failed_part: '',
+      latest_fail_time: 0,
+      latest_fail_reason: '',
+      is_killed: 0,
+      parts_in_progress_names: ['202412_1_120_5'],
+    },
+    {
+      database: 'default',
+      table: 'orders',
+      mutation_id: 'mutation_41.txt',
+      command: "UPDATE status = 'archived' WHERE created_at < '2024-01-01'",
+      create_time: Math.floor(ctx.now) - 86400,
+      block_numbers: new Map(),
+      parts_to_do_names: [],
+      parts_to_do: 0,
+      is_done: 1,
+      latest_failed_part: '',
+      latest_fail_time: 0,
+      latest_fail_reason: '',
+      is_killed: 0,
+      parts_in_progress_names: [],
+    },
   ]
 }
 
@@ -498,11 +812,30 @@ function partLog(ctx: FixtureCtx): Row[] {
     const ts = spread(ctx, i, n, hours, r)
     const rows = Math.floor(1e4 + r() * 5e6)
     return {
-      query_id: uuid(`pl:${i}`), event_type: types[i % types.length], merge_reason: i % 7 === 2 ? 'RegularMerge' : 'NotAMerge', merge_algorithm: i % 7 === 2 ? 'Horizontal' : 'Undecided',
-      event_date: Math.floor(ts / DAY), event_time: ts, event_time_microseconds: ts + 0.5, duration_ms: Math.floor(10 + r() * 4000),
-      database: t.database, table: t.name, part_name: `${Math.floor(ts / DAY)}_${i}_${i}_0`, partition_id: String(20240000 + (i % 30)), part_type: 'Wide', disk_name: 'default',
-      path_on_disk: '', rows, size_in_bytes: rows * 40, merged_from: i % 7 === 2 ? ['a_1_1_0', 'a_2_2_0'] : [], bytes_uncompressed: rows * 200, read_rows: i % 7 === 2 ? rows : 0,
-      read_bytes: i % 7 === 2 ? rows * 200 : 0, peak_memory_usage: Math.floor(r() * 4e8), error: 0, exception: '',
+      query_id: uuid(`pl:${i}`),
+      event_type: types[i % types.length],
+      merge_reason: i % 7 === 2 ? 'RegularMerge' : 'NotAMerge',
+      merge_algorithm: i % 7 === 2 ? 'Horizontal' : 'Undecided',
+      event_date: Math.floor(ts / DAY),
+      event_time: ts,
+      event_time_microseconds: ts + 0.5,
+      duration_ms: Math.floor(10 + r() * 4000),
+      database: t.database,
+      table: t.name,
+      part_name: `${Math.floor(ts / DAY)}_${i}_${i}_0`,
+      partition_id: String(20240000 + (i % 30)),
+      part_type: 'Wide',
+      disk_name: 'default',
+      path_on_disk: '',
+      rows,
+      size_in_bytes: rows * 40,
+      merged_from: i % 7 === 2 ? ['a_1_1_0', 'a_2_2_0'] : [],
+      bytes_uncompressed: rows * 200,
+      read_rows: i % 7 === 2 ? rows : 0,
+      read_bytes: i % 7 === 2 ? rows * 200 : 0,
+      peak_memory_usage: Math.floor(r() * 4e8),
+      error: 0,
+      exception: '',
     }
   })
 }
@@ -531,14 +864,29 @@ function metricLog(ctx: FixtureCtx): Row[] {
   return Array.from({ length: n }, (_, i) => {
     const ts = Math.floor(ctx.now) - Math.floor(((i + 0.5) * hours * 3600) / n)
     return {
-      event_date: Math.floor(ts / DAY), event_time: ts, event_time_microseconds: ts + 0.25, milliseconds: 0,
-      CurrentMetric_Query: Math.floor(r() * 12), CurrentMetric_Merge: Math.floor(r() * 4), CurrentMetric_MemoryTracking: Math.floor(6e9 + r() * 3e9),
-      CurrentMetric_TCPConnection: Math.floor(5 + r() * 20), CurrentMetric_HTTPConnection: Math.floor(2 + r() * 10),
-      ProfileEvent_Query: Math.floor(r() * 40), ProfileEvent_SelectQuery: Math.floor(r() * 35), ProfileEvent_InsertQuery: Math.floor(r() * 8),
-      ProfileEvent_FailedQuery: r() < 0.1 ? 1 : 0, ProfileEvent_InsertedRows: Math.floor(r() * 5e6), ProfileEvent_InsertedBytes: Math.floor(r() * 4e8),
-      ProfileEvent_SelectedRows: Math.floor(r() * 5e8), ProfileEvent_SelectedBytes: Math.floor(r() * 3e10), ProfileEvent_MergedRows: Math.floor(r() * 2e7),
-      ProfileEvent_OSCPUVirtualTimeMicroseconds: Math.floor(r() * 6e7), ProfileEvent_UserTimeMicroseconds: Math.floor(r() * 5e7),
-      ProfileEvent_SystemTimeMicroseconds: Math.floor(r() * 6e6), ProfileEvent_NetworkReceiveBytes: Math.floor(r() * 2e8), ProfileEvent_NetworkSendBytes: Math.floor(r() * 3e8),
+      event_date: Math.floor(ts / DAY),
+      event_time: ts,
+      event_time_microseconds: ts + 0.25,
+      milliseconds: 0,
+      CurrentMetric_Query: Math.floor(r() * 12),
+      CurrentMetric_Merge: Math.floor(r() * 4),
+      CurrentMetric_MemoryTracking: Math.floor(6e9 + r() * 3e9),
+      CurrentMetric_TCPConnection: Math.floor(5 + r() * 20),
+      CurrentMetric_HTTPConnection: Math.floor(2 + r() * 10),
+      ProfileEvent_Query: Math.floor(r() * 40),
+      ProfileEvent_SelectQuery: Math.floor(r() * 35),
+      ProfileEvent_InsertQuery: Math.floor(r() * 8),
+      ProfileEvent_FailedQuery: r() < 0.1 ? 1 : 0,
+      ProfileEvent_InsertedRows: Math.floor(r() * 5e6),
+      ProfileEvent_InsertedBytes: Math.floor(r() * 4e8),
+      ProfileEvent_SelectedRows: Math.floor(r() * 5e8),
+      ProfileEvent_SelectedBytes: Math.floor(r() * 3e10),
+      ProfileEvent_MergedRows: Math.floor(r() * 2e7),
+      ProfileEvent_OSCPUVirtualTimeMicroseconds: Math.floor(r() * 6e7),
+      ProfileEvent_UserTimeMicroseconds: Math.floor(r() * 5e7),
+      ProfileEvent_SystemTimeMicroseconds: Math.floor(r() * 6e6),
+      ProfileEvent_NetworkReceiveBytes: Math.floor(r() * 2e8),
+      ProfileEvent_NetworkSendBytes: Math.floor(r() * 3e8),
     }
   })
 }
@@ -556,44 +904,143 @@ function textLog(ctx: FixtureCtx): Row[] {
   return Array.from({ length: n }, (_, i) => {
     const [level, source, message] = msgs[i % msgs.length] as [string, string, string]
     const ts = spread(ctx, i, n, hours, r)
-    return { event_date: Math.floor(ts / DAY), event_time: ts, event_time_microseconds: ts + 0.1, level, logger_name: source, message, query_id: i % 3 ? '' : uuid(`tq:${i}`), thread_name: 'TCPHandler', source_file: 'src/Interpreters/executeQuery.cpp; void DB::logQuery()', source_line: 120 }
+    return {
+      event_date: Math.floor(ts / DAY),
+      event_time: ts,
+      event_time_microseconds: ts + 0.1,
+      level,
+      logger_name: source,
+      message,
+      query_id: i % 3 ? '' : uuid(`tq:${i}`),
+      thread_name: 'TCPHandler',
+      source_file: 'src/Interpreters/executeQuery.cpp; void DB::logQuery()',
+      source_line: 120,
+    }
   })
 }
 
 function disks(ctx: FixtureCtx): Row[] {
   return [
-    { name: 'default', path: '/var/lib/clickhouse/', free_space: 2_901_000_000_000 - ctx.inst.index * 1e10, total_space: 4_398_046_511_104, unreserved_space: 2_890_000_000_000, keep_free_space: 0, type: 'Local', object_storage_type: 'None', metadata_type: 'None', is_encrypted: 0, is_read_only: 0, is_write_once: 0, is_remote: 0, is_broken: 0, cache_path: '' },
-    { name: 's3_cold', path: '/var/lib/clickhouse/disks/s3_cold/', free_space: 18_446_744_073_709_551_615n, total_space: 18_446_744_073_709_551_615n, unreserved_space: 18_446_744_073_709_551_615n, keep_free_space: 0, type: 'ObjectStorage', object_storage_type: 'S3', metadata_type: 'Local', is_encrypted: 0, is_read_only: 0, is_write_once: 0, is_remote: 1, is_broken: 0, cache_path: '' },
+    {
+      name: 'default',
+      path: '/var/lib/clickhouse/',
+      free_space: 2_901_000_000_000 - ctx.inst.index * 1e10,
+      total_space: 4_398_046_511_104,
+      unreserved_space: 2_890_000_000_000,
+      keep_free_space: 0,
+      type: 'Local',
+      object_storage_type: 'None',
+      metadata_type: 'None',
+      is_encrypted: 0,
+      is_read_only: 0,
+      is_write_once: 0,
+      is_remote: 0,
+      is_broken: 0,
+      cache_path: '',
+    },
+    {
+      name: 's3_cold',
+      path: '/var/lib/clickhouse/disks/s3_cold/',
+      free_space: 18_446_744_073_709_551_615n,
+      total_space: 18_446_744_073_709_551_615n,
+      unreserved_space: 18_446_744_073_709_551_615n,
+      keep_free_space: 0,
+      type: 'ObjectStorage',
+      object_storage_type: 'S3',
+      metadata_type: 'Local',
+      is_encrypted: 0,
+      is_read_only: 0,
+      is_write_once: 0,
+      is_remote: 1,
+      is_broken: 0,
+      cache_path: '',
+    },
   ]
 }
 
 function errors(ctx: FixtureCtx): Row[] {
   return ERROR_SAMPLES.map((e, i) => ({
-    name: e.name, code: e.code, value: 3 + i * 7, last_error_time: Math.floor(ctx.now) - (i + 1) * 1800, last_error_message: e.message,
-    last_error_trace: [140737488355328 + i], remote: 0, last_error_query_id: uuid(`err:${i}`), last_error_format_string: '',
+    name: e.name,
+    code: e.code,
+    value: 3 + i * 7,
+    last_error_time: Math.floor(ctx.now) - (i + 1) * 1800,
+    last_error_message: e.message,
+    last_error_trace: [140737488355328 + i],
+    remote: 0,
+    last_error_query_id: uuid(`err:${i}`),
+    last_error_format_string: '',
   }))
 }
 
 function users(): Row[] {
   return USERS.map((name, i) => ({
-    name, id: uuid(`user:${name}`), storage: i === 0 ? 'users_xml' : 'local_directory', auth_type: i === 0 ? 'no_password' : 'sha256_password',
-    host_ip: ['::/0'], host_names: [], host_names_regexp: [], host_names_like: [], default_roles_all: 1, default_roles_list: [], default_roles_except: [],
-    grantees_any: 1, grantees_list: [], grantees_except: [], default_database: '',
+    name,
+    id: uuid(`user:${name}`),
+    storage: i === 0 ? 'users_xml' : 'local_directory',
+    auth_type: i === 0 ? 'no_password' : 'sha256_password',
+    host_ip: ['::/0'],
+    host_names: [],
+    host_names_regexp: [],
+    host_names_like: [],
+    default_roles_all: 1,
+    default_roles_list: [],
+    default_roles_except: [],
+    grantees_any: 1,
+    grantees_list: [],
+    grantees_except: [],
+    default_database: '',
   }))
 }
 
 const GENERATORS: Record<string, (ctx: FixtureCtx) => Row[]> = {
   one: () => [{ dummy: 0 }],
   databases: (ctx) =>
-    [...DATABASES, { name: 'system', engine: 'Atomic' }, { name: 'INFORMATION_SCHEMA', engine: 'Memory' }, { name: 'information_schema', engine: 'Memory' }].map((d) => ({
-      name: d.name, engine: d.engine, data_path: `/var/lib/clickhouse/store/`, metadata_path: `/var/lib/clickhouse/store/${uuid(d.name).slice(0, 3)}/${uuid(d.name)}/`,
-      uuid: uuid(d.name), engine_full: d.engine === 'Replicated' ? `Replicated('/clickhouse/databases/${d.name}', '{shard}', '{replica}')` : d.engine, comment: '', is_external: 0,
-    })).sort((a, b) => (a.name < b.name ? -1 : 1)).map((x) => ({ ...x, hostName: ctx.inst.hostName })),
+    [...DATABASES, { name: 'system', engine: 'Atomic' }, { name: 'INFORMATION_SCHEMA', engine: 'Memory' }, { name: 'information_schema', engine: 'Memory' }]
+      .map((d) => ({
+        name: d.name,
+        engine: d.engine,
+        data_path: `/var/lib/clickhouse/store/`,
+        metadata_path: `/var/lib/clickhouse/store/${uuid(d.name).slice(0, 3)}/${uuid(d.name)}/`,
+        uuid: uuid(d.name),
+        engine_full: d.engine === 'Replicated' ? `Replicated('/clickhouse/databases/${d.name}', '{shard}', '{replica}')` : d.engine,
+        comment: '',
+        is_external: 0,
+      }))
+      .sort((a, b) => (a.name < b.name ? -1 : 1))
+      .map((x) => ({ ...x, hostName: ctx.inst.hostName })),
   tables,
   columns,
   parts: (ctx) => USER_TABLES.flatMap((t) => partsFor(t, ctx)),
-  parts_columns: (ctx) => USER_TABLES.flatMap((t) => partsFor(t, ctx).flatMap((p) => t.columns.map(([column, type], i) => ({ ...p, column, type, column_position: i + 1, column_bytes_on_disk: Math.floor((p.bytes_on_disk as number) / t.columns.length), column_data_compressed_bytes: Math.floor((p.data_compressed_bytes as number) / t.columns.length), column_data_uncompressed_bytes: Math.floor((p.data_uncompressed_bytes as number) / t.columns.length) })))),
-  detached_parts: () => [{ database: 'analytics', table: 'events', partition_id: '202411', name: 'broken_202411_7_7_0', disk: 'default', reason: 'broken', min_block_number: 7, max_block_number: 7, level: 0, path: '/var/lib/clickhouse/store/abc/detached/broken_202411_7_7_0/', bytes_on_disk: 18_221_004, modification_time: 1_733_000_000 }],
+  parts_columns: (ctx) =>
+    USER_TABLES.flatMap((t) =>
+      partsFor(t, ctx).flatMap((p) =>
+        t.columns.map(([column, type], i) => ({
+          ...p,
+          column,
+          type,
+          column_position: i + 1,
+          column_bytes_on_disk: Math.floor((p.bytes_on_disk as number) / t.columns.length),
+          column_data_compressed_bytes: Math.floor((p.data_compressed_bytes as number) / t.columns.length),
+          column_data_uncompressed_bytes: Math.floor((p.data_uncompressed_bytes as number) / t.columns.length),
+        }))
+      )
+    ),
+  detached_parts: () => [
+    {
+      database: 'analytics',
+      table: 'events',
+      partition_id: '202411',
+      name: 'broken_202411_7_7_0',
+      disk: 'default',
+      reason: 'broken',
+      min_block_number: 7,
+      max_block_number: 7,
+      level: 0,
+      path: '/var/lib/clickhouse/store/abc/detached/broken_202411_7_7_0/',
+      bytes_on_disk: 18_221_004,
+      modification_time: 1_733_000_000,
+    },
+  ],
   query_log: queryLog,
   processes,
   merges,
@@ -602,12 +1049,27 @@ const GENERATORS: Record<string, (ctx: FixtureCtx) => Row[]> = {
   metric_log: metricLog,
   text_log: textLog,
   asynchronous_metric_log: asyncMetricLog,
-  metrics: (ctx) => metricTable(METRICS, (name, r) => (name === 'MemoryTracking' ? Math.floor(6e9 + r() * 3e9) : name === 'Revision' ? 54486 : name.startsWith('Parts') ? Math.floor(r() * 400) : Math.floor(r() * 12)), ctx, 'metrics', 'metric'),
+  metrics: (ctx) =>
+    metricTable(
+      METRICS,
+      (name, r) =>
+        name === 'MemoryTracking'
+          ? Math.floor(6e9 + r() * 3e9)
+          : name === 'Revision'
+            ? 54486
+            : name.startsWith('Parts')
+              ? Math.floor(r() * 400)
+              : Math.floor(r() * 12),
+      ctx,
+      'metrics',
+      'metric'
+    ),
   asynchronous_metrics: (ctx) => {
     const r = rng(hashString(`am:${ctx.inst.index}`))
     return ASYNC_METRICS.map(([metric, fn]) => ({ metric, value: fn(r, ctx), description: `${metric} (fakehouse demo value)`, name: metric }))
   },
-  events: (ctx) => EVENTS.map(([event, value]) => ({ event, value: value + ctx.inst.index * 1000, description: `${event} (fakehouse demo value)`, name: event })),
+  events: (ctx) =>
+    EVENTS.map(([event, value]) => ({ event, value: value + ctx.inst.index * 1000, description: `${event} (fakehouse demo value)`, name: event })),
   settings: (ctx) => settingsRows(ctx.profile.settings, 'Session'),
   merge_tree_settings: (ctx) => settingsRows(ctx.profile.mergeTreeSettings, 'MergeTree'),
   clusters,
@@ -616,18 +1078,92 @@ const GENERATORS: Record<string, (ctx: FixtureCtx) => Row[]> = {
   errors,
   users,
   storage_policies: () => [
-    { policy_name: 'default', volume_name: 'default', volume_priority: 1, disks: ['default'], volume_type: 'JBOD', max_data_part_size: 0, move_factor: 0, prefer_not_to_merge: 0, perform_ttl_move_on_insert: 1, load_balancing: 'ROUND_ROBIN' },
-    { policy_name: 'tiered', volume_name: 'hot', volume_priority: 1, disks: ['default'], volume_type: 'JBOD', max_data_part_size: 0, move_factor: 0.1, prefer_not_to_merge: 0, perform_ttl_move_on_insert: 1, load_balancing: 'ROUND_ROBIN' },
-    { policy_name: 'tiered', volume_name: 'cold', volume_priority: 2, disks: ['s3_cold'], volume_type: 'JBOD', max_data_part_size: 0, move_factor: 0, prefer_not_to_merge: 1, perform_ttl_move_on_insert: 0, load_balancing: 'ROUND_ROBIN' },
+    {
+      policy_name: 'default',
+      volume_name: 'default',
+      volume_priority: 1,
+      disks: ['default'],
+      volume_type: 'JBOD',
+      max_data_part_size: 0,
+      move_factor: 0,
+      prefer_not_to_merge: 0,
+      perform_ttl_move_on_insert: 1,
+      load_balancing: 'ROUND_ROBIN',
+    },
+    {
+      policy_name: 'tiered',
+      volume_name: 'hot',
+      volume_priority: 1,
+      disks: ['default'],
+      volume_type: 'JBOD',
+      max_data_part_size: 0,
+      move_factor: 0.1,
+      prefer_not_to_merge: 0,
+      perform_ttl_move_on_insert: 1,
+      load_balancing: 'ROUND_ROBIN',
+    },
+    {
+      policy_name: 'tiered',
+      volume_name: 'cold',
+      volume_priority: 2,
+      disks: ['s3_cold'],
+      volume_type: 'JBOD',
+      max_data_part_size: 0,
+      move_factor: 0,
+      prefer_not_to_merge: 1,
+      perform_ttl_move_on_insert: 0,
+      load_balancing: 'ROUND_ROBIN',
+    },
   ],
-  roles: () => [{ name: 'readonly_role', id: uuid('role:ro'), storage: 'local_directory' }, { name: 'etl_role', id: uuid('role:etl'), storage: 'local_directory' }],
+  roles: () => [
+    { name: 'readonly_role', id: uuid('role:ro'), storage: 'local_directory' },
+    { name: 'etl_role', id: uuid('role:etl'), storage: 'local_directory' },
+  ],
   grants: () => [
     { user_name: 'analyst', role_name: null, access_type: 'SELECT', database: 'analytics', table: null, column: null, is_partial_revoke: 0, grant_option: 0 },
     { user_name: 'etl', role_name: null, access_type: 'INSERT', database: 'analytics', table: null, column: null, is_partial_revoke: 0, grant_option: 0 },
     { user_name: null, role_name: 'readonly_role', access_type: 'SELECT', database: null, table: null, column: null, is_partial_revoke: 0, grant_option: 0 },
   ],
-  role_grants: () => [{ user_name: 'dashboard_ro', role_name: null, granted_role_name: 'readonly_role', granted_role_id: uuid('role:ro'), granted_role_is_default: 1, with_admin_option: 0 }],
-  dictionaries: (ctx) => [{ database: 'analytics', name: 'countries', uuid: uuid('dict:countries'), status: 'LOADED', origin: 'analytics.countries', type: 'Hashed', key: 'UInt64', key_names: ['id'], key_types: ['UInt64'], attribute_names: ['name'], attribute_types: ['String'], bytes_allocated: 1_212_441, hierarchical_index_bytes_allocated: 0, query_count: 120_331, hit_rate: 1, found_rate: 0.99, element_count: 249, load_factor: 0.48, source: 'ClickHouse: analytics.countries_src', lifetime_min: 300, lifetime_max: 600, loading_start_time: Math.floor(ctx.now) - 300, last_successful_update_time: Math.floor(ctx.now) - 300, loading_duration: 0.042, last_exception: '', comment: '' }],
+  role_grants: () => [
+    {
+      user_name: 'dashboard_ro',
+      role_name: null,
+      granted_role_name: 'readonly_role',
+      granted_role_id: uuid('role:ro'),
+      granted_role_is_default: 1,
+      with_admin_option: 0,
+    },
+  ],
+  dictionaries: (ctx) => [
+    {
+      database: 'analytics',
+      name: 'countries',
+      uuid: uuid('dict:countries'),
+      status: 'LOADED',
+      origin: 'analytics.countries',
+      type: 'Hashed',
+      key: 'UInt64',
+      key_names: ['id'],
+      key_types: ['UInt64'],
+      attribute_names: ['name'],
+      attribute_types: ['String'],
+      bytes_allocated: 1_212_441,
+      hierarchical_index_bytes_allocated: 0,
+      query_count: 120_331,
+      hit_rate: 1,
+      found_rate: 0.99,
+      element_count: 249,
+      load_factor: 0.48,
+      source: 'ClickHouse: analytics.countries_src',
+      lifetime_min: 300,
+      lifetime_max: 600,
+      loading_start_time: Math.floor(ctx.now) - 300,
+      last_successful_update_time: Math.floor(ctx.now) - 300,
+      loading_duration: 0.042,
+      last_exception: '',
+      comment: '',
+    },
+  ],
 }
 
 /**

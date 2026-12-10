@@ -4,7 +4,19 @@ import { CHError } from '../errors'
 import type { Expr, Join, OrderItem, Query, Select, TableRef } from '../sql/ast'
 import { bare, type CHType, defaultValue, inner, isArray, isDate, isMap, isTimeLike, supertype, T, tupleElements } from '../types'
 import { runAggregate } from './aggregates'
-import { type Col, type Compiled, compile, type Ctx, evalConst, hasAggregate, type Relation, type Scope, type Session, type WindowSlot } from './compile'
+import {
+  type Col,
+  type Ctx,
+  compile,
+  evalConst,
+  hasAggregate,
+  type Relation,
+  ROW_ENV,
+  type Scope,
+  type Session,
+  type TaggedRow,
+  type WindowSlot,
+} from './compile'
 import { exprName } from './naming'
 import { compareValues, DAY, rowKey, toNumber, truthy } from './values'
 
@@ -65,11 +77,11 @@ function collectAliases(exprs: (Expr | undefined)[], out: Map<string, Expr>): vo
     void top
     switch (e.k) {
       case 'fn':
-        e.args.forEach((a) => walk(a, false))
+        for (const a of e.args) walk(a, false)
         break
       case 'array':
       case 'tuple':
-        e.items.forEach((a) => walk(a, false))
+        for (const a of e.items) walk(a, false)
         break
       case 'cast':
         walk(e.e, false)
@@ -94,12 +106,13 @@ function findArrayJoins(e: Expr | undefined, out: Expr[], aliases: Map<string, E
   if (!e) return
   if (e.k === 'fn') {
     if (e.name.toLowerCase() === 'arrayjoin' && !out.includes(e)) out.push(e)
-    e.args.forEach((a) => findArrayJoins(a, out, aliases, seen))
+    for (const a of e.args) findArrayJoins(a, out, aliases, seen)
   } else if (e.k === 'id' && e.parts.length === 1 && aliases.has(e.parts[0] as string) && !seen.has(e.parts[0] as string)) {
     seen.add(e.parts[0] as string)
     findArrayJoins(aliases.get(e.parts[0] as string), out, aliases, seen)
-  } else if (e.k === 'array' || e.k === 'tuple') e.items.forEach((a) => findArrayJoins(a, out, aliases, seen))
-  else if (e.k === 'cast') findArrayJoins(e.e, out, aliases, seen)
+  } else if (e.k === 'array' || e.k === 'tuple') {
+    for (const a of e.items) findArrayJoins(a, out, aliases, seen)
+  } else if (e.k === 'cast') findArrayJoins(e.e, out, aliases, seen)
   else if (e.k === 'case') {
     findArrayJoins(e.base, out, aliases, seen)
     e.whens.forEach(([a, b]) => {
@@ -173,7 +186,10 @@ function tableFunction(ref: TableRef & { k: 'func' }, s: Session, ctes: Map<stri
     case 'merge': {
       const db = constArg(args[0], s)
       const re = new RegExp(constArg(args[1], s))
-      const names = s.catalog.tableNames(db, s).filter((t) => re.test(t)).sort()
+      const names = s.catalog
+        .tableNames(db, s)
+        .filter((t) => re.test(t))
+        .sort()
       if (!names.length) {
         throw new CHError(60, s.analyzer ? `Unknown table expression identifier 'merge(${db}, ${constArg(args[1], s)})'` : `Table ${db}.merge doesn't exist`)
       }
@@ -355,7 +371,9 @@ function expandStar(e: Expr, cols: Col[]): Expr[] {
   }
   if (e.k === 'columns') {
     const re = new RegExp(e.re)
-    return visible.filter(({ c }) => re.test(c.name) && !e.except?.includes(c.name)).map(({ c, i }) => ({ k: 'id', parts: [`__col${i}`], alias: c.name }) as Expr)
+    return visible
+      .filter(({ c }) => re.test(c.name) && !e.except?.includes(c.name))
+      .map(({ c, i }) => ({ k: 'id', parts: [`__col${i}`], alias: c.name }) as Expr)
   }
   return [e]
 }
@@ -494,7 +512,12 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   const allCols = [...rel.cols, ...rel.cols.map((c, i) => ({ ...c, name: `__col${i}`, quals: [] }))]
   const base = scopeFor(s, allCols, aliases, ctes, sel)
   base.arrayJoins = ajMap
-  let rows = rel.rows.map((r) => [...r, ...r])
+  let rows = rel.rows.map((r) => {
+    const doubled: TaggedRow = [...r, ...r]
+    const env = (r as TaggedRow)[ROW_ENV]
+    if (env) doubled[ROW_ENV] = env
+    return doubled
+  })
 
   for (const cond of [sel.prewhere, sel.where]) {
     if (!cond) continue
@@ -510,7 +533,8 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   const final: Scope = { ...base, grouped, slots: [] }
   if (grouped) {
     const keys = (groupExprs ?? []).map((g) => {
-      if (g.k === 'lit' && typeof g.v === 'number' && Number.isInteger(g.v) && g.v >= 1 && g.v <= selectItems.length) return compile(selectItems[g.v - 1] as Expr, base)
+      if (g.k === 'lit' && typeof g.v === 'number' && Number.isInteger(g.v) && g.v >= 1 && g.v <= selectItems.length)
+        return compile(selectItems[g.v - 1] as Expr, base)
       return compile(g, base)
     })
     const groups = new Map<string, unknown[][]>()
@@ -559,9 +583,10 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     vals: outputs.map((o) => o.c.ev(c)),
     keys: orderSpec.map((x) => (x.c ? x.c.ev(c) : undefined)),
   }))
-  for (const r of out) orderSpec.forEach((x, k) => {
-    if (x.oi >= 0) r.keys[k] = r.vals[x.oi]
-  })
+  for (const r of out)
+    orderSpec.forEach((x, k) => {
+      if (x.oi >= 0) r.keys[k] = r.vals[x.oi]
+    })
 
   if (sel.distinct) {
     const seen = new Set<string>()
@@ -587,7 +612,15 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   const cols: Col[] = outputs.map((o) => ({ name: o.name, type: o.c.type, quals: [] }))
   let resultRows = out.map((r) => r.vals)
   const fillIdx = orderSpec.findIndex((x) => x.o.fill)
-  if (fillIdx >= 0) resultRows = withFill(resultRows, out.map((r) => r.keys), orderSpec, fillIdx, cols, final)
+  if (fillIdx >= 0)
+    resultRows = withFill(
+      resultRows,
+      out.map((r) => r.keys),
+      orderSpec,
+      fillIdx,
+      cols,
+      final
+    )
 
   if (sel.limitBy) {
     const by = sel.limitBy.by.map((e) => {
@@ -614,14 +647,7 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   return { cols, rows: resultRows }
 }
 
-function withFill(
-  rows: unknown[][],
-  keys: unknown[][],
-  orderSpec: { o: OrderItem; oi: number }[],
-  fillIdx: number,
-  cols: Col[],
-  sc: Scope
-): unknown[][] {
+function withFill(rows: unknown[][], keys: unknown[][], orderSpec: { o: OrderItem; oi: number }[], fillIdx: number, cols: Col[], sc: Scope): unknown[][] {
   const spec = orderSpec[fillIdx] as { o: OrderItem; oi: number }
   const col = spec.oi
   if (col < 0) return rows
@@ -632,14 +658,16 @@ function withFill(
   const fromC = ev(fill.from)
   const toC = ev(fill.to)
   const stepC = ev(fill.step)
-  const toKeyNum = (v: unknown, t: CHType) => (isDate(t) && !isDate(type) ? toNumber(v) * DAY : !isDate(t) && isDate(type) ? Math.floor(toNumber(v) / DAY) : toNumber(v))
+  const toKeyNum = (v: unknown, t: CHType) =>
+    isDate(t) && !isDate(type) ? toNumber(v) * DAY : !isDate(t) && isDate(type) ? Math.floor(toNumber(v) / DAY) : toNumber(v)
   let step = 1
   let monthStep = 0
   if (stepC) {
     const sv = toNumber(stepC.ev({ row: [] }))
     const sb = bare(stepC.type).base
     const unitSecs: Record<string, number> = { IntervalSecond: 1, IntervalMinute: 60, IntervalHour: 3600, IntervalDay: DAY, IntervalWeek: 7 * DAY }
-    if (sb === 'IntervalMonth' || sb === 'IntervalQuarter' || sb === 'IntervalYear') monthStep = sv * (sb === 'IntervalYear' ? 12 : sb === 'IntervalQuarter' ? 3 : 1)
+    if (sb === 'IntervalMonth' || sb === 'IntervalQuarter' || sb === 'IntervalYear')
+      monthStep = sv * (sb === 'IntervalYear' ? 12 : sb === 'IntervalQuarter' ? 3 : 1)
     else if (unitSecs[sb]) step = (sv * (unitSecs[sb] as number)) / (isDate(type) ? DAY : 1)
     else step = sv
   } else if (isTimeLike(type) && !isDate(type)) step = 1

@@ -17,7 +17,10 @@ export interface ClusterConfig {
   down: Set<number>
 }
 
-export function parseClusterConfig(env: { INSTANCES?: string; MOCK_CLICKHOUSE_VERSION?: string; DOWN_INSTANCES?: string }, defaultVersion: string): ClusterConfig {
+export function parseClusterConfig(
+  env: { INSTANCES?: string; MOCK_CLICKHOUSE_VERSION?: string; DOWN_INSTANCES?: string },
+  defaultVersion: string
+): ClusterConfig {
   const n = Number.parseInt(env.INSTANCES ?? '3', 10)
   const instances = Number.isFinite(n) && n >= 1 && n <= 16 ? n : 3
   const versions = (env.MOCK_CLICKHOUSE_VERSION ?? defaultVersion)
@@ -39,7 +42,14 @@ export function instanceInfo(cfg: ClusterConfig, index: number, now: number, ver
   // Instances restart weekly, staggered by three hours, so uptime keeps growing.
   const started = Math.floor(now / WEEK) * WEEK - 2 * 86400 - index * 3 * 3600
   const version = fullVersion(versionOverride ?? cfg.versions[Math.min(index, cfg.versions.length - 1)] ?? (cfg.versions[0] as string))
-  return { index, hostName: `chi-fakehouse-${CLUSTER_NAME}-${shard - 1}-${replica - 1}`, shard, replica, uptime: Math.max(1, Math.floor(now) - started), version }
+  return {
+    index,
+    hostName: `chi-fakehouse-${CLUSTER_NAME}-${shard - 1}-${replica - 1}`,
+    shard,
+    replica,
+    uptime: Math.max(1, Math.floor(now) - started),
+    version,
+  }
 }
 
 export function clusterInstances(cfg: ClusterConfig, now: number, versionOverride?: string): InstanceInfo[] {

@@ -51,11 +51,7 @@ export function meetsMinVersion(version: ClickHouseVersion, major: number, minor
  * table it names is in `availableTables`. Falls back to version-only, then to
  * the oldest entry.
  */
-export function selectVersionedSql(
-  sqlDef: string | VersionedSql[],
-  version: ClickHouseVersion | null,
-  availableTables?: ReadonlySet<string>
-): string {
+export function selectVersionedSql(sqlDef: string | VersionedSql[], version: ClickHouseVersion | null, availableTables?: ReadonlySet<string>): string {
   if (typeof sqlDef === 'string') return sqlDef
   if (!Array.isArray(sqlDef) || sqlDef.length === 0) throw new Error('VersionedSql array cannot be empty')
   const first = sqlDef[0] as VersionedSql
@@ -69,15 +65,10 @@ export function selectVersionedSql(
     })
     .map(({ entry }) => entry)
 
-  const pick = (usable: (entry: VersionedSql) => boolean) =>
-    sorted.find((entry) => compareVersions(version, parseVersion(entry.since)) >= 0 && usable(entry))
+  const pick = (usable: (entry: VersionedSql) => boolean) => sorted.find((entry) => compareVersions(version, parseVersion(entry.since)) >= 0 && usable(entry))
 
   const picked =
-    pick(
-      (entry) =>
-        !entry.requires?.length ||
-        (availableTables !== undefined && entry.requires.every((t) => availableTables.has(t)))
-    ) ?? pick(() => true)
+    pick((entry) => !entry.requires?.length || (availableTables !== undefined && entry.requires.every((t) => availableTables.has(t)))) ?? pick(() => true)
   return (picked ?? first).sql
 }
 
@@ -89,10 +80,7 @@ const FALSY = new Set(['0', 'false'])
  * 26.9+ refuses to turn the analyzer off, and `session_timezone` is unknown
  * before 23.8.
  */
-export function dropUnsupportedSettings<T extends Record<string, unknown>>(
-  settings: T,
-  version: ClickHouseVersion | null
-): T {
+export function dropUnsupportedSettings<T extends Record<string, unknown>>(settings: T, version: ClickHouseVersion | null): T {
   if (!version) return settings
   const out: Record<string, unknown> = { ...settings }
   if (meetsMinVersion(version, 26, 9)) {
@@ -108,10 +96,7 @@ export function dropUnsupportedSettings<T extends Record<string, unknown>>(
  * Bind every `{name:Type}` placeholder like chmonitor's query-config audit:
  * the shipped default first, else `''` for strings and `0` for numbers.
  */
-export function bindParams(
-  sql: string,
-  defaults: Record<string, unknown>
-): { bound: Record<string, string>; invented: boolean } {
+export function bindParams(sql: string, defaults: Record<string, unknown>): { bound: Record<string, string>; invented: boolean } {
   const bound: Record<string, string> = {}
   let invented = false
   for (const match of sql.matchAll(/\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^}]+)\}/g)) {

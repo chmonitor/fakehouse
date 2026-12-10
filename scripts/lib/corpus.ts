@@ -6,13 +6,7 @@
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import {
-  bindParams,
-  type ClickHouseVersion,
-  dropUnsupportedSettings,
-  selectVersionedSql,
-  type VersionedSql,
-} from '../../src/versions'
+import { bindParams, type ClickHouseVersion, dropUnsupportedSettings, selectVersionedSql, type VersionedSql } from '../../src/versions'
 
 export interface CorpusEntry {
   id: string
@@ -46,15 +40,9 @@ export type Planned =
       invented: boolean
     }
 
-export function planQuery(
-  entry: CorpusEntry,
-  version: ClickHouseVersion,
-  tables: ReadonlySet<string>,
-  columns: ReadonlySet<string>
-): Planned {
+export function planQuery(entry: CorpusEntry, version: ClickHouseVersion, tables: ReadonlySet<string>, columns: ReadonlySet<string>): Planned {
   if (entry.optional) {
-    const missing =
-      entry.tableCheck.find((t) => !tables.has(t)) ?? entry.columnCheck.find((c) => !columns.has(c))
+    const missing = entry.tableCheck.find((t) => !tables.has(t)) ?? entry.columnCheck.find((c) => !columns.has(c))
     if (missing) return { send: false, reason: `${missing} absent` }
   }
   const sql = selectVersionedSql(entry.sql, version, tables)

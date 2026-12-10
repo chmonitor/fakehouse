@@ -1,16 +1,16 @@
 /** Entry point: run one SQL statement against the simulated cluster. */
 
 import { CLUSTER_NAME, type ClusterConfig, clusterInstances } from '../cluster'
-import { CHError } from '../errors'
 import { type FixtureCtx, type InstanceInfo, systemTable, userTable } from '../data/fixtures'
 import { DATABASES, USER_TABLES } from '../data/model'
 import { profileFor } from '../data/schema'
+import { CHError } from '../errors'
+import type { Select, Statement } from '../sql/ast'
 import { SyntaxFailure } from '../sql/lexer'
 import { parse } from '../sql/parser'
-import type { Select, Statement } from '../sql/ast'
 import { parseType } from '../types'
-import { parseVersion, type ClickHouseVersion } from '../versions'
-import type { Catalog, Col, Relation, Session } from './compile'
+import { type ClickHouseVersion, parseVersion } from '../versions'
+import { type Catalog, type Col, type Relation, ROW_ENV, type Session, type TaggedRow } from './compile'
 import { executeQuery } from './executor'
 import { syntaxError, unknownDatabase, unknownTable } from './messages'
 
@@ -69,7 +69,10 @@ class FixtureCatalog implements Catalog {
       if (name === 'numbers' || name === 'numbers_mt' || name === 'zeros') {
         const n = Math.min(limitHint ?? NUMBERS_CAP, NUMBERS_CAP)
         const col = name === 'zeros' ? 'zero' : 'number'
-        return relation([[col, name === 'zeros' ? 'UInt8' : 'UInt64']], Array.from({ length: n }, (_, i) => [name === 'zeros' ? 0 : i]))
+        return relation(
+          [[col, name === 'zeros' ? 'UInt8' : 'UInt64']],
+          Array.from({ length: n }, (_, i) => [name === 'zeros' ? 0 : i])
+        )
       }
       if (!ctx.profile.columns[`system.${name}`]) throw unknownTable(s, db, name)
       const t = systemTable(name, ctx)
@@ -98,7 +101,14 @@ class FixtureCatalog implements Catalog {
         throw new CHError(279, `All connection tries failed. Log: \n\nCode: 210. DB::NetException: Connection refused (${host}:9000). (NETWORK_ERROR)\n`)
       }
       const inst = this.instances[index] as InstanceInfo
-      parts.push(fn({ ...s, instance: index, env: { ...s.env, hostName: inst.hostName, uptime: inst.uptime, version: inst.version, zkSessionUptime: inst.uptime - 5 } }))
+      const env = { ...s.env, hostName: inst.hostName, uptime: inst.uptime, version: inst.version, zkSessionUptime: inst.uptime - 5 }
+      const part = fn({ ...s, instance: index, env })
+      const rows = part.rows.map((r) => {
+        const tagged: TaggedRow = r.slice()
+        tagged[ROW_ENV] = env
+        return tagged
+      })
+      parts.push({ cols: part.cols, rows })
     }
     const first = parts[0]
     if (!first) return { cols: [], rows: [] }
@@ -108,13 +118,17 @@ class FixtureCatalog implements Catalog {
 
 /** Rewrite the few non-SELECT read statements dashboards send into SELECTs. */
 function rewriteShow(sql: string): string | null {
-  const body = sql.replace(/^\s*(\/\*[\s\S]*?\*\/\s*)*/, '').trim().replace(/;\s*$/, '')
+  const body = sql
+    .replace(/^\s*(\/\*[\s\S]*?\*\/\s*)*/, '')
+    .trim()
+    .replace(/;\s*$/, '')
   let m = /^SHOW\s+DATABASES\b(.*)$/is.exec(body)
   if (m) return `SELECT name FROM system.databases${m[1]}`
   m = /^SHOW\s+TABLES(?:\s+(?:FROM|IN)\s+(\w+))?\b(.*)$/is.exec(body)
   if (m) return `SELECT name FROM system.tables WHERE database = '${m[1] ?? 'default'}'${m[2]}`
   m = /^(?:DESCRIBE|DESC)\s+(?:TABLE\s+)?(?:(\w+)\.)?(\w+)\b(.*)$/is.exec(body)
-  if (m) return `SELECT name, type, '' AS default_type, '' AS default_expression, comment, '' AS codec_expression, '' AS ttl_expression FROM system.columns WHERE database = '${m[1] ?? 'default'}' AND table = '${m[2]}'${m[3]}`
+  if (m)
+    return `SELECT name, type, '' AS default_type, '' AS default_expression, comment, '' AS codec_expression, '' AS ttl_expression FROM system.columns WHERE database = '${m[1] ?? 'default'}' AND table = '${m[2]}'${m[3]}`
   m = /^EXISTS\s+(?:TABLE\s+)?(?:(\w+)\.)?(\w+)\b(.*)$/is.exec(body)
   if (m) return `SELECT toUInt8(count() > 0) AS result FROM system.tables WHERE database = '${m[1] ?? 'default'}' AND name = '${m[2]}'${m[3]}`
   return null

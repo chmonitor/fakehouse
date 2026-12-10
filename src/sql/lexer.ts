@@ -13,7 +13,36 @@ export interface Token {
   param?: { name: string; type: string }
 }
 
-const OPS = ['->', '<=>', '<>', '!=', '>=', '<=', '==', '||', '::', '(', ')', '[', ']', ',', '.', '+', '-', '*', '/', '%', '=', '<', '>', '?', ':', ';', '{', '}']
+const OPS = [
+  '->',
+  '<=>',
+  '<>',
+  '!=',
+  '>=',
+  '<=',
+  '==',
+  '||',
+  '::',
+  '(',
+  ')',
+  '[',
+  ']',
+  ',',
+  '.',
+  '+',
+  '-',
+  '*',
+  '/',
+  '%',
+  '=',
+  '<',
+  '>',
+  '?',
+  ':',
+  ';',
+  '{',
+  '}',
+]
 
 /** A parse failure; the engine rewrites the message in the dialect of the target version. */
 export class SyntaxFailure extends CHError {
@@ -110,7 +139,13 @@ export function tokenize(sql: string): Token[] {
     const prev = tokens[tokens.length - 1]
     const afterDot = prev?.kind === 'op' && prev.value === '.'
     const num = /^(0x[0-9a-fA-F]+|0b[01]+|(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?)/.exec(sql.slice(i))
-    if (num && (/\d/.test(c) || (c === '.' && /\d/.test(sql[i + 1] ?? '') && !(prev && (prev.kind === 'ident' || prev.kind === 'qident' || (prev.kind === 'op' && (prev.value === ')' || prev.value === ']'))))))) {
+    if (
+      num &&
+      (/\d/.test(c) ||
+        (c === '.' &&
+          /\d/.test(sql[i + 1] ?? '') &&
+          !(prev && (prev.kind === 'ident' || prev.kind === 'qident' || (prev.kind === 'op' && (prev.value === ')' || prev.value === ']'))))))
+    ) {
       // `t.1` is a tuple element access: lex the digits alone.
       const text = afterDot ? (/^\d+/.exec(sql.slice(i)) as RegExpExecArray)[0] : num[0]
       tokens.push({ kind: 'number', value: text, pos: i })

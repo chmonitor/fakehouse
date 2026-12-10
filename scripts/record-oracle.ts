@@ -20,8 +20,8 @@ import { join } from 'node:path'
 import { parseVersion } from '../src/versions'
 import { ClickHouseServer, type HttpResult } from './lib/clickhouse-server'
 import { loadCorpus, planQuery } from './lib/corpus'
-import { scrub } from './lib/scrub'
 import { EMPTY_SELECT, ERROR_PROBES, TEXT_FORMATS, TYPED_SELECT } from './lib/samples'
+import { scrub } from './lib/scrub'
 
 const ROOT = join(import.meta.dir, '..')
 const VOLATILE_HEADERS = new Set(['date', 'x-clickhouse-query-id', 'x-clickhouse-summary', 'keep-alive', 'connection', 'content-length'])
@@ -38,8 +38,7 @@ function errorOf(r: HttpResult) {
   return { code, name, message: (r.text.trim().split('\n')[0] ?? '').slice(0, 500) }
 }
 
-const clip = (v: unknown): unknown =>
-  typeof v === 'string' ? v.slice(0, 120) : Array.isArray(v) ? v.slice(0, 5).map(clip) : v
+const clip = (v: unknown): unknown => (typeof v === 'string' ? v.slice(0, 120) : Array.isArray(v) ? v.slice(0, 5).map(clip) : v)
 
 export async function record(server: ClickHouseServer) {
   await server.warmUp()
@@ -49,17 +48,16 @@ export async function record(server: ClickHouseServer) {
   const tables = lines(await server.text("SELECT database || '.' || name FROM system.tables ORDER BY 1 FORMAT TSV"))
   const colRows = (
     JSON.parse(
-      await server.text(
-        "SELECT table, name, type, default_kind FROM system.columns WHERE database = 'system' ORDER BY table, position FORMAT JSONCompact"
-      )
+      await server.text("SELECT table, name, type, default_kind FROM system.columns WHERE database = 'system' ORDER BY table, position FORMAT JSONCompact")
     ) as { data: [string, string, string, string][] }
   ).data
   const columns: Record<string, [string, string][]> = {}
   // ALIAS columns exist in the schema but SELECT * leaves them out.
   const aliasColumns: Record<string, string[]> = {}
   for (const [table, name, type, kind] of colRows) {
-    ;(columns[`system.${table}`] ??= []).push([name, type])
-    if (kind === 'ALIAS') (aliasColumns[`system.${table}`] ??= []).push(name)
+    const key = `system.${table}`
+    columns[key] = [...(columns[key] ?? []), [name, type]]
+    if (kind === 'ALIAS') aliasColumns[key] = [...(aliasColumns[key] ?? []), name]
   }
   const settingRows = (table: string) =>
     server
@@ -71,9 +69,7 @@ export async function record(server: ClickHouseServer) {
   const functions = lines(await server.text('SELECT name FROM system.functions ORDER BY name FORMAT TSV'))
   const formats = lines(await server.text('SELECT name FROM system.formats WHERE is_output ORDER BY name FORMAT TSV'))
   const errorNames: Record<string, string> = {}
-  for (const row of lines(
-    await server.text("SELECT number, errorCodeToName(number) FROM numbers(1100) WHERE errorCodeToName(number) != '' FORMAT TSV")
-  )) {
+  for (const row of lines(await server.text("SELECT number, errorCodeToName(number) FROM numbers(1100) WHERE errorCodeToName(number) != '' FORMAT TSV"))) {
     const [code, name] = row.split('\t') as [string, string]
     errorNames[code] = name
   }
@@ -119,7 +115,21 @@ export async function record(server: ClickHouseServer) {
       sample: body.data.slice(0, 2).map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, clip(v)]))),
     }
   }
-  return { version, tables, columns, aliasColumns, settings, settingValues, mergeTreeSettings, functions, formats, errorNames, formatSamples, errorSamples, queries }
+  return {
+    version,
+    tables,
+    columns,
+    aliasColumns,
+    settings,
+    settingValues,
+    mergeTreeSettings,
+    functions,
+    formats,
+    errorNames,
+    formatSamples,
+    errorSamples,
+    queries,
+  }
 }
 
 async function main() {

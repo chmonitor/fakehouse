@@ -10,5 +10,11 @@ const o: Oracle = JSON.parse(readFileSync(join(import.meta.dir, '../corpus/oracl
 const entry = loadCorpus().queries.find((q) => q.id === id)
 if (!entry) throw new Error(`no corpus entry ${id}`)
 const r = runCorpusEntry(entry, o)
-console.log(JSON.stringify({ plan: r.plan, error: r.error, meta: r.result?.meta, rows: r.result?.rows.slice(0, 5), nrows: r.result?.rows.length, want: o.queries[id] }, (_k, v) => (typeof v === 'bigint' ? String(v) : v instanceof Map ? Object.fromEntries(v) : v), 1))
+console.log(
+  JSON.stringify(
+    { plan: r.plan, error: r.error, meta: r.result?.meta, rows: r.result?.rows.slice(0, 5), nrows: r.result?.rows.length, want: o.queries[id] },
+    (_k, v) => (typeof v === 'bigint' ? String(v) : v instanceof Map ? Object.fromEntries(v) : v),
+    1
+  )
+)
 console.log(classify(entry, o))

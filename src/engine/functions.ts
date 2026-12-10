@@ -7,12 +7,37 @@
 
 import { CHError } from '../errors'
 import {
-  bare, type CHType, decimalScale, inner, INT_BITS, intType, isArray, isDate, isDateTime, isDateTime64, isDecimal, isFloat, isInt,
-  isMap, isNothing, isStringType, isTimeLike, isTuple, isUnsigned, makeNullable, stripLC, stripNullable, supertype, T, tupleElements,
-  typeTimezone, typeToString, enumValues,
+  bare,
+  type CHType,
+  decimalScale,
+  enumValues,
+  INT_BITS,
+  inner,
+  intType,
+  isArray,
+  isDate,
+  isDateTime,
+  isDateTime64,
+  isDecimal,
+  isFloat,
+  isInt,
+  isMap,
+  isNothing,
+  isStringType,
+  isTimeLike,
+  isTuple,
+  isUnsigned,
+  makeNullable,
+  stripLC,
+  stripNullable,
+  supertype,
+  T,
+  tupleElements,
+  typeTimezone,
+  typeToString,
 } from '../types'
 import { floatText, valueText } from './text'
-import { civil, compareValues, DAY, formatDate, parseDate, parseDateTime, toEpochSeconds, toNumber, truthy, tzOffset } from './values'
+import { civil, compareValues, DAY, parseDate, parseDateTime, toEpochSeconds, toNumber, truthy, tzOffset } from './values'
 
 export interface Arg {
   type: CHType
@@ -48,10 +73,12 @@ const U64 = T('UInt64')
 const I64 = T('Int64')
 const F64 = T('Float64')
 
-const illegal = (fn: string, t: CHType, n = 1) =>
-  new CHError(43, `Illegal type ${typeToString(t)} of argument #${n} of function ${fn}`)
+const illegal = (fn: string, t: CHType, n = 1) => new CHError(43, `Illegal type ${typeToString(t)} of argument #${n} of function ${fn}`)
 
-const fixed = (t: CHType): ScalarDef['ret'] => () => t
+const fixed =
+  (t: CHType): ScalarDef['ret'] =>
+  () =>
+    t
 
 function bits(t: CHType): number {
   const b = bare(t)
@@ -112,8 +139,14 @@ export function arithmeticType(op: string, a: CHType, b: CHType): CHType {
 
 function intervalSeconds(t: CHType): number {
   const m: Record<string, number> = {
-    IntervalNanosecond: 1e-9, IntervalMicrosecond: 1e-6, IntervalMillisecond: 1e-3, IntervalSecond: 1, IntervalMinute: 60,
-    IntervalHour: 3600, IntervalDay: DAY, IntervalWeek: 7 * DAY,
+    IntervalNanosecond: 1e-9,
+    IntervalMicrosecond: 1e-6,
+    IntervalMillisecond: 1e-3,
+    IntervalSecond: 1,
+    IntervalMinute: 60,
+    IntervalHour: 3600,
+    IntervalDay: DAY,
+    IntervalWeek: 7 * DAY,
   }
   return m[bare(t).base] ?? 0
 }
@@ -161,17 +194,25 @@ function arith(op: string): ScalarDef {
       const q = toNumber(y)
       let r: number
       switch (op) {
-        case 'plus': r = p + q; break
-        case 'minus': r = p - q; break
-        case 'multiply': r = p * q; break
-        case 'divide': return p / q
+        case 'plus':
+          r = p + q
+          break
+        case 'minus':
+          r = p - q
+          break
+        case 'multiply':
+          r = p * q
+          break
+        case 'divide':
+          return p / q
         case 'intDiv':
           if (q === 0) throw new CHError(153, 'Division by zero')
           return Math.trunc(p / q)
         case 'modulo':
           if (q === 0 && !isFloat(ret)) throw new CHError(153, 'Division by zero')
           return p % q
-        default: r = Number.NaN
+        default:
+          r = Number.NaN
       }
       if (isInt(ret)) return wrapInt(r, ret)
       return r
@@ -206,9 +247,9 @@ function wrapInt(r: number, t: CHType): number | bigint {
 
 function comparable(a: unknown, at: CHType, b: unknown, bt: CHType, tz: string): [unknown, unknown] {
   // Strings compared to dates are parsed as dates.
-  if (isTimeLike(at) && typeof b === 'string') return [toEpochSeconds(a, at, tz), toEpochSeconds(b, isDate(at) ? T('DateTime') : at, tz) ]
+  if (isTimeLike(at) && typeof b === 'string') return [toEpochSeconds(a, at, tz), toEpochSeconds(b, isDate(at) ? T('DateTime') : at, tz)]
   if (isTimeLike(bt) && typeof a === 'string') return [toEpochSeconds(a, isDate(bt) ? T('DateTime') : bt, tz), toEpochSeconds(b, bt, tz)]
-  if (isTimeLike(at) && isTimeLike(bt) && (isDate(at) !== isDate(bt))) return [toEpochSeconds(a, at, tz), toEpochSeconds(b, bt, tz)]
+  if (isTimeLike(at) && isTimeLike(bt) && isDate(at) !== isDate(bt)) return [toEpochSeconds(a, at, tz), toEpochSeconds(b, bt, tz)]
   if (typeof a === 'boolean') a = a ? 1 : 0
   if (typeof b === 'boolean') b = b ? 1 : 0
   if (typeof a === 'string' && typeof b === 'number') return [Number(a), b]
@@ -257,7 +298,11 @@ export function re2(pattern: string, global = false): RegExp {
       if ((m[1] as string).includes('s')) flags += 's'
       if ((m[1] as string).includes('m')) flags += 'm'
     }
-    p = p.replace(/\\x([0-9a-fA-F]{2})/g, '\\x$1').replace(/\\z/g, '$').replace(/\\A/g, '^').replace(/\(\?P</g, '(?<')
+    p = p
+      .replace(/\\x([0-9a-fA-F]{2})/g, '\\x$1')
+      .replace(/\\z/g, '$')
+      .replace(/\\A/g, '^')
+      .replace(/\(\?P</g, '(?<')
     try {
       r = new RegExp(p, flags)
     } catch {
@@ -312,8 +357,15 @@ export function formatReadableQuantity(x: number): string {
 }
 
 const DELTA_UNITS: [string, number][] = [
-  ['years', 365 * DAY], ['months', 30.5 * DAY], ['days', DAY], ['hours', 3600], ['minutes', 60], ['seconds', 1],
-  ['milliseconds', 1e-3], ['microseconds', 1e-6], ['nanoseconds', 1e-9],
+  ['years', 365 * DAY],
+  ['months', 30.5 * DAY],
+  ['days', DAY],
+  ['hours', 3600],
+  ['minutes', 60],
+  ['seconds', 1],
+  ['milliseconds', 1e-3],
+  ['microseconds', 1e-6],
+  ['nanoseconds', 1e-9],
 ]
 export function formatReadableTimeDelta(x: number, maxUnit = 'years', minUnit = 'seconds'): string {
   if (!Number.isFinite(x)) return floatText(x)
@@ -409,7 +461,7 @@ function formatPattern(pattern: string, args: string[]): string {
   })
 }
 
-function sqlLiteralText(v: unknown, t: CHType, tz: string): string {
+function _sqlLiteralText(v: unknown, t: CHType, tz: string): string {
   return valueText(v, t, tz, false)
 }
 
@@ -486,7 +538,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v) => v.find((x) => x !== null) ?? null,
     nulls: 'skip',
   },
-  assumeNotNull: { ret: (a) => stripNullable((a[0] as Arg).type), run: (v, a) => v[0] ?? null, nulls: 'skip' },
+  assumeNotNull: { ret: (a) => stripNullable((a[0] as Arg).type), run: (v, _a) => v[0] ?? null, nulls: 'skip' },
   toNullable: { ret: (a) => makeNullable((a[0] as Arg).type), run: (v) => v[0], nulls: 'skip' },
   least: {
     ret: (a) => supertype(a.map((x) => x.type)) ?? (a[0] as Arg).type,
@@ -511,8 +563,20 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       return t.base === 'Float32' ? Math.fround(out) : out
     },
   },
-  floor: { ret: (a) => bare((a[0] as Arg).type), run: (v) => { const f = 10 ** toNumber(v[1] ?? 0); return Math.floor(toNumber(v[0]) * f) / f } },
-  ceil: { ret: (a) => bare((a[0] as Arg).type), run: (v) => { const f = 10 ** toNumber(v[1] ?? 0); return Math.ceil(toNumber(v[0]) * f) / f } },
+  floor: {
+    ret: (a) => bare((a[0] as Arg).type),
+    run: (v) => {
+      const f = 10 ** toNumber(v[1] ?? 0)
+      return Math.floor(toNumber(v[0]) * f) / f
+    },
+  },
+  ceil: {
+    ret: (a) => bare((a[0] as Arg).type),
+    run: (v) => {
+      const f = 10 ** toNumber(v[1] ?? 0)
+      return Math.ceil(toNumber(v[0]) * f) / f
+    },
+  },
   log10: { ret: fixed(F64), run: (v) => Math.log10(toNumber(v[0])) },
   log: { ret: fixed(F64), run: (v) => Math.log(toNumber(v[0])) },
   sqrt: { ret: fixed(F64), run: (v) => Math.sqrt(toNumber(v[0])) },
@@ -525,11 +589,26 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   toFloat64: { ret: fixed(F64), run: (v) => (typeof v[0] === 'string' ? Number(v[0]) : toNumber(v[0])) },
   toFloat32: { ret: fixed(T('Float32')), run: (v) => Math.fround(toNumber(v[0])) },
-  toFloat64OrZero: { ret: fixed(F64), run: (v) => { const n = Number(v[0]); return Number.isNaN(n) ? 0 : n } },
-  toFloat64OrNull: { ret: fixed(makeNullable(F64)), run: (v) => { const n = Number(v[0]); return Number.isNaN(n) || str(v[0]).trim() === '' ? null : n } },
+  toFloat64OrZero: {
+    ret: fixed(F64),
+    run: (v) => {
+      const n = Number(v[0])
+      return Number.isNaN(n) ? 0 : n
+    },
+  },
+  toFloat64OrNull: {
+    ret: fixed(makeNullable(F64)),
+    run: (v) => {
+      const n = Number(v[0])
+      return Number.isNaN(n) || str(v[0]).trim() === '' ? null : n
+    },
+  },
   toDecimal64: {
     ret: (a) => T(`Decimal(18, ${Number((a[1] as Arg).value ?? 0)})`),
-    run: (v) => { const f = 10 ** toNumber(v[1]); return Math.trunc(toNumber(v[0]) * f) / f },
+    run: (v) => {
+      const f = 10 ** toNumber(v[1])
+      return Math.trunc(toNumber(v[0]) * f) / f
+    },
   },
   toBool: { ret: fixed(T('Bool')), run: (v) => truthy(v[0]) },
   toDate: {
@@ -559,17 +638,27 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   toDateTime64: {
     ret: (a) => T(a[2]?.value ? `DateTime64(${a[1]?.value}, '${a[2].value}')` : `DateTime64(${a[1]?.value ?? 3})`),
-    run: (v, a, _r, env) => (typeof v[0] === 'string' ? parseDateTime(v[0], v[2] ? str(v[2]) : env.tz) ?? 0 : toEpochSeconds(v[0], (a[0] as Arg).type, env.tz)),
+    run: (v, a, _r, env) =>
+      typeof v[0] === 'string' ? (parseDateTime(v[0], v[2] ? str(v[2]) : env.tz) ?? 0) : toEpochSeconds(v[0], (a[0] as Arg).type, env.tz),
   },
   toUnixTimestamp: { ret: fixed(U32), run: (v, a, _r, env) => Math.floor(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz)) },
   toHour: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), typeTimezone((a[0] as Arg).type) ?? env.tz).h },
   toMinute: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), typeTimezone((a[0] as Arg).type) ?? env.tz).mi },
   toSecond: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz).s },
-  toDayOfWeek: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), isDate((a[0] as Arg).type) ? 'UTC' : env.tz).dow },
+  toDayOfWeek: {
+    ret: fixed(U8),
+    run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), isDate((a[0] as Arg).type) ? 'UTC' : env.tz).dow,
+  },
   toDayOfMonth: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz).d },
   toMonth: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz).m },
   toYear: { ret: fixed(T('UInt16')), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz).y },
-  toYYYYMM: { ret: fixed(U32), run: (v, a, _r, env) => { const c = civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz); return c.y * 100 + c.m } },
+  toYYYYMM: {
+    ret: fixed(U32),
+    run: (v, a, _r, env) => {
+      const c = civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz)
+      return c.y * 100 + c.m
+    },
+  },
   toStartOfMinute: startOf(60),
   toStartOfFiveMinutes: startOf(300),
   toStartOfFiveMinute: startOf(300),
@@ -588,8 +677,20 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       return Math.floor((secs + off) / step) * step - off
     },
   },
-  toMonday: { ret: fixed(T('Date')), run: (v, a, _r, env) => { const d = FUNCTIONS.toDate?.run(v, a, T('Date'), env) as number; return d - ((d + 3) % 7) } },
-  toStartOfMonth: { ret: fixed(T('Date')), run: (v, a, _r, env) => { const c = civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz); return Date.UTC(c.y, c.m - 1, 1) / 1000 / DAY } },
+  toMonday: {
+    ret: fixed(T('Date')),
+    run: (v, a, _r, env) => {
+      const d = FUNCTIONS.toDate?.run(v, a, T('Date'), env) as number
+      return d - ((d + 3) % 7)
+    },
+  },
+  toStartOfMonth: {
+    ret: fixed(T('Date')),
+    run: (v, a, _r, env) => {
+      const c = civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz)
+      return Date.UTC(c.y, c.m - 1, 1) / 1000 / DAY
+    },
+  },
   now: {
     ret: (a) => (a[0]?.value ? T(`DateTime('${a[0].value}')`) : T('DateTime')),
     run: (_v, _a, _r, env) => Math.floor(env.now),
@@ -703,13 +804,23 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   format: {
     ret: fixed(S),
-    run: (v, a, _r, env) => formatPattern(str(v[0]), v.slice(1).map((x, i) => (typeof x === 'string' ? x : valueText(x, (a[i + 1] as Arg).type, env.tz)))),
+    run: (v, a, _r, env) =>
+      formatPattern(
+        str(v[0]),
+        v.slice(1).map((x, i) => (typeof x === 'string' ? x : valueText(x, (a[i + 1] as Arg).type, env.tz)))
+      ),
   },
   encodeURLComponent: { ret: fixed(S), run: (v) => encodeURIComponent(str(v[0])) },
   decodeURLComponent: { ret: fixed(S), run: (v) => decodeURIComponent(str(v[0])) },
   hex: {
     ret: fixed(S),
-    run: (v) => (typeof v[0] === 'string' ? [...new TextEncoder().encode(v[0])].map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase() : toNumber(v[0]).toString(16).toUpperCase().padStart(2, '0')),
+    run: (v) =>
+      typeof v[0] === 'string'
+        ? [...new TextEncoder().encode(v[0])]
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('')
+            .toUpperCase()
+        : toNumber(v[0]).toString(16).toUpperCase().padStart(2, '0'),
   },
   normalizeQuery: {
     ret: fixed(S),
@@ -751,8 +862,20 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       return v.length === 4 ? v[3] : v[0]
     },
   },
-  JSONExtractString: { ret: fixed(S), run: (v) => { const x = jsonPath(v[0], v.slice(1)); return typeof x === 'string' ? x : '' } },
-  JSONExtractRaw: { ret: fixed(S), run: (v) => { const x = jsonPath(v[0], v.slice(1)); return x === undefined ? '' : JSON.stringify(x) } },
+  JSONExtractString: {
+    ret: fixed(S),
+    run: (v) => {
+      const x = jsonPath(v[0], v.slice(1))
+      return typeof x === 'string' ? x : ''
+    },
+  },
+  JSONExtractRaw: {
+    ret: fixed(S),
+    run: (v) => {
+      const x = jsonPath(v[0], v.slice(1))
+      return x === undefined ? '' : JSON.stringify(x)
+    },
+  },
   JSONExtractInt: { ret: fixed(I64), run: (v) => Math.trunc(Number(jsonPath(v[0], v.slice(1)) ?? 0)) || 0 },
   JSONExtractUInt: { ret: fixed(U64), run: (v) => Math.trunc(Number(jsonPath(v[0], v.slice(1)) ?? 0)) || 0 },
   JSONExtractFloat: { ret: fixed(F64), run: (v) => Number(jsonPath(v[0], v.slice(1)) ?? 0) || 0 },
@@ -768,7 +891,11 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   formatRowNoNewline: {
     ret: fixed(S),
-    run: (v, a, _r, env) => v.slice(1).map((x, i) => valueText(x, (a[i + 1] as Arg).type, env.tz)).join('\t'),
+    run: (v, a, _r, env) =>
+      v
+        .slice(1)
+        .map((x, i) => valueText(x, (a[i + 1] as Arg).type, env.tz))
+        .join('\t'),
   },
   arrayElement: {
     ret: (a) => {
@@ -823,24 +950,52 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
     run: (v) => (v[0] as unknown[]).flat(Number.POSITIVE_INFINITY),
   },
-  arrayMax: { ret: (a) => inner(bare((a[0] as Arg).type)), run: (v) => (v[0] as unknown[]).reduce((m: unknown, x) => (m === undefined || compareValues(x, m) > 0 ? x : m), undefined) ?? 0 },
-  arrayMin: { ret: (a) => inner(bare((a[0] as Arg).type)), run: (v) => (v[0] as unknown[]).reduce((m: unknown, x) => (m === undefined || compareValues(x, m) < 0 ? x : m), undefined) ?? 0 },
+  arrayMax: {
+    ret: (a) => inner(bare((a[0] as Arg).type)),
+    run: (v) => (v[0] as unknown[]).reduce((m: unknown, x) => (m === undefined || compareValues(x, m) > 0 ? x : m), undefined) ?? 0,
+  },
+  arrayMin: {
+    ret: (a) => inner(bare((a[0] as Arg).type)),
+    run: (v) => (v[0] as unknown[]).reduce((m: unknown, x) => (m === undefined || compareValues(x, m) < 0 ? x : m), undefined) ?? 0,
+  },
   arraySum: { ret: (a) => sumType(inner(bare((a[0] as Arg).type))), run: (v) => (v[0] as unknown[]).reduce((s: number, x) => s + toNumber(x), 0) },
   arraySort: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].sort(compareValues) },
   arrayReverse: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].reverse() },
   arrayDistinct: { ret: (a) => bare((a[0] as Arg).type), run: (v) => uniqueValues(v[0] as unknown[]) },
-  arraySlice: { ret: (a) => bare((a[0] as Arg).type), run: (v) => { const arr = v[0] as unknown[]; const o = toNumber(v[1]); const s = o > 0 ? o - 1 : arr.length + o; return arr.slice(s, v[2] === undefined ? undefined : s + toNumber(v[2])) } },
+  arraySlice: {
+    ret: (a) => bare((a[0] as Arg).type),
+    run: (v) => {
+      const arr = v[0] as unknown[]
+      const o = toNumber(v[1])
+      const s = o > 0 ? o - 1 : arr.length + o
+      return arr.slice(s, v[2] === undefined ? undefined : s + toNumber(v[2]))
+    },
+  },
   arrayConcat: { ret: (a) => bare((a[0] as Arg).type), run: (v) => (v as unknown[][]).flat(1) },
   arrayZip: {
     ret: (a) => ({ base: 'Array', args: [{ base: 'Tuple', args: a.map((x) => inner(bare(x.type))) }] }),
     run: (v) => (v[0] as unknown[]).map((_, i) => (v as unknown[][]).map((arr) => arr[i])),
   },
-  range: { ret: fixed(T('Array(UInt64)')), run: (v) => { const n = toNumber(v[v.length === 1 ? 0 : 1]); const s = v.length === 1 ? 0 : toNumber(v[0]); return Array.from({ length: Math.max(0, n - s) }, (_, i) => s + i) } },
+  range: {
+    ret: fixed(T('Array(UInt64)')),
+    run: (v) => {
+      const n = toNumber(v[v.length === 1 ? 0 : 1])
+      const s = v.length === 1 ? 0 : toNumber(v[0])
+      return Array.from({ length: Math.max(0, n - s) }, (_, i) => s + i)
+    },
+  },
   tuple: { ret: (a) => ({ base: 'Tuple', args: a.map((x) => x.type) }), run: (v) => v, nulls: 'skip' },
   array: { ret: (a) => ({ base: 'Array', args: [supertype(a.map((x) => x.type)) ?? S] }), run: (v) => v, nulls: 'skip' },
   map: {
-    ret: (a) => ({ base: 'Map', args: [supertype(a.filter((_, i) => i % 2 === 0).map((x) => x.type)) ?? S, supertype(a.filter((_, i) => i % 2 === 1).map((x) => x.type)) ?? S] }),
-    run: (v) => { const m = new Map(); for (let i = 0; i + 1 < v.length; i += 2) m.set(v[i], v[i + 1]); return m },
+    ret: (a) => ({
+      base: 'Map',
+      args: [supertype(a.filter((_, i) => i % 2 === 0).map((x) => x.type)) ?? S, supertype(a.filter((_, i) => i % 2 === 1).map((x) => x.type)) ?? S],
+    }),
+    run: (v) => {
+      const m = new Map()
+      for (let i = 0; i + 1 < v.length; i += 2) m.set(v[i], v[i + 1])
+      return m
+    },
   },
   mapKeys: { ret: (a) => ({ base: 'Array', args: [inner(bare((a[0] as Arg).type), 0)] }), run: (v) => [...(v[0] as Map<unknown, unknown>).keys()] },
   mapValues: { ret: (a) => ({ base: 'Array', args: [inner(bare((a[0] as Arg).type), 1)] }), run: (v) => [...(v[0] as Map<unknown, unknown>).values()] },
@@ -848,9 +1003,21 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   toLowCardinality: { ret: (a) => ({ base: 'LowCardinality', args: [(a[0] as Arg).type] }), run: (v) => v[0] },
   toUUID: { ret: fixed(T('UUID')), run: (v) => str(v[0]) },
   toIPv4: { ret: fixed(T('IPv4')), run: (v) => str(v[0]) },
-  IPv4NumToString: { ret: fixed(S), run: (v) => { const n = toNumber(v[0]); return [24, 16, 8, 0].map((s) => (n >>> s) & 255).join('.') } },
+  IPv4NumToString: {
+    ret: fixed(S),
+    run: (v) => {
+      const n = toNumber(v[0])
+      return [24, 16, 8, 0].map((s) => (n >>> s) & 255).join('.')
+    },
+  },
   sleep: { ret: fixed(U8), run: () => 0 },
-  throwIf: { ret: fixed(U8), run: (v) => { if (truthy(v[0])) throw new CHError(395, str(v[1] ?? 'Value passed to \'throwIf\' function is non-zero')); return 0 } },
+  throwIf: {
+    ret: fixed(U8),
+    run: (v) => {
+      if (truthy(v[0])) throw new CHError(395, str(v[1] ?? "Value passed to 'throwIf' function is non-zero"))
+      return 0
+    },
+  },
   ignore: { ret: fixed(U8), run: () => 0, nulls: 'skip' },
   identity: { ret: (a) => (a[0] as Arg).type, run: (v) => v[0], nulls: 'skip' },
   char: { ret: fixed(S), run: (v) => String.fromCharCode(...v.map((x) => toNumber(x) & 0xff)) },
@@ -858,12 +1025,40 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
 }
 
 // Functions that opt out of ClickHouse's default LowCardinality handling.
-for (const name of ['isNull', 'isNotNull', 'ifNull', 'coalesce', 'assumeNotNull', 'toTypeName', 'toColumnTypeName', 'toLowCardinality', 'nullIf', 'CAST', '_CAST', 'arrayElement', 'tupleElement', 'in', 'notIn', 'has', 'hasAny', 'indexOf']) {
+for (const name of [
+  'isNull',
+  'isNotNull',
+  'ifNull',
+  'coalesce',
+  'assumeNotNull',
+  'toTypeName',
+  'toColumnTypeName',
+  'toLowCardinality',
+  'nullIf',
+  'CAST',
+  '_CAST',
+  'arrayElement',
+  'tupleElement',
+  'in',
+  'notIn',
+  'has',
+  'hasAny',
+  'indexOf',
+]) {
   const def = FUNCTIONS[name]
   if (def) def.lc = false
 }
 
-for (const [name, sz] of [['UInt8', 8], ['UInt16', 16], ['UInt32', 32], ['UInt64', 64], ['Int8', 8], ['Int16', 16], ['Int32', 32], ['Int64', 64]] as const) {
+for (const [name, sz] of [
+  ['UInt8', 8],
+  ['UInt16', 16],
+  ['UInt32', 32],
+  ['UInt64', 64],
+  ['Int8', 8],
+  ['Int16', 16],
+  ['Int32', 32],
+  ['Int64', 64],
+] as const) {
   void sz
   FUNCTIONS[`to${name}`] = toInt(name, 'throw')
   FUNCTIONS[`to${name}OrZero`] = toInt(name, 'zero')
@@ -891,10 +1086,52 @@ FUNCTIONS.notILike = FUNCTIONS.notILike as ScalarDef
 
 /** Case-insensitive names ClickHouse accepts in any case. */
 const CASE_INSENSITIVE = new Set([
-  'round', 'nullif', 'coalesce', 'ifnull', 'concat', 'substring', 'substr', 'lower', 'upper', 'length', 'abs', 'floor', 'ceil', 'least',
-  'greatest', 'now', 'today', 'yesterday', 'position', 'replace', 'trim', 'ltrim', 'rtrim', 'lcase', 'ucase', 'locate', 'datediff', 'log10',
-  'log', 'sqrt', 'exp', 'pow', 'version', 'timezone', 'hostname', 'tostring', 'date_diff', 'timestamp_diff', 'current_database', 'database',
-  'left', 'right', 'reverse', 'mid', 'if', 'multiif',
+  'round',
+  'nullif',
+  'coalesce',
+  'ifnull',
+  'concat',
+  'substring',
+  'substr',
+  'lower',
+  'upper',
+  'length',
+  'abs',
+  'floor',
+  'ceil',
+  'least',
+  'greatest',
+  'now',
+  'today',
+  'yesterday',
+  'position',
+  'replace',
+  'trim',
+  'ltrim',
+  'rtrim',
+  'lcase',
+  'ucase',
+  'locate',
+  'datediff',
+  'log10',
+  'log',
+  'sqrt',
+  'exp',
+  'pow',
+  'version',
+  'timezone',
+  'hostname',
+  'tostring',
+  'date_diff',
+  'timestamp_diff',
+  'current_database',
+  'database',
+  'left',
+  'right',
+  'reverse',
+  'mid',
+  'if',
+  'multiif',
 ])
 const LOWER = new Map(Object.keys(FUNCTIONS).map((k) => [k.toLowerCase(), k]))
 

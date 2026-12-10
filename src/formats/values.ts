@@ -1,6 +1,6 @@
 /** Per-format value serialisation. Values follow src/engine/values.ts conventions. */
 
-import { floatText, decimalText, valueText } from '../engine/text'
+import { decimalText, floatText, valueText } from '../engine/text'
 import { bare, type CHType, decimalScale, inner, isDecimal, isFloat, isInt, tupleElements, typeTimezone } from '../types'
 
 export const NULL_GLYPH = 'ᴺᵁᴸᴸ'
@@ -99,7 +99,10 @@ export function tsvValue(v: unknown, t: CHType, tz: string, raw = false): string
 }
 
 export const escapeTsv = (s: string) =>
-  s.replace(/[\\\t\n\r\b\f\0']/g, (c) => ({ '\\': '\\\\', '\t': '\\t', '\n': '\\n', '\r': '\\r', '\b': '\\b', '\f': '\\f', '\0': '\\0', "'": "\\'" })[c] as string)
+  s.replace(
+    /[\\\t\n\r\b\f\0']/g,
+    (c) => ({ '\\': '\\\\', '\t': '\\t', '\n': '\\n', '\r': '\\r', '\b': '\\b', '\f': '\\f', '\0': '\\0', "'": "\\'" })[c] as string
+  )
 
 /** Types whose text form is an arbitrary string (escaped by text formats). */
 export const isTextual = (t: CHType) => /^(String|FixedString|Enum8|Enum16)$/.test(bare(t).base)

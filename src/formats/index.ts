@@ -35,7 +35,14 @@ interface FormatDef {
 
 /** Names accepted case-insensitively, like ClickHouse. */
 const FORMATS: Record<string, FormatDef> = {}
-const ALIASES: Record<string, string> = { TSV: 'TabSeparated', TSVRaw: 'TabSeparatedRaw', TSVWithNames: 'TabSeparatedWithNames', TSVWithNamesAndTypes: 'TabSeparatedWithNamesAndTypes', JSONLines: 'JSONEachRow', NDJSON: 'JSONEachRow' }
+const ALIASES: Record<string, string> = {
+  TSV: 'TabSeparated',
+  TSVRaw: 'TabSeparatedRaw',
+  TSVWithNames: 'TabSeparatedWithNames',
+  TSVWithNamesAndTypes: 'TabSeparatedWithNamesAndTypes',
+  JSONLines: 'JSONEachRow',
+  NDJSON: 'JSONEachRow',
+}
 
 export function resolveFormat(name: string): string | null {
   const exact = ALIASES[name] ?? name
@@ -184,7 +191,10 @@ function xmlValue(v: unknown, t: CHType, tz: string): string {
   if (v === null || v === undefined) return '\\N'
   const b = bare(t)
   if (b.base === 'Array') return `<array>${(v as unknown[]).map((x) => `<elem>${xmlValue(x, b.args[0] as CHType, tz)}</elem>`).join('')}</array>`
-  if (b.base === 'Tuple') return `<tuple>${tupleElements(b).map((e, i) => `<elem>${xmlValue((v as unknown[])[i], e.type, tz)}</elem>`).join('')}</tuple>`
+  if (b.base === 'Tuple')
+    return `<tuple>${tupleElements(b)
+      .map((e, i) => `<elem>${xmlValue((v as unknown[])[i], e.type, tz)}</elem>`)
+      .join('')}</tuple>`
   if (b.base === 'Map') {
     const [kt, vt] = b.args as CHType[]
     return `<map>${[...(v as Map<unknown, unknown>)].map(([k, x]) => `<elem><key>${xmlValue(k, kt as CHType, tz)}</key><value>${xmlValue(x, vt as CHType, tz)}</value></elem>`).join('')}</map>`
@@ -196,7 +206,8 @@ const xmlTag = (name: string) => (/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(name) ? name
 
 function xml(o: Output): string {
   let s = "<?xml version='1.0' encoding='UTF-8' ?>\n<result>\n\t<meta>\n\t\t<columns>\n"
-  for (const c of o.cols) s += `\t\t\t<column>\n\t\t\t\t<name>${xmlEscape(c.name)}</name>\n\t\t\t\t<type>${xmlEscape(typeToString(c.type))}</type>\n\t\t\t</column>\n`
+  for (const c of o.cols)
+    s += `\t\t\t<column>\n\t\t\t\t<name>${xmlEscape(c.name)}</name>\n\t\t\t\t<type>${xmlEscape(typeToString(c.type))}</type>\n\t\t\t</column>\n`
   s += '\t\t</columns>\n\t</meta>\n\t<data>\n'
   for (const r of o.rows) {
     s += '\t\t<row>\n'

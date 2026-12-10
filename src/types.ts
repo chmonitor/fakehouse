@@ -136,8 +136,18 @@ export function makeNullable(t: CHType): CHType {
 }
 
 export const INT_BITS: Record<string, number> = {
-  UInt8: 8, UInt16: 16, UInt32: 32, UInt64: 64, UInt128: 128, UInt256: 256,
-  Int8: 8, Int16: 16, Int32: 32, Int64: 64, Int128: 128, Int256: 256,
+  UInt8: 8,
+  UInt16: 16,
+  UInt32: 32,
+  UInt64: 64,
+  UInt128: 128,
+  UInt256: 256,
+  Int8: 8,
+  Int16: 16,
+  Int32: 32,
+  Int64: 64,
+  Int128: 128,
+  Int256: 256,
 }
 export const isInt = (t: CHType) => bare(t).base in INT_BITS
 export const isUnsigned = (t: CHType) => bare(t).base.startsWith('UInt')

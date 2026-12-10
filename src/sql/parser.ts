@@ -14,15 +14,31 @@ const RESERVED = new Set(
 )
 
 const INTERVAL_UNITS: Record<string, string> = {
-  NANOSECOND: 'Nanosecond', MICROSECOND: 'Microsecond', MILLISECOND: 'Millisecond', SECOND: 'Second', MINUTE: 'Minute',
-  HOUR: 'Hour', DAY: 'Day', WEEK: 'Week', MONTH: 'Month', QUARTER: 'Quarter', YEAR: 'Year',
+  NANOSECOND: 'Nanosecond',
+  MICROSECOND: 'Microsecond',
+  MILLISECOND: 'Millisecond',
+  SECOND: 'Second',
+  MINUTE: 'Minute',
+  HOUR: 'Hour',
+  DAY: 'Day',
+  WEEK: 'Week',
+  MONTH: 'Month',
+  QUARTER: 'Quarter',
+  YEAR: 'Year',
 }
 for (const [k, v] of Object.entries({ ...INTERVAL_UNITS })) INTERVAL_UNITS[`${k}S`] = v
 Object.assign(INTERVAL_UNITS, { SQL_TSI_DAY: 'Day', SS: 'Second', MI: 'Minute', HH: 'Hour', DD: 'Day', MM: 'Month', YYYY: 'Year' })
 
 const COMPARISON: Record<string, string> = {
-  '=': 'equals', '==': 'equals', '!=': 'notEquals', '<>': 'notEquals', '<': 'less', '>': 'greater', '<=': 'lessOrEquals',
-  '>=': 'greaterOrEquals', '<=>': 'isNotDistinctFrom',
+  '=': 'equals',
+  '==': 'equals',
+  '!=': 'notEquals',
+  '<>': 'notEquals',
+  '<': 'less',
+  '>': 'greater',
+  '<=': 'lessOrEquals',
+  '>=': 'greaterOrEquals',
+  '<=>': 'isNotDistinctFrom',
 }
 
 export class Parser {
@@ -117,7 +133,11 @@ export class Parser {
     selects.push(...one())
     while (this.isKw('UNION')) {
       this.i++
-      modes.push(this.acceptKw('DISTINCT') ? 'DISTINCT' : (this.acceptKw('ALL'), 'ALL'))
+      if (this.acceptKw('DISTINCT')) modes.push('DISTINCT')
+      else {
+        this.acceptKw('ALL')
+        modes.push('ALL')
+      }
       selects.push(...one())
     }
     return { k: 'union', selects, modes }
@@ -126,8 +146,15 @@ export class Parser {
   /** A parenthesized union used as one union member: SELECT * FROM (q). */
   private wrap(q: Query): Select {
     return {
-      k: 'select', with: [], ctes: [], distinct: false, columns: [{ k: 'star' }], from: { k: 'subq', q }, joins: [],
-      windows: {}, settings: {},
+      k: 'select',
+      with: [],
+      ctes: [],
+      distinct: false,
+      columns: [{ k: 'star' }],
+      from: { k: 'subq', q },
+      joins: [],
+      windows: {},
+      settings: {},
     }
   }
 
@@ -169,7 +196,8 @@ export class Parser {
       if (this.acceptKw('ALL')) s.groupBy = 'ALL'
       else s.groupBy = this.exprList()
       if (this.acceptKw('WITH', 'TOTALS')) s.totals = true
-      else if (this.acceptKw('WITH', 'ROLLUP') || this.acceptKw('WITH', 'CUBE')) throw new CHError(48, 'GROUP BY WITH ROLLUP/CUBE is not supported by fakehouse')
+      else if (this.acceptKw('WITH', 'ROLLUP') || this.acceptKw('WITH', 'CUBE'))
+        throw new CHError(48, 'GROUP BY WITH ROLLUP/CUBE is not supported by fakehouse')
     }
     if (this.acceptKw('HAVING')) s.having = this.expr()
     if (this.acceptKw('WINDOW')) {
@@ -210,7 +238,10 @@ export class Parser {
       s.offset = this.expr()
       this.acceptKw('ROWS') || this.acceptKw('ROW')
     }
-    if (this.isKw('SETTINGS') && !this.isTopLevelEnd()) s.settings = (this.i++, this.settingsList())
+    if (this.isKw('SETTINGS') && !this.isTopLevelEnd()) {
+      this.i++
+      s.settings = this.settingsList()
+    }
     return s
   }
 
@@ -474,8 +505,24 @@ export class Parser {
       this.expectKw('AND')
       const hi = this.comparison()
       return neg
-        ? { k: 'fn', name: 'or', args: [{ k: 'fn', name: 'less', args: [e, lo], op: true }, { k: 'fn', name: 'greater', args: [e, hi], op: true }], op: true }
-        : { k: 'fn', name: 'and', args: [{ k: 'fn', name: 'greaterOrEquals', args: [e, lo], op: true }, { k: 'fn', name: 'lessOrEquals', args: [e, hi], op: true }], op: true }
+        ? {
+            k: 'fn',
+            name: 'or',
+            args: [
+              { k: 'fn', name: 'less', args: [e, lo], op: true },
+              { k: 'fn', name: 'greater', args: [e, hi], op: true },
+            ],
+            op: true,
+          }
+        : {
+            k: 'fn',
+            name: 'and',
+            args: [
+              { k: 'fn', name: 'greaterOrEquals', args: [e, lo], op: true },
+              { k: 'fn', name: 'lessOrEquals', args: [e, hi], op: true },
+            ],
+            op: true,
+          }
     }
     return e
   }
@@ -671,7 +718,8 @@ export class Parser {
       const v = this.unaryForInterval()
       if (v.k === 'lit' && typeof v.v === 'string') {
         const m = /^\s*(-?\d+)\s+([A-Za-z]+)\s*$/.exec(v.v)
-        if (m) return { k: 'fn', name: `toInterval${INTERVAL_UNITS[(m[2] as string).toUpperCase()] ?? 'Second'}`, args: [{ k: 'lit', v: Number(m[1]), raw: m[1] }] }
+        if (m)
+          return { k: 'fn', name: `toInterval${INTERVAL_UNITS[(m[2] as string).toUpperCase()] ?? 'Second'}`, args: [{ k: 'lit', v: Number(m[1]), raw: m[1] }] }
       }
       const unitTok = this.ident().toUpperCase()
       const unit = INTERVAL_UNITS[unitTok]
@@ -698,8 +746,12 @@ export class Parser {
     if (this.acceptKw('EXCEPT')) {
       const paren = this.acceptOp('(')
       const names: string[] = []
-      do names.push(this.cur.kind === 'string' ? (this.i++, (this.t[this.i - 1] as Token).value) : this.ident())
-      while (this.acceptOp(','))
+      do {
+        if (this.cur.kind === 'string') {
+          names.push(this.cur.value)
+          this.i++
+        } else names.push(this.ident())
+      } while (this.acceptOp(','))
       if (paren) this.expectOp(')')
       e.except = names
     }
@@ -753,7 +805,16 @@ export class Parser {
       this.expectKw('FROM')
       const e = this.expr()
       this.expectOp(')')
-      const fn: Record<string, string> = { Second: 'toSecond', Minute: 'toMinute', Hour: 'toHour', Day: 'toDayOfMonth', Month: 'toMonth', Year: 'toYear', Week: 'toISOWeek', Quarter: 'toQuarter' }
+      const fn: Record<string, string> = {
+        Second: 'toSecond',
+        Minute: 'toMinute',
+        Hour: 'toHour',
+        Day: 'toDayOfMonth',
+        Month: 'toMonth',
+        Year: 'toYear',
+        Week: 'toISOWeek',
+        Quarter: 'toQuarter',
+      }
       return { k: 'fn', name: fn[unit] ?? 'toSecond', args: [e] }
     }
     if (upper === 'COLUMNS') {
@@ -762,7 +823,7 @@ export class Parser {
       this.expectOp(')')
       return this.starModifiers({ k: 'columns', re })
     }
-    if ((upper === 'TRIM') && (this.isKw('BOTH') || this.isKw('LEADING') || this.isKw('TRAILING'))) {
+    if (upper === 'TRIM' && (this.isKw('BOTH') || this.isKw('LEADING') || this.isKw('TRAILING'))) {
       const mode = this.ident().toUpperCase()
       const chars = this.expr()
       this.expectKw('FROM')

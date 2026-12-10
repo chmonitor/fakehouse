@@ -4,13 +4,13 @@
  */
 
 import { parseClusterConfig } from '../../src/cluster'
-import { handle } from '../../src/index'
-import { EMPTY_SELECT, ERROR_PROBES, TYPED_SELECT } from './samples'
-import { CHError } from '../../src/errors'
 import { runSql } from '../../src/engine/run'
+import { CHError } from '../../src/errors'
+import { handle } from '../../src/index'
 import { typeToString } from '../../src/types'
 import { parseVersion } from '../../src/versions'
 import { type CorpusEntry, planQuery } from './corpus'
+import { EMPTY_SELECT, ERROR_PROBES, TYPED_SELECT } from './samples'
 
 export interface OracleQuery {
   sql?: string
@@ -107,7 +107,17 @@ export interface SampleOutcome {
 }
 
 /** Headers that vary per request or per transport (compression, chunking, random tags). */
-const IGNORED_HEADERS = new Set(['date', 'x-clickhouse-query-id', 'x-clickhouse-summary', 'keep-alive', 'connection', 'content-length', 'content-encoding', 'transfer-encoding', 'x-clickhouse-exception-tag'])
+const IGNORED_HEADERS = new Set([
+  'date',
+  'x-clickhouse-query-id',
+  'x-clickhouse-summary',
+  'keep-alive',
+  'connection',
+  'content-length',
+  'content-encoding',
+  'transfer-encoding',
+  'x-clickhouse-exception-tag',
+])
 
 const masked = (s: string) => s.replace(/("elapsed": |<elapsed>)[0-9.e-]+/g, '$1X').replace(/("bytes_read": |<bytes_read>)\d+/g, '$1B')
 
@@ -147,7 +157,10 @@ export async function compareFormats(o: Oracle & { formatSamples: Record<string,
     if (FORMAT_GAPS.has(fmt)) continue
     // The empty-result sample is recorded as a body only.
     const empty = sample.empty === undefined ? undefined : { status: 200, headers: {}, body: sample.empty }
-    for (const [sql, want, tag] of [[TYPED_SELECT, sample, ''], [EMPTY_SELECT, empty, ' (empty)']] as const) {
+    for (const [sql, want, tag] of [
+      [TYPED_SELECT, sample, ''],
+      [EMPTY_SELECT, empty, ' (empty)'],
+    ] as const) {
       if (!want) continue
       const got = await mockRequest(o.version, `${sql} FORMAT ${fmt}`)
       const why = sameSample(want, got, (a, b) => masked(a) === masked(b))

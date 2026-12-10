@@ -6,14 +6,16 @@
  *   bun scripts/build-schemas.ts
  */
 
-import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const ROOT = join(import.meta.dir, '..')
 const dir = join(ROOT, 'corpus/oracle')
 mkdirSync(join(ROOT, 'src/data/schemas'), { recursive: true })
 const index: string[] = []
-for (const f of readdirSync(dir).filter((x) => x.endsWith('.json')).sort()) {
+for (const f of readdirSync(dir)
+  .filter((x) => x.endsWith('.json'))
+  .sort()) {
   const o = JSON.parse(readFileSync(join(dir, f), 'utf8'))
   const profile = {
     version: o.version,

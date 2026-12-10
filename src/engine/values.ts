@@ -16,7 +16,14 @@ function formatter(tz: string): Intl.DateTimeFormat {
   let f = fmtCache.get(tz)
   if (!f) {
     f = new Intl.DateTimeFormat('en-US', {
-      timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+      timeZone: tz,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
     })
     fmtCache.set(tz, f)
   }
@@ -39,8 +46,14 @@ export function civil(secs: number, tz = 'UTC') {
   const local = Math.floor(secs) + tzOffset(secs, tz)
   const d = new Date(local * 1000)
   return {
-    y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes(), s: d.getUTCSeconds(),
-    dow: ((d.getUTCDay() + 6) % 7) + 1, local,
+    y: d.getUTCFullYear(),
+    m: d.getUTCMonth() + 1,
+    d: d.getUTCDate(),
+    h: d.getUTCHours(),
+    mi: d.getUTCMinutes(),
+    s: d.getUTCSeconds(),
+    dow: ((d.getUTCDay() + 6) % 7) + 1,
+    local,
   }
 }
 

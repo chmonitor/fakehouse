@@ -35,7 +35,10 @@ export function exprName(e: Expr): string {
     case 'lambda':
       return `lambda(tuple(${e.params.join(', ')}), ${exprName(e.body)})`
     case 'case':
-      return `multiIf(${e.whens.flatMap(([w, t]) => [exprName(w), exprName(t)]).concat(e.else ? [exprName(e.else)] : ['NULL']).join(', ')})`
+      return `multiIf(${e.whens
+        .flatMap(([w, t]) => [exprName(w), exprName(t)])
+        .concat(e.else ? [exprName(e.else)] : ['NULL'])
+        .join(', ')})`
     case 'fn': {
       const name = e.distinct && /^count$/i.test(e.name) ? 'countDistinct' : e.name
       const params = e.params ? `(${e.params.map(exprName).join(', ')})` : ''

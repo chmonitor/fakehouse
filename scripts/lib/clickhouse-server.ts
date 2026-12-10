@@ -46,12 +46,13 @@ export class ClickHouseServer {
   private constructor(
     readonly url: string,
     private readonly proc: ReturnType<typeof spawn> | null,
-    private readonly dir: string | null
+    private readonly dir: string | null,
+    private readonly auth = { user: 'default', password: '' }
   ) {}
 
   /** Connect to an already running server (e.g. a CI service container). */
-  static attach(url: string): ClickHouseServer {
-    return new ClickHouseServer(url.endsWith('/') ? url : `${url}/`, null, null)
+  static attach(url: string, auth = { user: 'default', password: '' }): ClickHouseServer {
+    return new ClickHouseServer(url.endsWith('/') ? url : `${url}/`, null, null, auth)
   }
 
   static async start(bin: string, port: number): Promise<ClickHouseServer> {
@@ -107,13 +108,16 @@ ${logs}
   /** POST a query; `search` holds settings, `param_*` and other URL params. */
   async request(sql: string, search: Record<string, string> = {}, headers: Record<string, string> = {}): Promise<HttpResult> {
     const url = new URL(this.url)
-    url.searchParams.set('user', 'default')
+    // Password-less users go in the URL; a server started without users.xml
+    // rejects an empty X-ClickHouse-Key header.
+    const auth: Record<string, string> = this.auth.password ? { 'X-ClickHouse-User': this.auth.user, 'X-ClickHouse-Key': this.auth.password } : {}
+    if (!this.auth.password) url.searchParams.set('user', this.auth.user)
     for (const [k, v] of Object.entries(search)) url.searchParams.set(k, v)
     // A fresh connection per request: some versions close the socket after an
     // exception and Bun would reuse it for the next query.
     const res = await fetch(url, {
       method: 'POST',
-      headers: { Connection: 'close', ...headers },
+      headers: { Connection: 'close', ...auth, ...headers },
       body: sql,
       signal: AbortSignal.timeout(60_000),
     })
@@ -130,9 +134,14 @@ ${logs}
     return r.text
   }
 
-  /** Create the log tables and seed them with a few rows of real activity. */
+  /**
+   * Create the log tables and seed them with a few rows of real activity.
+   * Writes (a default.events table) only to servers this script started, or
+   * when FAKEHOUSE_SEED=1: an attached server may hold real data.
+   */
   async warmUp(): Promise<void> {
     await this.request('SELECT 1 FORMAT Null')
+    if (!this.proc && process.env.FAKEHOUSE_SEED !== '1') return
     await this.request('CREATE TABLE IF NOT EXISTS default.events (id UInt64, ts DateTime) ENGINE = MergeTree ORDER BY id')
     await this.request('INSERT INTO default.events SELECT number, now() FROM numbers(100)')
     await this.request('INSERT INTO default.events SELECT number, now() FROM numbers(100)')

@@ -31,7 +31,7 @@ export const TYPED_SELECT = [
   'FROM system.numbers LIMIT 2',
 ].join('\n')
 
-export const EMPTY_SELECT = 'SELECT 1 AS x, \'a\' AS y WHERE 0'
+export const EMPTY_SELECT = "SELECT 1 AS x, 'a' AS y WHERE 0"
 
 /** Text output formats the mock implements, compared byte for byte. */
 export const TEXT_FORMATS = [

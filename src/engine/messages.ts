@@ -30,12 +30,7 @@ export const syntaxError = (v: ClickHouseVersion, position: number, token: strin
   new CHError(62, `Syntax error: failed at position ${position} (${at(v, 25, 8) || token === 'end of query' ? token : `'${token}'`}): ${near}`)
 
 export const unknownTable = (m: MessageCtx, db: string, table: string) =>
-  new CHError(
-    60,
-    m.analyzer
-      ? `Unknown table expression identifier '${db}.${table}'${inScope(m)}`
-      : `Table ${db}.${table} doesn't exist`
-  )
+  new CHError(60, m.analyzer ? `Unknown table expression identifier '${db}.${table}'${inScope(m)}` : `Table ${db}.${table} doesn't exist`)
 
 export const unknownDatabase = (m: MessageCtx, db: string) =>
   new CHError(81, at(m.version, 24) ? `Database ${db} does not exist` : `Database ${db} doesn't exist`)
@@ -51,15 +46,12 @@ export const unknownIdentifier = (m: MessageCtx, name: string) =>
 export const unknownFunction = (m: MessageCtx, name: string, call: string) =>
   new CHError(
     46,
-    m.analyzer
-      ? `Function with name ${quote(m, name)} does not exist. In scope ${scopeText(m.sql)}`
-      : `Unknown function ${name}: While processing ${call}`
+    m.analyzer ? `Function with name ${quote(m, name)} does not exist. In scope ${scopeText(m.sql)}` : `Unknown function ${name}: While processing ${call}`
   )
 
 export const missingParam = (m: MessageCtx, name: string) =>
   new CHError(456, at(m.version, 24) ? `Substitution \`${name}\` is not set` : `Query parameter \`${name}\` was not set`)
 
-export const unknownSetting = (m: MessageCtx, name: string) =>
-  new CHError(115, at(m.version, 24) ? `Unknown setting '${name}'` : `Unknown setting ${name}`)
+export const unknownSetting = (m: MessageCtx, name: string) => new CHError(115, at(m.version, 24) ? `Unknown setting '${name}'` : `Unknown setting ${name}`)
 
 export const unknownFormat = (name: string) => new CHError(73, `Unknown format ${name}`)
