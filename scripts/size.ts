@@ -13,7 +13,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const SCRIPT_GZIP_KIB = 215
-const SOURCE_KIB = 360
+// Raised from 360 KiB (owner, 2026-12-11) to fit the date/string/array functions; the gzip budget stays the hard limit.
+const SOURCE_KIB = 420
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))
