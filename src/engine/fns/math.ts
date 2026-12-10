@@ -32,7 +32,12 @@ const UNARY: Record<string, (x: number) => number> = {
   sinh: Math.sinh,
   cosh: Math.cosh,
   tanh: Math.tanh,
-  asinh: Math.asinh,
+  // glibc's formula: Math.asinh's last digit differs between Bun releases.
+  asinh: (x) => {
+    const a = Math.abs(x)
+    const r = a > 2 ? Math.log(2 * a + 1 / (Math.sqrt(x * x + 1) + a)) : a < 2 ** -28 ? a : Math.log1p(a + (x * x) / (1 + Math.sqrt(1 + x * x)))
+    return x < 0 ? -r : r
+  },
   acosh: Math.acosh,
   atanh: Math.atanh,
   log2: Math.log2,

@@ -12,7 +12,10 @@ runs:
       with:
         node-version: 22
         cache: pnpm
+    # Pinned: Math functions' last digits can change between Bun releases, and the SQL suite compares them exactly.
     - uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: 1.4.5
     - run: pnpm install --frozen-lockfile
       shell: bash
     - if: inputs.clients == 'true'
