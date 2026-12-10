@@ -6,3 +6,5 @@ node_modules/
 .dev.vars
 dist/
 corpus/oracle/*.tmp
+__pycache__/
+.pytest_cache/
