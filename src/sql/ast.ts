@@ -83,8 +83,8 @@ export interface Select {
 export interface Query {
   k: 'union'
   selects: Select[]
-  /** Between consecutive selects: 'ALL' | 'DISTINCT'. */
-  modes: ('ALL' | 'DISTINCT')[]
+  /** Between consecutive selects: the UNION flavour, or INTERSECT / EXCEPT with an optional ' ALL'. */
+  modes: ('ALL' | 'DISTINCT' | 'INTERSECT' | 'EXCEPT' | 'INTERSECT ALL' | 'EXCEPT ALL')[]
   orderBy?: OrderItem[]
   limit?: Expr
   offset?: Expr

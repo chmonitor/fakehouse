@@ -13,6 +13,7 @@ import { type ClickHouseVersion, meetsMinVersion, parseVersion } from '../versio
 import { type Catalog, type Col, type Relation, ROW_ENV, type Session, type TaggedRow } from './compile'
 import { executeQuery } from './executor'
 import { missingParam, syntaxError, unknownDatabase, unknownTable } from './messages'
+import { setAliasNames } from './naming'
 
 export interface RunOptions {
   cluster: ClusterConfig
@@ -245,6 +246,8 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
   const statement = parseFor(substituteIdentifiers(sql, opts.params ?? {}, parseVersion(inst.version)), parseVersion(inst.version))
   const merged = { ...settings, ...Object.fromEntries(Object.entries(statement.settings).map(([k, v]) => [k, String(v)])) }
   const version = parseVersion(inst.version)
+  const analyzer = analyzerOn(version, merged)
+  setAliasNames(analyzer)
   const session: Session = {
     env: {
       tz: merged.session_timezone || 'UTC',
@@ -260,7 +263,7 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
     catalog: new FixtureCatalog(instances, opts.cluster, now, merged),
     params: opts.params ?? {},
     version,
-    analyzer: analyzerOn(version, merged),
+    analyzer,
     sql,
     scalarCache: new Map(),
     instance: inst.index,

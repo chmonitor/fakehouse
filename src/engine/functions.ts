@@ -881,7 +881,14 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (a.length === 4) return supertype([inner(bare((a[2] as Arg).type)), (a[3] as Arg).type]) ?? (a[3] as Arg).type
       return (a[0] as Arg).type
     },
-    run: (v) => {
+    run: (v, a, _r, env) => {
+      // A Decimal result needs a Decimal (23.3) or an integer narrower than 64 bits to replace; the code depends on the version.
+      const x = bare((a[0] as Arg).type)
+      if (v.length === 3 && bare(inner(bare((a[2] as Arg).type))).base.startsWith('Decimal') && !x.base.startsWith('Decimal')) {
+        const major = Number.parseInt(env.version)
+        if (major < 24) throw new CHError(44, 'Illegal type of argument of function transform')
+        if (/^U?Int(64|128|256)$/.test(x.base)) throw new CHError(major < 26 ? 36 : 48, 'There is no supertype for the transform arguments')
+      }
       const from = v[1] as unknown[]
       const to = v[2] as unknown[]
       const i = from.findIndex((x) => compareValues(x, v[0]) === 0)

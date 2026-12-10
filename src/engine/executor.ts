@@ -49,8 +49,22 @@ export function executeQuery(q: Query, s: Session, ctes = new Map<string, Query>
   }))
   let rows: unknown[][] = []
   parts.forEach((p, i) => {
-    rows = rows.concat(p.rows)
-    if (i > 0 && q.modes[i - 1] === 'DISTINCT') {
+    const mode = q.modes[i - 1] ?? 'ALL'
+    if (mode === 'ALL' || mode === 'DISTINCT') rows = rows.concat(p.rows)
+    else {
+      // INTERSECT / EXCEPT: count the right side's rows; the ALL forms spend one count per kept or dropped row.
+      const left = mode.startsWith('INTERSECT')
+      const all = mode.endsWith('ALL')
+      const count = new Map<string, number>()
+      for (const r of p.rows) count.set(rowKey(r), (count.get(rowKey(r)) ?? 0) + 1)
+      rows = rows.filter((r) => {
+        const k = rowKey(r)
+        const n = count.get(k) ?? 0
+        if (all && n) count.set(k, n - 1)
+        return left ? n > 0 : all ? n === 0 : n === 0
+      })
+    }
+    if (i > 0 && mode !== 'ALL' && !mode.endsWith('ALL')) {
       const seen = new Set<string>()
       rows = rows.filter((r) => {
         const k = rowKey(r)

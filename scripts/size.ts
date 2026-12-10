@@ -22,7 +22,7 @@ if (r.exitCode !== 0) {
   console.error(r.stdout.toString(), r.stderr.toString())
   process.exit(1)
 }
-const js = await Bun.file(join(out, 'index.js')).bytes()
+const js = new Uint8Array(await Bun.file(join(out, 'index.js')).arrayBuffer())
 const gzip = Bun.gzipSync(js).length / 1024
 
 const sourceBytes = (dir: string): number =>

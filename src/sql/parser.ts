@@ -119,7 +119,7 @@ export class Parser {
 
   union(): Query {
     const selects: Select[] = []
-    const modes: ('ALL' | 'DISTINCT')[] = []
+    const modes: Query['modes'] = []
     const one = (): Select[] => {
       if (this.isOp('(') && this.startsQuery(1)) {
         this.i++
@@ -131,12 +131,19 @@ export class Parser {
       return [this.select()]
     }
     selects.push(...one())
-    while (this.isKw('UNION')) {
-      this.i++
-      if (this.acceptKw('DISTINCT')) modes.push('DISTINCT')
-      else {
-        this.acceptKw('ALL')
-        modes.push('ALL')
+    while (this.isKw('UNION') || this.isKw('INTERSECT') || this.isKw('EXCEPT')) {
+      const op = this.ident().toUpperCase()
+      if (op === 'UNION') {
+        if (this.acceptKw('DISTINCT')) modes.push('DISTINCT')
+        else {
+          this.acceptKw('ALL')
+          modes.push('ALL')
+        }
+      } else {
+        // intersect_default_mode is ALL
+        const distinct = this.acceptKw('DISTINCT')
+        if (!distinct) this.acceptKw('ALL')
+        modes.push(distinct ? (op as 'EXCEPT') : (`${op} ALL` as 'EXCEPT ALL'))
       }
       selects.push(...one())
     }
@@ -589,7 +596,7 @@ export class Parser {
   private unary(): Expr {
     if (this.acceptOp('-')) {
       const e = this.unary()
-      if (e.k === 'lit' && typeof e.v === 'number' && !e.alias) return { k: 'lit', v: -e.v, raw: `-${e.raw}` }
+      if (e.k === 'lit' && typeof e.v === 'number' && !e.alias) return { ...e, v: -e.v, raw: `-${e.raw}` }
       if (e.k === 'lit' && typeof e.v === 'bigint' && !e.alias) return { k: 'lit', v: -e.v, raw: `-${e.raw}` }
       return { k: 'fn', name: 'negate', args: [e], op: true }
     }
@@ -633,12 +640,19 @@ export class Parser {
     return this.sql.slice(start, end).trim()
   }
 
-  private number(text: string): Expr {
-    if (/^0x/i.test(text)) return { k: 'lit', v: Number.parseInt(text, 16), raw: text }
-    if (/^0b/i.test(text)) return { k: 'lit', v: Number.parseInt(text.slice(2), 2), raw: text }
-    if (/^\d+$/.test(text)) {
-      const big = BigInt(text)
-      return { k: 'lit', v: big > BigInt(Number.MAX_SAFE_INTEGER) ? big : Number(text), raw: text }
+  private number(src: string): Expr {
+    const text = src.replace(/_/g, '')
+    const hex = /^0x([\da-f]*)\.?([\da-f]*)(?:p([+-]?\d+))?$/i.exec(text)
+    if (hex && (hex[3] !== undefined || text.includes('.'))) {
+      // hex float: the exponent is a power of two
+      const v = Number.parseInt((hex[1] as string) + (hex[2] as string) || '0', 16) * 2 ** (Number(hex[3] ?? 0) - 4 * (hex[2] as string).length)
+      return { k: 'lit', v, raw: text, float: true } as Expr
+    }
+    // Leading zero means octal; 0x and 0b go through BigInt, which parses the prefix itself.
+    const int = /^0[xb][\da-f]+$/i.test(text) ? text : /^0[0-7]+$/.test(text) ? `0o${text.slice(1)}` : /^\d+$/.test(text) ? text : ''
+    if (int) {
+      const big = BigInt(int)
+      return { k: 'lit', v: big > BigInt(Number.MAX_SAFE_INTEGER) ? big : Number(big), raw: String(big) }
     }
     return { k: 'lit', v: Number(text), raw: text, float: true } as Expr
   }
@@ -665,8 +679,11 @@ export class Parser {
       this.i++
       const items: Expr[] = []
       if (!this.isOp(']')) {
-        do items.push(this.expr())
-        while (this.acceptOp(','))
+        do {
+          const item = this.expr()
+          if (this.acceptKw('AS')) item.alias = this.ident()
+          items.push(item)
+        } while (this.acceptOp(','))
       }
       this.expectOp(']')
       return { k: 'array', items }
@@ -713,9 +730,12 @@ export class Parser {
       return { k: 'lit', v: upper === 'NAN' ? Number.NaN : Number.POSITIVE_INFINITY, raw: tok.value.toLowerCase(), float: true } as Expr
     }
     if (upper === 'CASE') return this.caseExpr()
-    if (upper === 'INTERVAL' && !this.isOp('(', next)) {
+    if (
+      upper === 'INTERVAL' &&
+      (next.kind !== 'op' ? !/^(AS|FROM|WHERE|GROUP|ORDER|LIMIT|HAVING|AND|OR|IS|IN)$/i.test(next.value) || next.kind !== 'ident' : next.value === '-')
+    ) {
       this.i++
-      const v = this.unaryForInterval()
+      const v = this.additive()
       if (v.k === 'lit' && typeof v.v === 'string') {
         const m = /^\s*(-?\d+)\s+([A-Za-z]+)\s*$/.exec(v.v)
         if (m)
@@ -732,14 +752,6 @@ export class Parser {
     }
     if (this.isOp('(', next)) return this.functionCall()
     return this.identifierChain()
-  }
-
-  private unaryForInterval(): Expr {
-    if (this.acceptOp('-')) {
-      const e = this.postfix()
-      return e.k === 'lit' && typeof e.v === 'number' ? { k: 'lit', v: -e.v, raw: `-${e.raw}` } : { k: 'fn', name: 'negate', args: [e], op: true }
-    }
-    return this.postfix()
   }
 
   private starModifiers(e: Expr & { k: 'star' | 'columns' }): Expr {

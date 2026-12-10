@@ -116,6 +116,32 @@ export function tokenize(sql: string): Token[] {
       i = end + 2
       continue
     }
+    // $tag$ ... $tag$ takes the text as is; b'0101' and x'4a' are binary strings (UTF-8 when valid, else one char per byte).
+    const rest = sql.slice(i, i + 4096)
+    const doc = /^\$([A-Za-z_]\w*)?\$/.exec(rest)
+    const bin = /^(?:([bB])'([01]*)'|[xX]'([\da-fA-F]*)')/.exec(rest)
+    if (doc || bin) {
+      let value: string
+      let len: number
+      if (doc) {
+        const close = sql.indexOf(doc[0], i + doc[0].length)
+        if (close < 0) throw syntaxError(sql, i)
+        value = sql.slice(i + doc[0].length, close)
+        len = close + doc[0].length - i
+      } else {
+        const b = bin as RegExpExecArray
+        const digits = b[1]
+          ? (b[2] as string).padStart(Math.ceil((b[2] as string).length / 8) * 8, '0')
+          : (b[3] as string).padStart((b[3] as string).length + ((b[3] as string).length % 2), '0')
+        const bytes = Uint8Array.from(digits.match(b[1] ? /.{8}/g : /../g) ?? [], (x) => Number.parseInt(x, b[1] ? 2 : 16))
+        value = new TextDecoder().decode(bytes)
+        if (value.includes('\ufffd')) value = String.fromCharCode(...bytes)
+        len = b[0].length
+      }
+      tokens.push({ kind: 'string', value, pos: i })
+      i += len
+      continue
+    }
     if (c === "'") {
       const { value, end } = decodeString(sql, i, "'")
       tokens.push({ kind: 'string', value, pos: i })
@@ -138,7 +164,7 @@ export function tokenize(sql: string): Token[] {
     }
     const prev = tokens[tokens.length - 1]
     const afterDot = prev?.kind === 'op' && prev.value === '.'
-    const num = /^(0x[0-9a-fA-F]+|0b[01]+|(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?)/.exec(sql.slice(i))
+    const num = /^(0[xX][\da-fA-F_]+(\.[\da-fA-F_]*)?([pP][+-]?\d[\d_]*)?|0[bB][01_]+|(\d[\d_]*\.?[\d_]*|\.\d[\d_]*)([eE][+-]?\d[\d_]*)?)/.exec(sql.slice(i))
     if (
       num &&
       (/\d/.test(c) ||
@@ -148,6 +174,11 @@ export function tokenize(sql: string): Token[] {
     ) {
       // `t.1` is a tuple element access: lex the digits alone.
       const text = afterDot ? (/^\d+/.exec(sql.slice(i)) as RegExpExecArray)[0] : num[0]
+      // A stray underscore or a letter glued to a number reads as an identifier, which does not exist.
+      if (!afterDot && /_\./.test(text)) throw syntaxError(sql, i)
+      if (!afterDot && (/__|_$|^0[xXbB]_/.test(text) || (/^0x/i.test(text) ? /_p|p_/i : /_e|e_/i).test(text) || /[A-Za-z_]/.test(sql[i + text.length] ?? ''))) {
+        throw new CHError(47, `Unknown expression identifier \`${text}\` in scope SELECT ${text}`)
+      }
       tokens.push({ kind: 'number', value: text, pos: i })
       i += text.length
       continue
