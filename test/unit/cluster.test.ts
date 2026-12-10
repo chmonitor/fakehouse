@@ -16,9 +16,12 @@ describe('simulated cluster', () => {
   })
 
   test('the instance can also come from the database parameter the web client sends', async () => {
-    const a = await query('SELECT hostName()', { env, path: '/i/2', search: { database: 'i/2' } })
+    // @clickhouse/client turns a URL path of /i/2 into database=i/2 on the root path.
+    const a = await query('SELECT hostName()', { env, search: { database: 'i/2' } })
     const b = await query('SELECT hostName()', { env, path: '/i/2' })
+    const root = await query('SELECT hostName()', { env })
     expect(a.body).toBe(b.body)
+    expect(a.body).not.toBe(root.body)
   })
 
   test('an instance past the end is an error', async () => {

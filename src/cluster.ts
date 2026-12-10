@@ -62,7 +62,8 @@ export function clusterInstances(cfg: ClusterConfig, now: number, versionOverrid
  * (`?http_header_X-Fakehouse-Instance=N` in client URLs). Defaults to 0.
  */
 export function addressedInstance(url: URL, headers: Headers, cfg: ClusterConfig): number | null {
-  const m = /^\/i\/(\d+)\/?$/.exec(url.pathname)
+  // @clickhouse/client sends a URL path such as /i/1 as database=i/1, so both address an instance.
+  const m = /^\/i\/(\d+)\/?$/.exec(url.pathname) ?? /^i\/(\d+)$/.exec(url.searchParams.get('database') ?? '')
   const raw = m?.[1] ?? headers.get('x-fakehouse-instance') ?? url.searchParams.get('http_header_X-Fakehouse-Instance') ?? '0'
   const n = Number.parseInt(raw, 10)
   return Number.isInteger(n) && n >= 0 && n < cfg.instances ? n : null
