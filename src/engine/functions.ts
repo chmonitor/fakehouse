@@ -54,6 +54,8 @@ export interface Env {
   uptime: number
   errorName: (code: number) => string
   zkSessionUptime: number
+  /** X-ClickHouse-Query-Id of the request (queryID()). */
+  queryId: string
 }
 
 export interface ScalarDef {
@@ -507,6 +509,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   lessOrEquals: cmp((c) => c <= 0),
   greaterOrEquals: cmp((c) => c >= 0),
   not: { ret: fixed(U8), run: (v) => (truthy(v[0]) ? 0 : 1) },
+  queryID: { ret: fixed(S), run: (_v, _a, _r, env) => env.queryId },
+  initialQueryID: { ret: fixed(S), run: (_v, _a, _r, env) => env.queryId },
   like: { ret: fixed(U8), run: (v) => (likeToRegex(str(v[1]), 's').test(str(v[0])) ? 1 : 0) },
   notLike: { ret: fixed(U8), run: (v) => (likeToRegex(str(v[1]), 's').test(str(v[0])) ? 0 : 1) },
   ilike: { ret: fixed(U8), run: (v) => (likeToRegex(str(v[1]), 'is').test(str(v[0])) ? 1 : 0) },
@@ -972,6 +976,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   arraySum: { ret: (a) => sumType(inner(bare((a[0] as Arg).type))), run: (v) => (v[0] as unknown[]).reduce((s: number, x) => s + toNumber(x), 0) },
   arraySort: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].sort(compareValues) },
+  arrayReverseSort: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].sort((x, y) => compareValues(y, x)) },
   arrayReverse: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].reverse() },
   arrayDistinct: { ret: (a) => bare((a[0] as Arg).type), run: (v) => uniqueValues(v[0] as unknown[]) },
   arraySlice: {
@@ -1144,6 +1149,11 @@ const CASE_INSENSITIVE = new Set([
   'mid',
   'if',
   'multiif',
+  // NOT (x) and friends parse as function calls.
+  'not',
+  'and',
+  'or',
+  'xor',
 ])
 const LOWER = new Map(Object.keys(FUNCTIONS).map((k) => [k.toLowerCase(), k]))
 

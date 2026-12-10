@@ -3,6 +3,7 @@
 import { CHError } from '../errors'
 import type { Expr, Join, OrderItem, Query, Select, TableRef } from '../sql/ast'
 import { bare, type CHType, defaultValue, inner, isArray, isDate, isMap, isTimeLike, supertype, T, tupleElements } from '../types'
+import { meetsMinVersion } from '../versions'
 import { runAggregate } from './aggregates'
 import {
   type Col,
@@ -191,7 +192,12 @@ function tableFunction(ref: TableRef & { k: 'func' }, s: Session, ctes: Map<stri
         .filter((t) => re.test(t))
         .sort()
       if (!names.length) {
-        throw new CHError(60, s.analyzer ? `Unknown table expression identifier 'merge(${db}, ${constArg(args[1], s)})'` : `Table ${db}.merge doesn't exist`)
+        if (!s.analyzer)
+          throw new CHError(
+            36,
+            `Error while executing table function merge. Either there is no database, which matches regular expression \`${db}\`, or there are no tables in database matches \`${db}\`, which fit tables expression: ${constArg(args[1], s)}`
+          )
+        throw new CHError(60, `Unknown table expression identifier 'merge(${db}, ${constArg(args[1], s)})'`)
       }
       const first = s.catalog.table(db, names[0] as string, s, hint)
       const rows = names.flatMap((t) => {
@@ -254,6 +260,7 @@ function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): 
     for (const [a, b] of pairs) if (a < 0 || b < 0) throw new CHError(47, 'Unknown identifier in USING clause')
     match = (l, r) => pairs.every(([a, b]) => compareValues(l[a], r[b]) === 0)
   } else if (j.on) {
+    if (!meetsMinVersion(s.version, 25, 8)) checkEquiJoin(j.on, left, right, s, ctes)
     const sc = scopeFor(s, cols, new Map(), ctes, null)
     const cond = compile(j.on, sc)
     match = (l, r) => truthy(cond.ev({ row: [...l, ...r] }))
@@ -304,6 +311,42 @@ function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): 
     return { cols: keep.map((i) => cols[i] as Col), rows: rows.map((r) => keep.map((i) => r[i])) }
   }
   return { cols, rows }
+}
+
+/**
+ * Before 25.8, JOIN ON had to be equalities between the two sides, plus
+ * conditions on one side only; anything else is error 403.
+ */
+function checkEquiJoin(on: Expr, left: Relation, right: Relation, s: Session, ctes: Map<string, Query>): void {
+  const side = (e: Expr): 'left' | 'right' | 'both' => {
+    for (const [name, rel] of [
+      ['left', left],
+      ['right', right],
+    ] as const) {
+      try {
+        compile(e, scopeFor(s, rel.cols, new Map(), ctes, null))
+        return name
+      } catch {}
+    }
+    return 'both'
+  }
+  const conjuncts: Expr[] = []
+  const split = (e: Expr) => (e.k === 'fn' && e.name.toLowerCase() === 'and' ? e.args.forEach(split) : conjuncts.push(e))
+  split(on)
+  let keys = 0
+  for (const c of conjuncts) {
+    const s1 = side(c)
+    if (s1 !== 'both') continue
+    if (c.k === 'fn' && c.name === 'equals' && c.args.length === 2) {
+      const [a, b] = c.args.map((x) => side(x as Expr))
+      if ((a === 'left' && b === 'right') || (a === 'right' && b === 'left')) {
+        keys++
+        continue
+      }
+    }
+    throw new CHError(403, 'Unsupported JOIN ON conditions. Unexpected expression in JOIN ON section')
+  }
+  if (!keys) throw new CHError(403, 'Cannot determine join keys in JOIN ON section')
 }
 
 function arrayJoin(rel: Relation, items: Expr[], left: boolean, s: Session, aliases: Map<string, Expr>, ctes: Map<string, Query>): Relation {
@@ -567,7 +610,11 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     // `t.col` is named `col` when `t` qualifies a table (not for Nested `a.b` columns).
     if (e.k === 'id' && e.parts.length > 1 && !rel.cols.some((c) => c.name === e.parts.join('.'))) {
       const qual = e.parts.slice(0, -1).join('.')
-      if (rel.cols.some((c) => c.quals.includes(qual))) return e.parts[e.parts.length - 1] as string
+      const field = e.parts[e.parts.length - 1] as string
+      // A right-side join column whose name the left side also has keeps its qualifier (t2.engine).
+      const own = rel.cols.findIndex((c) => c.name === field && c.quals.includes(qual))
+      const clash = s.analyzer && own > rel.cols.findIndex((c) => c.name === field)
+      if (!clash && rel.cols.some((c) => c.quals.includes(qual))) return field
     }
     return exprName(e)
   }

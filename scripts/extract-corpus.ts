@@ -11,6 +11,9 @@
  *               (apps/dashboard/src/lib/ai/agent/tools/*.ts); literals built
  *               with \${...} substitutions are counted as skipped
  *   - client:*  static probe SQL in packages/clickhouse-client/src
+ *   - app:*     every other static ClickHouse SQL literal in apps/dashboard/src
+ *               (health checks, alerting rules, insights, advisor, routes, ...)
+ *   - mcp:*     static ClickHouse SQL literals in packages/mcp-server/src
  *
  * The checkout must have its dependencies installed (the registries import
  * their modules). The output is deterministic: entries are sorted by id.
@@ -28,7 +31,7 @@ interface VersionedSql {
 
 export interface CorpusEntry {
   id: string
-  source: 'config' | 'chart' | 'agent' | 'client'
+  source: 'config' | 'chart' | 'agent' | 'client' | 'app' | 'mcp'
   sql: string | VersionedSql[]
   params: Record<string, string | number | boolean>
   settings: Record<string, string | number | boolean>
@@ -119,14 +122,36 @@ async function registryEntries(root: string): Promise<CorpusEntry[]> {
   return entries
 }
 
+interface LiteralOptions {
+  /** Subdirectories (relative to dir) another source already covers. */
+  skip?: string[]
+  /**
+   * Keep only SQL with a ClickHouse marker. The dashboard also sends SQLite
+   * (D1) and Postgres SQL, which must not enter the corpus.
+   */
+  clickhouseOnly?: boolean
+  /** Prefix ids with the path under dir, since file names repeat. */
+  pathIds?: boolean
+}
+
+const CLICKHOUSE_MARKER = /\bsystem\.|clusterAllReplicas|\bmerge\s*\(|\bFINAL\b|toStartOf|formatReadable|countIf|sumIf|\buniq|arrayJoin|\{[A-Za-z_]\w*:[A-Z]/
+const NOT_CLICKHOUSE_FILE = /postgres|(^|\/)pg[-_/]|sqlite|(^|\/)d1[-_/.]|migrations|conversations/i
+
 /** Static SQL string literals (no \${} substitutions) under a directory. */
-async function literalEntries(root: string, dir: string, source: 'agent' | 'client'): Promise<{ entries: CorpusEntry[]; skipped: string[] }> {
+async function literalEntries(
+  root: string,
+  dir: string,
+  source: CorpusEntry['source'],
+  opts: LiteralOptions = {}
+): Promise<{ entries: CorpusEntry[]; skipped: string[] }> {
   const ts = (await import(join(root, 'node_modules/typescript/lib/typescript.js'))).default
   const files = readdirSync(join(root, dir), { recursive: true })
     .map(String)
     // postgres-* agent tools send Postgres SQL, never ClickHouse SQL.
     .filter((f) => f.endsWith('.ts') && !f.includes('__tests__') && !f.endsWith('.test.ts'))
     .filter((f) => !/(^|\/)postgres-[^/]*$/.test(f))
+    .filter((f) => !opts.skip?.some((s) => f.startsWith(`${s}/`) || f === s))
+    .filter((f) => !opts.clickhouseOnly || !NOT_CLICKHOUSE_FILE.test(f))
     .sort()
   const entries: CorpusEntry[] = []
   const skipped: string[] = []
@@ -139,10 +164,11 @@ async function literalEntries(root: string, dir: string, source: 'agent' | 'clie
     let n = 0
     const visit = (node: any) => {
       if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-        if (isSql(node.text)) {
+        if (isSql(node.text) && (!opts.clickhouseOnly || CLICKHOUSE_MARKER.test(node.text))) {
           n++
+          const name = opts.pathIds ? relative(join(root, dir), path) : rel.replace(/^.*\//, '')
           entries.push({
-            id: `${source}:${rel.replace(/^.*\//, '').replace(/\.ts$/, '')}#${n}`,
+            id: `${source}:${name.replace(/\.ts$/, '')}#${n}`,
             source,
             sql: node.text.trim(),
             params: {},
@@ -220,8 +246,21 @@ async function main() {
   const agent = await literalEntries(chmonitor, 'apps/dashboard/src/lib/ai/agent/tools', 'agent')
   const client = await literalEntries(chmonitor, 'packages/clickhouse-client/src', 'client')
   const probes = templateProbes(chmonitor)
+  const covered = ['lib/ai/agent/tools', 'lib/query-config', 'lib/api/chart-registry.ts']
+  const app = await literalEntries(chmonitor, 'apps/dashboard/src', 'app', { skip: covered, clickhouseOnly: true, pathIds: true })
+  const mcp = await literalEntries(chmonitor, 'packages/mcp-server/src', 'mcp', { clickhouseOnly: true, pathIds: true })
+  // A literal the registries already send is not a new case.
+  const known = new Set(
+    [...registry, ...agent.entries, ...client.entries, ...probes].flatMap((e) => (typeof e.sql === 'string' ? [e.sql.trim()] : e.sql.map((v) => v.sql.trim())))
+  )
+  const fresh = [...app.entries, ...mcp.entries].filter((e) => {
+    const sql = (e.sql as string).trim()
+    if (known.has(sql)) return false
+    known.add(sql)
+    return true
+  })
   const queryComment = constant(join(chmonitor, 'packages/clickhouse-client/src/clickhouse/constants.ts'), 'QUERY_COMMENT')
-  const all = [...registry, ...agent.entries, ...client.entries, ...probes]
+  const all = [...registry, ...agent.entries, ...client.entries, ...probes, ...fresh]
   const seen = new Set<string>()
   for (const e of all) {
     if (seen.has(e.id)) throw new Error(`duplicate corpus id ${e.id}`)
@@ -237,8 +276,10 @@ async function main() {
       chart: registry.filter((e) => e.source === 'chart').length,
       agent: agent.entries.length,
       client: client.entries.length + probes.length,
+      app: fresh.filter((e) => e.source === 'app').length,
+      mcp: fresh.filter((e) => e.source === 'mcp').length,
     },
-    skippedTemplates: [...agent.skipped, ...client.skipped],
+    skippedTemplates: [...agent.skipped, ...client.skipped, ...app.skipped, ...mcp.skipped],
     queries: all,
   }
   writeFileSync(out, `${JSON.stringify(corpus, null, 2)}\n`)

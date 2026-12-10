@@ -10,7 +10,7 @@ import { bindParams, type ClickHouseVersion, dropUnsupportedSettings, selectVers
 
 export interface CorpusEntry {
   id: string
-  source: 'config' | 'chart' | 'agent' | 'client'
+  source: 'config' | 'chart' | 'agent' | 'client' | 'app' | 'mcp'
   sql: string | VersionedSql[]
   params: Record<string, string | number | boolean>
   settings: Record<string, string | number | boolean>

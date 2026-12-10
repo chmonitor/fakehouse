@@ -14,6 +14,7 @@ import {
   type CHType,
   canBeInsideLowCardinality,
   canBeNullable,
+  defaultValue,
   hasNullable,
   inner,
   isArray,
@@ -39,7 +40,7 @@ import {
   typeTimezone,
   typeToString,
 } from '../types'
-import type { ClickHouseVersion } from '../versions'
+import { type ClickHouseVersion, meetsMinVersion } from '../versions'
 import { aggregateType, type ResolvedAgg, resolveAggregate, runAggregate } from './aggregates'
 import { type Arg, type Env, lookupFunction } from './functions'
 import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError } from './messages'
@@ -720,7 +721,13 @@ function compileNode(e: Expr, sc: Scope): Compiled {
         const t: CHType = cols.length === 1 ? (cols[0] as Col).type : { base: 'Tuple', args: cols.map((c) => c.type) }
         const type = canBeNullable(stripLC(t)) || isLowCardinality(t) ? makeNullable(t) : t
         const row = rel.rows[0]
-        const value = row === undefined ? null : cols.length === 1 ? row[0] : row
+        let value = row === undefined ? null : cols.length === 1 ? row[0] : row
+        if (row === undefined && type === t) {
+          // An empty result of a type that cannot be Nullable (Tuple, Array): an error before 26.x, the default after.
+          if (!meetsMinVersion(sc.s.version, 26))
+            throw new CHError(125, `Scalar subquery returned empty result of type ${typeToString(t)} which cannot be Nullable`)
+          value = defaultValue(t)
+        }
         hit = { type, value }
         sc.s.scalarCache.set(e.q, hit)
       }

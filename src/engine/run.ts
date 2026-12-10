@@ -9,10 +9,10 @@ import type { Query, Select, Statement, TableRef } from '../sql/ast'
 import { SyntaxFailure } from '../sql/lexer'
 import { parse } from '../sql/parser'
 import { parseType } from '../types'
-import { type ClickHouseVersion, parseVersion } from '../versions'
+import { type ClickHouseVersion, meetsMinVersion, parseVersion } from '../versions'
 import { type Catalog, type Col, type Relation, ROW_ENV, type Session, type TaggedRow } from './compile'
 import { executeQuery } from './executor'
-import { syntaxError, unknownDatabase, unknownTable } from './messages'
+import { missingParam, syntaxError, unknownDatabase, unknownTable } from './messages'
 
 export interface RunOptions {
   cluster: ClusterConfig
@@ -25,6 +25,8 @@ export interface RunOptions {
   now?: number
   /** Current database (the `database` URL parameter). */
   database?: string
+  /** X-ClickHouse-Query-Id of the request, for queryID(). */
+  queryId?: string
 }
 
 export interface RunResult {
@@ -204,6 +206,22 @@ export function columnDemand(statement: Statement): Set<string> | null {
   return all ? null : names
 }
 
+/**
+ * {name:Identifier} parameters name tables and columns, so ClickHouse
+ * substitutes them before parsing; the other parameters stay typed values.
+ */
+function substituteIdentifiers(sql: string, params: Record<string, string>, v: ClickHouseVersion): string {
+  return sql.replace(/\{\s*([A-Za-z_]\w*)\s*:\s*Identifier\s*\}/g, (_m, name: string) => {
+    const value = params[name]
+    if (value === undefined) throw missingParam({ version: v, analyzer: true, sql }, name)
+    if (value === '') {
+      if (meetsMinVersion(v, 26)) throw new CHError(457, `Empty Identifier part after parameter \`${name}\` substitution`)
+      throw new CHError(60, 'Both table name and UUID are empty')
+    }
+    return `\`${value.replace(/\\/g, '\\\\').replace(/`/g, '\\`')}\``
+  })
+}
+
 function parseFor(sql: string, v: ClickHouseVersion): Statement {
   try {
     return parse(rewriteShow(sql) ?? sql)
@@ -220,7 +238,7 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
   if (!inst) throw new CHError(36, `Instance ${opts.instance} does not exist`)
   const settings = opts.settings ?? {}
   const profile = profileFor(inst.version)
-  const statement = parseFor(sql, parseVersion(inst.version))
+  const statement = parseFor(substituteIdentifiers(sql, opts.params ?? {}, parseVersion(inst.version)), parseVersion(inst.version))
   const merged = { ...settings, ...Object.fromEntries(Object.entries(statement.settings).map(([k, v]) => [k, String(v)])) }
   const version = parseVersion(inst.version)
   const session: Session = {
@@ -232,6 +250,7 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
       uptime: inst.uptime,
       errorName: (code) => profile.errorNames[String(code)] ?? '',
       zkSessionUptime: inst.uptime - 5,
+      queryId: opts.queryId ?? crypto.randomUUID(),
     },
     catalog: new FixtureCatalog(instances, opts.cluster, now, merged),
     params: opts.params ?? {},

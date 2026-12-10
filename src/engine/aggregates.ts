@@ -194,6 +194,27 @@ export const AGGREGATES: Record<string, AggDef> = {
   stddevSamp: { ret: () => F64, run: (rows) => stddev(rows, true) },
   varPop: { ret: () => F64, run: (rows) => stddev(rows, false) ** 2 },
   corr: { ret: () => F64, run: () => Number.NaN },
+  simpleLinearRegression: {
+    ret: () => T('Tuple(k Float64, b Float64)'),
+    run: (rows) => {
+      // Least squares fit y = k * x + b.
+      const n = rows.length
+      let sx = 0
+      let sy = 0
+      let sxx = 0
+      let sxy = 0
+      for (const r of rows) {
+        const x = toNumber(r[0])
+        const y = toNumber(r[1])
+        sx += x
+        sy += y
+        sxx += x * x
+        sxy += x * y
+      }
+      const k = (n * sxy - sx * sy) / (n * sxx - sx * sx)
+      return [k, (sy - k * sx) / n]
+    },
+  },
   sumMap: { ret: (args) => ({ base: 'Tuple', args: [args[0] as CHType, args[1] as CHType] }), run: () => [[], []] },
   groupBitOr: { ret: (args) => bare(args[0] as CHType), run: (rows) => rows.reduce((s, r) => s | toNumber(r[0]), 0) },
 }

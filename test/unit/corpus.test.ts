@@ -12,7 +12,8 @@ test('every corpus query parses', () => {
     const sqls = typeof q.sql === 'string' ? [q.sql] : q.sql.map((v) => v.sql)
     for (const sql of sqls) {
       try {
-        parse(sql)
+        // {x:Identifier} is substituted before parsing, as runSql does.
+        parse(sql.replace(/\{\s*\w+\s*:\s*Identifier\s*\}/g, 'x'))
       } catch (e) {
         failures.push(`${q.id}: ${(e as Error).message}`)
       }
