@@ -2,11 +2,12 @@
 
 import { CHError } from '../errors'
 import type { Expr, Join, OrderItem, Query, Select, TableRef } from '../sql/ast'
-import { bare, type CHType, defaultValue, inner, isArray, isDate, isMap, isTimeLike, supertype, T, tupleElements } from '../types'
+import { bare, type CHType, defaultValue, inner, isArray, isDate, isMap, isTimeLike, supertype, T, tupleElements, typeToString } from '../types'
 import { meetsMinVersion } from '../versions'
 import { runAggregate } from './aggregates'
 import {
   type Col,
+  type Compiled,
   type Ctx,
   compile,
   evalConst,
@@ -255,6 +256,8 @@ function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): 
   }
   let match: (l: unknown[], r: unknown[]) => boolean
   let pairs: (readonly [number, number])[] = []
+  const allRight = right.rows.map((_, i) => i)
+  let candidates: (l: unknown[]) => readonly number[] = () => allRight
   if (j.using) {
     pairs = j.using.map((u) => [left.cols.findIndex((c) => c.name === u), right.cols.findIndex((c) => c.name === u)] as const)
     for (const [a, b] of pairs) if (a < 0 || b < 0) throw new CHError(47, 'Unknown identifier in USING clause')
@@ -264,6 +267,19 @@ function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): 
     const sc = scopeFor(s, cols, new Map(), ctes, null)
     const cond = compile(j.on, sc)
     match = (l, r) => truthy(cond.ev({ row: [...l, ...r] }))
+    const keys = equiKeys(j.on, left, right, s, ctes)
+    if (keys) {
+      // Hash the equalities so each left row meets only right rows with equal keys; match() still checks the whole ON.
+      const keyOf = (ks: Compiled[], row: unknown[]) => rowKey(ks.map((k) => joinKey(k.ev({ row }))))
+      const index = new Map<string, number[]>()
+      right.rows.forEach((r, i) => {
+        const k = keyOf(keys.right, r)
+        const list = index.get(k)
+        if (list) list.push(i)
+        else index.set(k, [i])
+      })
+      candidates = (l) => index.get(keyOf(keys.left, l)) ?? []
+    }
   } else match = () => true
   const leftDefaults = left.cols.map((c) => defaultValue(c.type))
   const rightDefaults = right.cols.map((c) => defaultValue(c.type))
@@ -272,7 +288,7 @@ function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): 
   const strict = j.strictness
   for (const l of left.rows) {
     let hit = false
-    for (let ri = 0; ri < right.rows.length; ri++) {
+    for (const ri of candidates(l)) {
       const r = right.rows[ri] as unknown[]
       if (!match(l, r)) continue
       hit = true
@@ -311,6 +327,47 @@ function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): 
     return { cols: keep.map((i) => cols[i] as Col), rows: rows.map((r) => keep.map((i) => r[i])) }
   }
   return { cols, rows }
+}
+
+/** Numbers of any width compare equal by value; keys only narrow the candidates, so collisions are harmless. */
+function joinKey(v: unknown): unknown {
+  return typeof v === 'bigint' || typeof v === 'boolean' ? Number(v) : v
+}
+
+function keyFamily(t: CHType): string {
+  const b = typeToString(bare(t))
+  return /^(U?Int\d+|Float\d+|Bool)$/.test(b) ? 'number' : b
+}
+
+/**
+ * The `left = right` equalities of a JOIN ON, each side compiled against its own
+ * table. Only keys that resolve to exactly one side and share a type family
+ * are used, so a hash lookup never misses a pair the full condition accepts.
+ */
+function equiKeys(on: Expr, left: Relation, right: Relation, s: Session, ctes: Map<string, Query>): { left: Compiled[]; right: Compiled[] } | null {
+  const on1 = (e: Expr, rel: Relation): Compiled | null => {
+    try {
+      return compile(e, scopeFor(s, rel.cols, new Map(), ctes, null))
+    } catch {
+      return null
+    }
+  }
+  const conjuncts: Expr[] = []
+  const split = (e: Expr) => (e.k === 'fn' && e.name.toLowerCase() === 'and' ? e.args.forEach(split) : conjuncts.push(e))
+  split(on)
+  const out = { left: [] as Compiled[], right: [] as Compiled[] }
+  for (const c of conjuncts) {
+    if (c.k !== 'fn' || c.name !== 'equals' || c.args.length !== 2) continue
+    for (const [a, b] of [c.args, [...c.args].reverse()] as Expr[][]) {
+      const la = on1(a as Expr, left)
+      const rb = on1(b as Expr, right)
+      if (!la || !rb || on1(a as Expr, right) || on1(b as Expr, left) || keyFamily(la.type) !== keyFamily(rb.type)) continue
+      out.left.push(la)
+      out.right.push(rb)
+      break
+    }
+  }
+  return out.left.length ? out : null
 }
 
 /**

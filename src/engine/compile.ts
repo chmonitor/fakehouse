@@ -383,13 +383,14 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
   const ev = (c: Ctx) => {
     const vals = args.map((a) => a.ev(c))
     if (!skip && vals.some((v) => v === null)) return null
-    return guarded(name, args.length, () => def.run(vals, plain, ret, (perInstance && rowEnv(c)) || env))
+    return def.run(vals, plain, ret, (perInstance && rowEnv(c)) || env)
   }
   if (perInstance) return { type: ret, ev }
   if (args.every((a) => a.konst) && !/^(now|now64|rand|rowNumberInAllBlocks)$/.test(name)) {
     let value: unknown
     try {
-      value = ev({ row: [] })
+      // Constant calls are checked here, like ClickHouse's analysis; per-row failures stay loud.
+      value = guarded(name, args.length, () => ev({ row: [] }))
     } catch (err) {
       return {
         type: ret,
