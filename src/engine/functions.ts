@@ -38,7 +38,9 @@ import {
 } from '../types'
 import { CONSTANTS_FUNCTIONS } from './fns/constants'
 import { CONVERT_FUNCTIONS } from './fns/convert'
+import { DATES_FUNCTIONS } from './fns/dates'
 import { HASH_FUNCTIONS } from './fns/hash'
+import { TEXT_FUNCTIONS } from './fns/text'
 import { floatText, valueText } from './text'
 import { civil, compareValues, DAY, parseDate, parseDateTime, toEpochSeconds, toNumber, truthy, tzOffset } from './values'
 
@@ -489,6 +491,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   ...CONSTANTS_FUNCTIONS,
   ...CONVERT_FUNCTIONS,
   ...HASH_FUNCTIONS,
+  ...DATES_FUNCTIONS,
+  ...TEXT_FUNCTIONS,
   plus: arith('plus'),
   minus: arith('minus'),
   multiply: arith('multiply'),
