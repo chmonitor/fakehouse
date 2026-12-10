@@ -359,7 +359,7 @@ Without `CLICKHOUSE_HOST` the differential suite is skipped ("differential: pend
 
 ```sh
 bun scripts/record-oracle.ts --bin "$(scripts/fetch-clickhouse.sh v26.10.2.103-stable)"
-bun scripts/build-schemas.ts    # regenerate src/data/schemas from the oracles
+bun scripts/build-schemas.ts    # regenerate src/data/schemas/profiles.json from the oracles (checks the round trip)
 ```
 
 Oracles are scrubbed of the recording machine's hostname and paths (`scripts/lib/scrub.ts`).

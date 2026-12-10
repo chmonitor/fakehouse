@@ -1,7 +1,11 @@
 /** Per-version system schemas recorded from real ClickHouse servers. */
 
 import { compareVersions, parseVersion } from '../versions'
-import { PROFILES } from './schemas/index'
+import { decodeProfiles, type EncodedProfiles } from './schemas/decode'
+import encoded from './schemas/profiles.json'
+
+// Decoded once when the Worker starts, so no request pays for it.
+const PROFILES = decodeProfiles(encoded as unknown as EncodedProfiles)
 
 export interface SchemaProfile {
   /** Full version of the recorded server, e.g. 24.8.14.39. */

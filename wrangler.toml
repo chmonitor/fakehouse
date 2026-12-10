@@ -3,6 +3,8 @@ name = "fakehouse"
 main = "src/index.ts"
 compatibility_date = "2026-11-01"
 workers_dev = true
+# Smaller script, faster cold start. Errors still carry ClickHouse messages, not JS names.
+minify = true
 
 [[routes]]
 pattern = "fakehouse.chmonitor.dev"
