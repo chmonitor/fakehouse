@@ -21,17 +21,17 @@ export interface SchemaProfile {
 
 export const SUPPORTED_VERSIONS = PROFILES.map((p) => p.version)
 
+const SORTED = [...PROFILES].sort((a, b) => compareVersions(parseVersion(a.version), parseVersion(b.version)))
+const byVersion = new Map<string, SchemaProfile>()
+
 /** The recorded profile closest to (and not newer than) `version`; the oldest otherwise. */
 export function profileFor(version: string): SchemaProfile {
-  const want = parseVersion(version)
-  const sorted = [...PROFILES].sort((a, b) => compareVersions(parseVersion(a.version), parseVersion(b.version)))
-  const minor = (v: string) => {
-    const p = parseVersion(v)
-    return { ...p, patch: 0, build: undefined }
-  }
-  let best = sorted[0] as SchemaProfile
-  for (const p of sorted) if (compareVersions(minor(p.version), minor(version)) <= 0) best = p
-  void want
+  const hit = byVersion.get(version)
+  if (hit) return hit
+  const minor = (v: string) => ({ ...parseVersion(v), patch: 0, build: undefined })
+  let best = SORTED[0] as SchemaProfile
+  for (const p of SORTED) if (compareVersions(minor(p.version), minor(version)) <= 0) best = p
+  if (byVersion.size < 100) byVersion.set(version, best)
   return best
 }
 

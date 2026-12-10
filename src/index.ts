@@ -6,7 +6,7 @@
  */
 
 import { addressedInstance, type ClusterConfig, instanceInfo, parseClusterConfig } from './cluster'
-import { profileFor, SUPPORTED_VERSIONS } from './data/schema'
+import { profileFor, type SchemaProfile, SUPPORTED_VERSIONS } from './data/schema'
 import { unknownSetting } from './engine/messages'
 import { isWrite, runSql } from './engine/run'
 import { CHError, httpStatusFor } from './errors'
@@ -162,7 +162,7 @@ export async function handle(req: Request, env: Env): Promise<Response> {
 
   try {
     const msgCtx = { version: parseVersion(inst.version), analyzer: true, sql: '' }
-    const known = new Set(profile.settings.map(([n]) => n))
+    const known = settingNames(profile)
     for (const name of Object.keys(settings)) if (!known.has(name)) throw unknownSetting(msgCtx, name)
 
     const sql = await readQuery(req, url)
@@ -216,6 +216,18 @@ export async function handle(req: Request, env: Env): Promise<Response> {
 }
 
 const canonicalCase = (written: string, resolved: string | null) => (resolved && resolved.toLowerCase() === written.toLowerCase() ? resolved : written)
+
+const knownSettings = new WeakMap<SchemaProfile, Set<string>>()
+
+/** Setting names of a version, built once per isolate instead of per request. */
+function settingNames(profile: SchemaProfile): Set<string> {
+  let names = knownSettings.get(profile)
+  if (!names) {
+    names = new Set(profile.settings.map(([n]) => n))
+    knownSettings.set(profile, names)
+  }
+  return names
+}
 
 const stringSettings = (s: Record<string, unknown>) => Object.fromEntries(Object.entries(s).map(([k, v]) => [k, String(v)]))
 
