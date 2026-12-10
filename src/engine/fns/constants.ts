@@ -11,7 +11,7 @@ const nullary = (type: string, value: unknown): ScalarDef => {
   return {
     ret: () => t,
     // The argument check is in run: ret() only sees types, and a call with arguments must still fail like the server.
-    run: (v, _a, _r, env) => {
+    run: (v) => {
       if (v.length) throw new CHError(42, `Number of arguments for function doesn't match: passed ${v.length}, should be 0`)
       return value
     },
@@ -66,7 +66,7 @@ const arrayZipUnaligned: ScalarDef = {
     a.length
       ? { base: 'Array', args: [{ base: 'Tuple', args: a.map((x) => (bare(x.type).base === 'Array' ? makeNullable(inner(bare(x.type))) : x.type)) }] }
       : T('Array(Tuple())'),
-  run: (v, _a, _r, env) => {
+  run: (v) => {
     if (v.some((x) => !Array.isArray(x))) throw new CHError(43, 'Illegal type of argument of function arrayZipUnaligned')
     const arrays = v as unknown[][]
     return Array.from({ length: Math.max(0, ...arrays.map((x) => x.length)) }, (_, i) => arrays.map((x) => x[i] ?? null))

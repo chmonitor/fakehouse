@@ -894,7 +894,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       // A Decimal result needs a Decimal (23.3) or an integer narrower than 64 bits to replace; the code depends on the version.
       const x = bare((a[0] as Arg).type)
       if (v.length === 3 && bare(inner(bare((a[2] as Arg).type))).base.startsWith('Decimal') && !x.base.startsWith('Decimal')) {
-        const major = Number.parseInt(env.version)
+        const major = Number.parseInt(env.version, 10)
         if (major < 24) throw new CHError(44, 'Illegal type of argument of function transform')
         if (/^U?Int(64|128|256)$/.test(x.base)) throw new CHError(major < 26 ? 36 : 48, 'There is no supertype for the transform arguments')
       }

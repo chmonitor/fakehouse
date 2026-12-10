@@ -4,13 +4,12 @@ import { CHError } from '../../errors'
 import { bare, type CHType, decimalScale, INT_BITS, isFloat, isUnsigned, makeNullable, T, typeToString } from '../../types'
 import type { Arg, ScalarDef } from '../functions'
 import { DAY, parseDate, parseDateTime, toNumber, tzOffset } from '../values'
+import { narrow, S } from './util'
 
-const S = T('String')
 const need = (a: Arg[], n = 1) => {
   if (a.length < n) throw new CHError(42, `Number of arguments doesn't match: passed ${a.length}, should be at least ${n}`)
 }
 const bad = (fn: string, t: CHType, n = 1) => new CHError(43, `Illegal type ${typeToString(t)} of argument #${n} of function ${fn}`)
-const narrow = (n: bigint): number | bigint => (n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n)
 
 /** Exact integer of a value, or null when it is not one (text must be a whole integer, as in ClickHouse). */
 function toBig(x: unknown): bigint | null {

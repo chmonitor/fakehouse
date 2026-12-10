@@ -27,18 +27,13 @@ import { aggregateType, resolveAggregate, runAggregate } from '../aggregates'
 import type { Arg, ScalarDef } from '../functions'
 import { valueText } from '../text'
 import { compareValues, toNumber, valueKey } from '../values'
+import { AS, enc, F64, narrow, S, U64 } from './util'
 
-const S = T('String')
 const U8 = T('UInt8')
-const U64 = T('UInt64')
-const F64 = T('Float64')
-const AS = T('Array(String)')
 const AU64 = T('Array(UInt64)')
 
 const str = (v: unknown) => (v === null || v === undefined ? '' : String(v))
-const enc = new TextEncoder()
 const dec = new TextDecoder()
-const narrow = (n: bigint): number | bigint => (n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n)
 const lower = (s: string, ci: boolean) => (ci ? s.toLowerCase() : s)
 
 const fixed =

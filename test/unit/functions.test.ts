@@ -14,7 +14,7 @@ test('a function fakehouse lacks but ClickHouse has is error 48, not 46', async 
 })
 
 test('calling an existing function without its arguments is error 42', async () => {
-  expect(await code('SELECT pointInPolygon()')).toBe(42)
+  expect(await code('SELECT h3ToParent()')).toBe(42)
 })
 
 test('a function no ClickHouse version has stays error 46', async () => {

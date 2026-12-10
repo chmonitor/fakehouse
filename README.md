@@ -320,6 +320,18 @@ finished `ok`.
   Worker cannot do.
 - **Union-level ORDER BY and LIMIT** (`(SELECT …) UNION ALL (SELECT …) ORDER BY x`) are not applied. The corpus
   does not use them.
+- **SQL suite: about half passes** (49–56% per version). Source size has a budget (`pnpm size`), so the rest
+  stays open. A function the server has but fakehouse lacks answers error 48. The largest remaining groups:
+  - Hashes: sipHash128, farmHash64, farmFingerprint64, metroHash64, xxh3, the keyed sipHash variants, halfMD5,
+    sipHash128Reference (about 75 cases per version each).
+  - Geo and Iceberg functions: pointInPolygon, h3*, geohash*, icebergHash, icebergBucket.
+  - Cut to fit the budget: intExp2/10, dumpColumnStructure, partitionId, erf/erfc/tgamma, bitmaskToList/Array,
+    the bitTest and bitRotate families, byteSwap, extractTextFromHTML, decodeHTMLComponent, midpoint, unbin,
+    bitSlice, toDecimalString, isDecimalOverflow.
+  - Engine limits: a function's result type cannot depend on the server version (date_trunc on 23.3/24.8),
+    constant arguments are checked before the function (toIPv6(UInt128) gives the argument's error, not 48), and
+    queries holding invalid UTF-8 bytes cannot be represented.
+  - Last-digit float differences (lgamma, cbrt, exp10, tanh) and many value mismatches in rows.
 
 ## Development
 

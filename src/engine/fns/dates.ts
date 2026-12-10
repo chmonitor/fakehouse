@@ -1,26 +1,11 @@
 // Date and time functions: dateTrunc, toStartOf*/toLastDayOf* with time zones, toYYYYMMDD, toWeek, makeDate*, age, FROM_UNIXTIME, DATE_FORMAT, parseDateTimeBestEffort*, ...
 // Import values only from ../../types, ../values and ../text; import types from ../functions with `import type` (it imports this file).
 import { CHError } from '../../errors'
-import {
-  bare,
-  type CHType,
-  dt64Precision,
-  isDate,
-  isNothing,
-  isNumber,
-  isStringType,
-  isTimeLike,
-  makeNullable,
-  stripLC,
-  stripNullable,
-  T,
-  typeTimezone,
-  typeToString,
-} from '../../types'
+import { bare, type CHType, dt64Precision, isDate, isNumber, isStringType, isTimeLike, makeNullable, T, typeTimezone } from '../../types'
 import type { Arg, Env, ScalarDef } from '../functions'
 import { civil, DAY, toEpochSeconds, toNumber, tzOffset } from '../values'
+import { MONTHS } from './util'
 
-const MONTHS = 'January February March April May June July August September October November December'.split(' ')
 const WDAYS = 'Monday Tuesday Wednesday Thursday Friday Saturday Sunday'.split(' ')
 const pad = (n: number | string, w = 2, c = '0') => String(n).padStart(w, c)
 const mod = (a: number, b: number) => ((a % b) + b) % b
