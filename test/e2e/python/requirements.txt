@@ -1,0 +1,4 @@
+clickhouse-connect==1.14.0
+pytest==8.4.2
+pandas==3.1.2
+numpy==2.5.5

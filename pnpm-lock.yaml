@@ -11,6 +11,9 @@ importers:
       '@biomejs/biome':
         specifier: 2.3.14
         version: 2.3.14
+      '@clickhouse/client':
+        specifier: ^1.26.0
+        version: 1.26.0
       '@cloudflare/workers-types':
         specifier: ^4.20260603.1
         version: 4.20260702.1
@@ -78,6 +81,10 @@ packages:
     engines: {node: '>=14.21.3'}
     cpu: [x64]
     os: [win32]
+
+  '@clickhouse/client@1.26.0':
+    resolution: {integrity: sha512-3utFAT/UXuGpiX4TyqOAmaxq+Qt8mi82Fyyt2ZJk9pVGc70UASSVavkVM03Sm4KC0ij1Z6iE4Z/3YbbO1tJI0A==}
+    engines: {node: '>=22'}
 
   '@cloudflare/kv-asset-handler@0.5.1':
     resolution: {integrity: sha512-48OysfSW3MkQY1XjkhkpPkgrEkOvgfoyHzA2eyX5wpzFpijC02uWigv3hkNdJdT3C7ybW/U17yYHXeR68pLeww==}
@@ -789,6 +796,8 @@ snapshots:
 
   '@biomejs/cli-win32-x64@2.3.14':
     optional: true
+
+  '@clickhouse/client@1.26.0': {}
 
   '@cloudflare/kv-asset-handler@0.5.1': {}
 

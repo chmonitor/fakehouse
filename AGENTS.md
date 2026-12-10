@@ -19,7 +19,11 @@ pnpm diff:report     # verdicts against corpus/oracle/*.json. Must show 0 mismat
 pnpm bench           # CPU per corpus query. Check it after touching the engine, fixtures or formats.
 bun scripts/q.ts 25.8 "SELECT ..."            # run SQL on the engine
 bun scripts/run-one.ts 25.8 chart:cpu-usage   # one corpus query against its oracle
+pnpm test:e2e        # real JS/Python/Go clients against wrangler dev, or FAKEHOUSE_URL=... for a deployed one
 ```
+
+The e2e suites in `test/e2e/` are read-only and CI runs them against `wrangler dev` and after each deploy.
+If a client fails because of a fakehouse difference, fix `src/`; do not loosen the test.
 
 Run `pnpm test`, `pnpm typecheck`, `pnpm lint` and `pnpm diff:report` before calling a change done.
 

@@ -17,10 +17,12 @@
     "extract:corpus": "bun scripts/extract-corpus.ts",
     "record:oracle": "bun scripts/record-oracle.ts",
     "diff:report": "bun scripts/diff-report.ts",
-    "bench": "bun scripts/bench.ts"
+    "bench": "bun scripts/bench.ts",
+    "test:e2e": "scripts/e2e.sh"
   },
   "devDependencies": {
     "@biomejs/biome": "2.3.14",
+    "@clickhouse/client": "^1.26.0",
     "@cloudflare/workers-types": "^4.20260603.1",
     "@types/bun": "latest",
     "typescript": "^6.0.0",

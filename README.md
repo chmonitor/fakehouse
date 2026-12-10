@@ -335,6 +335,14 @@ bun scripts/q.ts 24.8 "SELECT * FROM system.clusters"   # run SQL on the engine
 bun scripts/run-one.ts 25.8 chart:cpu-usage             # one corpus query against its oracle
 ```
 
+### End-to-end tests
+
+`pnpm test:e2e` starts `wrangler dev` on port 8787 and drives it with the real JS (`@clickhouse/client`),
+Python (`clickhouse-connect`) and Go (`clickhouse-go`, HTTP) clients: ping, typed results, query
+parameters, instance addressing, error code 60, cluster topology and gzip. The checks are read-only. Set
+`FAKEHOUSE_URL` to test another server, such as the deployment. Suites whose toolchain is missing are skipped
+locally (Python needs `pip install -r test/e2e/python/requirements.txt`).
+
 ### Differential tests against a real server
 
 ```sh
