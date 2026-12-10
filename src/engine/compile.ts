@@ -7,6 +7,7 @@
  * (except inside their own definition), then source columns.
  */
 
+import { profileFor } from '../data/schema'
 import { CHError } from '../errors'
 import type { Expr, OrderItem, Query, WindowSpec } from '../sql/ast'
 import {
@@ -326,10 +327,43 @@ function evalConst(c: Compiled): unknown {
   return c.ev({ row: [] })
 }
 
+const serverFunctions = new Map<string, Set<string>>()
+
+/** Whether the recorded server of this version lists the function. */
+function serverHasFunction(version: string, name: string): boolean {
+  let set = serverFunctions.get(version)
+  if (!set) {
+    set = new Set(profileFor(version).functions)
+    serverFunctions.set(version, set)
+  }
+  return set.has(name)
+}
+
+/**
+ * A function given arguments it cannot use fails in JavaScript (reading a
+ * missing argument, calling an array method on a number). ClickHouse rejects
+ * those calls while analysing them: no arguments is error 42, the wrong kind
+ * of argument is error 43.
+ */
+function guarded<R>(name: string, nargs: number, f: () => R): R {
+  try {
+    return f()
+  } catch (e) {
+    if (e instanceof CHError || !(e instanceof TypeError || e instanceof RangeError || /has no argument/.test(String(e)))) throw e
+    if (nargs === 0) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
+    throw new CHError(43, `Illegal type of argument of function ${name}`)
+  }
+}
+
 /** Default NULL / LowCardinality handling around a scalar function. */
 function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string): Compiled {
   const def = lookupFunction(name)
-  if (!def) throw unknownFunction(sc.s, name, call ?? `${name}()`)
+  if (!def) {
+    if (!serverHasFunction(sc.s.env.version, name)) throw unknownFunction(sc.s, name, call ?? `${name}()`)
+    // The real server has it: a call without arguments fails its argument check, anything else is a gap in fakehouse.
+    if (args.length === 0) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
+    throw new CHError(48, `fakehouse does not implement function ${name}`)
+  }
   const skip = def.nulls === 'skip'
   const onlyNull = args.some((a) => bare(a.type).base === 'Nothing')
   const nullableArg = args.some((a) => hasNullable(a.type))
@@ -340,7 +374,7 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     value: a.konst ? evalConst(a) : undefined,
   }))
   if (!skip && onlyNull) return konst(T('Nullable(Nothing)'), null)
-  let ret = def.ret(plain)
+  let ret = guarded(name, args.length, () => def.ret(plain))
   if (!skip && nullableArg) ret = makeNullable(ret)
   // ClickHouse's default LowCardinality implementation: LowCardinality (or constant) arguments give a LowCardinality result.
   if (def.lc !== false && lcAll && !isLowCardinality(ret) && canBeInsideLowCardinality(ret)) ret = { base: 'LowCardinality', args: [ret] }
@@ -349,7 +383,7 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
   const ev = (c: Ctx) => {
     const vals = args.map((a) => a.ev(c))
     if (!skip && vals.some((v) => v === null)) return null
-    return def.run(vals, plain, ret, (perInstance && rowEnv(c)) || env)
+    return guarded(name, args.length, () => def.run(vals, plain, ret, (perInstance && rowEnv(c)) || env))
   }
   if (perInstance) return { type: ret, ev }
   if (args.every((a) => a.konst) && !/^(now|now64|rand|rowNumberInAllBlocks)$/.test(name)) {
