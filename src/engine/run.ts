@@ -5,7 +5,7 @@ import { type FixtureCtx, type InstanceInfo, systemTable, userTable } from '../d
 import { DATABASES, USER_TABLES } from '../data/model'
 import { profileFor } from '../data/schema'
 import { CHError } from '../errors'
-import type { Select, Statement } from '../sql/ast'
+import type { Query, Select, Statement, TableRef } from '../sql/ast'
 import { SyntaxFailure } from '../sql/lexer'
 import { parse } from '../sql/parser'
 import { parseType } from '../types'
@@ -143,15 +143,44 @@ export function isWrite(sql: string): 'insert' | 'ddl' | null {
 
 /**
  * Lowercased names of every identifier in the statement, so fixture tables
- * build only the columns it can read. Null when `*` or COLUMNS() needs them all.
+ * build only the columns it can read. Null when a `*` or COLUMNS() reaches
+ * the output. A star inside a CTE or FROM subquery does not count: the outer
+ * query can only use those columns by name, and the names are collected.
  */
 export function columnDemand(statement: Statement): Set<string> | null {
   const names = new Set<string>()
   let all = false
-  const walk = (node: unknown): void => {
+  const query = (q: Query, visible: boolean): void => {
+    for (const s of q.selects) select(s, visible)
+    expr([q.orderBy, q.limit, q.offset])
+  }
+  const select = (s: Select, visible: boolean): void => {
+    for (const c of s.ctes) query(c.q, false)
+    // DISTINCT compares whole rows, so its star needs every column too.
+    const output = visible || s.distinct
+    for (const c of s.columns) {
+      if (c.k === 'star' || c.k === 'columns') all ||= output
+      else expr(c)
+    }
+    if (s.from) table(s.from)
+    for (const j of s.joins) {
+      if ('arrayJoin' in j) expr(j.arrayJoin.items)
+      else {
+        table(j.table)
+        expr(j.on)
+        for (const u of j.using ?? []) names.add(u.toLowerCase())
+      }
+    }
+    expr([s.with, s.prewhere, s.where, s.groupBy, s.having, s.qualify, s.orderBy, s.limitBy, s.limit, s.offset, Object.values(s.windows)])
+  }
+  const table = (t: TableRef): void => {
+    if (t.k === 'subq') query(t.q, false)
+    else if (t.k === 'func') expr(t.args)
+  }
+  const expr = (node: unknown): void => {
     if (all || node === null || typeof node !== 'object') return
     if (Array.isArray(node)) {
-      for (const n of node) walk(n)
+      for (const n of node) expr(n)
       return
     }
     const o = node as Record<string, unknown>
@@ -159,15 +188,19 @@ export function columnDemand(statement: Statement): Set<string> | null {
       all = true
       return
     }
+    // IN (...) and scalar subqueries use their rows as values.
+    if (o.k === 'subq') {
+      query(o.q as Query, true)
+      return
+    }
     if (o.k === 'id') {
       // Nested columns are named with dots (`key.names`), so add every run of parts.
       const parts = (o.parts as string[]).map((p) => p.toLowerCase())
       for (let i = 0; i < parts.length; i++) for (let j = i + 1; j <= parts.length; j++) names.add(parts.slice(i, j).join('.'))
     }
-    if (Array.isArray(o.using)) for (const u of o.using as string[]) names.add(u.toLowerCase())
-    for (const v of Object.values(o)) walk(v)
+    for (const v of Object.values(o)) expr(v)
   }
-  walk(statement.query)
+  query(statement.query, true)
   return all ? null : names
 }
 

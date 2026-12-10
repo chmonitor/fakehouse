@@ -331,97 +331,116 @@ function partsFor(t: UserTable, ctx: FixtureCtx): Row[] {
   return out
 }
 
+type CellGen = (i: number, r: () => number) => unknown
+
+/** generic() for one row; prefer genericColumn when filling a whole column. */
 function generic(col: string, type: CHType, i: number, r: () => number, ctx: FixtureCtx, table: string): unknown {
+  return genericColumn(col, type, ctx, table)(i, r)
+}
+
+/**
+ * Plausible values for a column no generator fills, chosen from its name and
+ * type. The name and type checks run once per column; the returned function
+ * runs once per row.
+ */
+function genericColumn(col: string, type: CHType, ctx: FixtureCtx, table: string): CellGen {
   const t = type.base === 'LowCardinality' ? inner(type) : type
-  if (t.base === 'Nullable') return generic(col, inner(t), i, r, ctx, table)
+  if (t.base === 'Nullable') return genericColumn(col, inner(t), ctx, table)
   const lc = col.toLowerCase()
   const [hours, n] = LOG_SPAN[table] ?? [24, 30]
+  const userTable = (i: number) => mergeTreeTables[i % mergeTreeTables.length] as UserTable
+  const constant = (v: unknown) => () => v
   switch (t.base) {
     case 'String':
     case 'FixedString': {
-      if (/^(hostname|host_name|host|server|replica_name)$/.test(lc)) return ctx.inst.hostName
-      if (lc === 'database' || lc === 'current_database') return (mergeTreeTables[i % mergeTreeTables.length] as UserTable).database
-      if (lc === 'table') return (mergeTreeTables[i % mergeTreeTables.length] as UserTable).name
-      if (/(^|_)user$|^initial_user$|^user_name$/.test(lc)) return USERS[i % USERS.length]
-      if (/query_id$/.test(lc)) return uuid(`${table}:${ctx.inst.index}:${i}`)
-      if (lc === 'query' || lc === 'formatted_query') return (SAMPLE_QUERIES[i % SAMPLE_QUERIES.length] as { query: string }).query
-      if (lc === 'cluster') return ctx.cluster.name
-      if (lc === 'version' || lc === 'revision') return ctx.inst.version
-      if (/exception|stack_trace|error$/.test(lc)) return ''
-      if (lc === 'engine') return 'MergeTree'
-      if (lc === 'policy_name' || lc === 'storage_policy') return 'default'
-      if (/disk/.test(lc)) return 'default'
-      if (/path$/.test(lc)) return '/var/lib/clickhouse/'
-      if (lc === 'name') return `${table}_${i + 1}`
-      if (lc === 'description' || lc === 'comment') return ''
-      if (/interface|client_name/.test(lc)) return 'ClickHouse client'
-      if (/address/.test(lc)) return `10.0.0.${10 + (i % 20)}`
-      return ''
+      if (/^(hostname|host_name|host|server|replica_name)$/.test(lc)) return constant(ctx.inst.hostName)
+      if (lc === 'database' || lc === 'current_database') return (i) => userTable(i).database
+      if (lc === 'table') return (i) => userTable(i).name
+      if (/(^|_)user$|^initial_user$|^user_name$/.test(lc)) return (i) => USERS[i % USERS.length]
+      if (/query_id$/.test(lc)) return (i) => uuid(`${table}:${ctx.inst.index}:${i}`)
+      if (lc === 'query' || lc === 'formatted_query') return (i) => (SAMPLE_QUERIES[i % SAMPLE_QUERIES.length] as { query: string }).query
+      if (lc === 'cluster') return constant(ctx.cluster.name)
+      if (lc === 'version' || lc === 'revision') return constant(ctx.inst.version)
+      if (/exception|stack_trace|error$/.test(lc)) return constant('')
+      if (lc === 'engine') return constant('MergeTree')
+      if (lc === 'policy_name' || lc === 'storage_policy') return constant('default')
+      if (/disk/.test(lc)) return constant('default')
+      if (/path$/.test(lc)) return constant('/var/lib/clickhouse/')
+      if (lc === 'name') return (i) => `${table}_${i + 1}`
+      if (lc === 'description' || lc === 'comment') return constant('')
+      if (/interface|client_name/.test(lc)) return constant('ClickHouse client')
+      if (/address/.test(lc)) return (i) => `10.0.0.${10 + (i % 20)}`
+      return constant('')
     }
     case 'UUID':
-      return uuid(`${table}:${col}:${i}`)
+      return (i) => uuid(`${table}:${col}:${i}`)
     case 'IPv4':
-      return `10.0.0.${10 + (i % 20)}`
+      return (i) => `10.0.0.${10 + (i % 20)}`
     case 'IPv6':
-      return `::ffff:10.0.0.${10 + (i % 20)}`
+      return (i) => `::ffff:10.0.0.${10 + (i % 20)}`
     case 'Bool':
-      return i % 3 !== 0
+      return (i) => i % 3 !== 0
     case 'Date':
     case 'Date32':
-      return Math.floor(spread(ctx, i, n, hours, r) / DAY)
+      return (i, r) => Math.floor(spread(ctx, i, n, hours, r) / DAY)
     case 'DateTime':
-      if (/remove_time|_end$|finish/.test(lc)) return 0
-      return spread(ctx, i, n, hours, r)
+      if (/remove_time|_end$|finish/.test(lc)) return constant(0)
+      return (i, r) => spread(ctx, i, n, hours, r)
     case 'DateTime64':
-      return spread(ctx, i, n, hours, r) + Math.floor(r() * 1e6) / 1e6
+      return (i, r) => spread(ctx, i, n, hours, r) + Math.floor(r() * 1e6) / 1e6
     case 'Enum8':
     case 'Enum16': {
       const values = t.args.map((a) => /^'((?:[^'\\]|\\.)*)'/.exec((a as { lit: string }).lit)?.[1] ?? '')
-      return values[Math.min(values.length - 1, i % Math.min(values.length, 2))] ?? ''
+      return (i) => values[Math.min(values.length - 1, i % Math.min(values.length, 2))] ?? ''
     }
     case 'Array': {
-      const el = inner(t)
-      if (/databases/.test(lc)) return [(mergeTreeTables[i % mergeTreeTables.length] as UserTable).database]
-      if (/tables/.test(lc)) return [userTableName(mergeTreeTables[i % mergeTreeTables.length] as UserTable)]
-      if (/thread_ids/.test(lc)) return [100 + i, 200 + i]
-      if (/trace/.test(lc)) return [140737488355328 + i * 4096, 140737488359424 + i * 4096]
-      if (bare(el).base === 'String') return []
-      return []
+      if (/databases/.test(lc)) return (i) => [userTable(i).database]
+      if (/tables/.test(lc)) return (i) => [userTableName(userTable(i))]
+      if (/thread_ids/.test(lc)) return (i) => [100 + i, 200 + i]
+      if (/trace/.test(lc)) return (i) => [140737488355328 + i * 4096, 140737488359424 + i * 4096]
+      return () => []
     }
     case 'Map': {
-      const m = new Map<string, unknown>()
-      if (/profileevents/.test(lc)) {
-        for (const [k, name] of PROFILE_EVENTS.entries()) m.set(name, Math.floor(r() * 10 ** (3 + (k % 6))))
-      } else if (/settings/.test(lc)) {
-        m.set('max_threads', '8')
-        m.set('max_memory_usage', '10000000000')
-      }
-      return m
+      if (/profileevents/.test(lc))
+        return (_i, r) => {
+          const m = new Map<string, unknown>()
+          for (const [k, name] of PROFILE_EVENTS.entries()) m.set(name, Math.floor(r() * 10 ** (3 + (k % 6))))
+          return m
+        }
+      if (/settings/.test(lc))
+        return () =>
+          new Map<string, unknown>([
+            ['max_threads', '8'],
+            ['max_memory_usage', '10000000000'],
+          ])
+      return () => new Map<string, unknown>()
     }
-    case 'Tuple':
-      return tupleElements(t).map((e) => generic(e.name ?? '', e.type, i, r, ctx, table))
+    case 'Tuple': {
+      const parts = tupleElements(t).map((e) => genericColumn(e.name ?? '', e.type, ctx, table))
+      return (i, r) => parts.map((g) => g(i, r))
+    }
     default:
       break
   }
   if (isFloat(t) || /^Decimal/.test(t.base)) {
-    if (/elapsed|duration|seconds/.test(lc)) return Math.round((0.05 + r() * 4) * 1e6) / 1e6
-    if (/ratio|progress|percent|pct/.test(lc)) return Math.round(r() * 1e4) / 1e4
-    return Math.round(r() * 1e6) / 100
+    if (/elapsed|duration|seconds/.test(lc)) return (_i, r) => Math.round((0.05 + r() * 4) * 1e6) / 1e6
+    if (/ratio|progress|percent|pct/.test(lc)) return (_i, r) => Math.round(r() * 1e4) / 1e4
+    return (_i, r) => Math.round(r() * 1e6) / 100
   }
   if (isInt(t)) {
-    if (/^(is_|has_|active$)/.test(lc)) return 1
-    if (/port/.test(lc)) return 9000
-    if (/shard_num|replica_num|shard_weight/.test(lc)) return 1
-    if (/bytes|memory|size/.test(lc)) return Math.floor(r() * 2e9)
-    if (/rows|marks/.test(lc)) return Math.floor(r() * 5e6)
-    if (/duration_ms|_ms$/.test(lc)) return Math.floor(5 + r() * 3000)
-    if (/microseconds|_us$/.test(lc)) return Math.floor(r() * 5e6)
-    if (/count|num|total|number/.test(lc)) return Math.floor(r() * 200)
-    if (/code$/.test(lc)) return 0
-    if (/^CurrentMetric_|^ProfileEvent_/i.test(col)) return Math.floor(r() * 1000)
-    return Math.floor(r() * 100)
+    if (/^(is_|has_|active$)/.test(lc)) return constant(1)
+    if (/port/.test(lc)) return constant(9000)
+    if (/shard_num|replica_num|shard_weight/.test(lc)) return constant(1)
+    if (/bytes|memory|size/.test(lc)) return (_i, r) => Math.floor(r() * 2e9)
+    if (/rows|marks/.test(lc)) return (_i, r) => Math.floor(r() * 5e6)
+    if (/duration_ms|_ms$/.test(lc)) return (_i, r) => Math.floor(5 + r() * 3000)
+    if (/microseconds|_us$/.test(lc)) return (_i, r) => Math.floor(r() * 5e6)
+    if (/count|num|total|number/.test(lc)) return (_i, r) => Math.floor(r() * 200)
+    if (/code$/.test(lc)) return constant(0)
+    if (/^CurrentMetric_|^ProfileEvent_/i.test(col)) return (_i, r) => Math.floor(r() * 1000)
+    return (_i, r) => Math.floor(r() * 100)
   }
-  return null
+  return constant(null)
 }
 
 function queryLog(ctx: FixtureCtx): Row[] {
@@ -1239,7 +1258,8 @@ function columnData(t: LazyTable, j: number, name: string, ctx: FixtureCtx): unk
   const [c] = t.cols[j] as [string, string]
   const type = t.types[j] as CHType
   const r = rng(hashString(`generic:${name}:${ctx.inst.index}:${c}`))
-  const out = t.objs.map((o, i) => (c in o ? normalize(o[c], type) : generic(c, type, i, r, ctx, name)))
+  const gen = genericColumn(c, type, ctx, name)
+  const out = t.objs.map((o, i) => (c in o ? normalize(o[c], type) : gen(i, r)))
   t.columns[j] = out
   return out
 }

@@ -15,10 +15,32 @@ describe('column demand', () => {
     expect([...(d as Set<string>)]).toEqual(expect.arrayContaining(['key.names', 'key', 'names', 'database']))
   })
 
-  test('star and COLUMNS() need every column', () => {
+  test('a star in the output needs every column', () => {
     expect(columnDemand(parse('SELECT * FROM system.metric_log'))).toBeNull()
     expect(columnDemand(parse("SELECT COLUMNS('^CurrentMetric_') FROM system.metric_log"))).toBeNull()
-    expect(columnDemand(parse('SELECT n FROM (SELECT * FROM system.parts)'))).toBeNull()
+    expect(columnDemand(parse('SELECT * FROM (SELECT * FROM system.parts)'))).toBeNull()
+    expect(columnDemand(parse('SELECT name FROM system.tables WHERE (database, name) IN (SELECT * FROM system.tables)'))).toBeNull()
+    // DISTINCT * compares whole rows, so narrowing would change the count.
+    expect(columnDemand(parse('SELECT count() FROM (SELECT DISTINCT * FROM system.parts)'))).toBeNull()
+  })
+
+  test('a star in a CTE or FROM subquery only needs the names used outside it', () => {
+    const d = columnDemand(parse('WITH q AS (SELECT *, 1 AS one FROM system.query_log) SELECT query_id, one FROM q WHERE type = 2'))
+    expect(d).not.toBeNull()
+    expect(d?.has('query_id')).toBe(true)
+    expect(d?.has('type')).toBe(true)
+    expect(d?.has('read_rows')).toBe(false)
+  })
+
+  test('a narrowed CTE star returns the same values as a full read', () => {
+    const opts = { cluster, instance: 0, now }
+    const viaCte = runSql('WITH q AS (SELECT * FROM system.query_log) SELECT query_id, read_rows FROM q ORDER BY query_id', opts)
+    const direct = runSql('SELECT query_id, read_rows FROM (SELECT * FROM system.query_log) ORDER BY query_id', opts)
+    const full = runSql('SELECT * FROM system.query_log', opts)
+    const [id, rr] = ['query_id', 'read_rows'].map((n) => full.cols.findIndex((c) => c.name === n)) as [number, number]
+    const expected = full.rows.map((r) => [r[id], r[rr]]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+    expect(viaCte.rows).toEqual(expected)
+    expect(direct.rows).toEqual(expected)
   })
 
   test('values do not depend on which columns a query reads', () => {
