@@ -98,6 +98,15 @@ describe('demo topology', () => {
     for (const n of names) expect(n.split('.')[0]?.length).toBeLessThanOrEqual(13)
   })
 
+  test('scalar subqueries in a fan-out read each server, not the first one', () => {
+    // chmonitor's live topology reads per-node CPU this way; one cached value made every node look the same.
+    const r = rows(
+      "SELECT hostname, cpu FROM clusterAllReplicas('default', view(SELECT hostName() AS hostname, (SELECT value FROM system.asynchronous_metrics WHERE metric = 'OSUserTimeNormalized') AS cpu))"
+    )
+    expect(r).toHaveLength(6)
+    expect(new Set(r.map((x) => x.cpu)).size).toBeGreaterThan(1)
+  })
+
   test('the logical clusters span every instance and accept fan-out', () => {
     for (const name of ['default', 'all-replicated', 'all-sharded']) {
       expect(rows(`SELECT count() AS n FROM system.clusters WHERE cluster = '${name}'`)[0]?.n).toBe(6)

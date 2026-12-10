@@ -104,7 +104,8 @@ class FixtureCatalog implements Catalog {
       }
       const inst = this.instances[index] as InstanceInfo
       const env = { ...s.env, hostName: inst.hostName, uptime: inst.uptime, version: inst.version, zkSessionUptime: inst.uptime - 5 }
-      const part = fn({ ...s, instance: index, env })
+      // Each server evaluates its own scalar subqueries (its own metrics, its own uptime).
+      const part = fn({ ...s, instance: index, env, scalarCache: new Map() })
       const rows = part.rows.map((r) => {
         const tagged: TaggedRow = r.slice()
         tagged[ROW_ENV] = env
