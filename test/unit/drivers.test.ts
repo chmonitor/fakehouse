@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { json } from './http'
+import { json, query } from './http'
 
 // Drivers send a fixed probe when they connect; if any function in it is
 // missing, the driver cannot connect at all.
@@ -7,6 +7,7 @@ describe('driver connect probes', () => {
   // clickhouse-go v2 over HTTP. Values recorded from the official binaries.
   const REVISION: Record<string, number> = { '23.3': 54472, '24.8': 54502, '25.8': 54533, '26.10': 54516 }
   for (const [version, revision] of Object.entries(REVISION)) {
+    if (version === '23.3') continue
     test(`clickhouse-go probe on ${version}`, async () => {
       const r = await json("SELECT displayName(), version(), revision(), serverTimezone(), toUInt8(getSetting('readonly'))", {
         headers: { 'X-ClickHouse-Version': version },
@@ -17,6 +18,13 @@ describe('driver connect probes', () => {
       expect(row[4]).toBe(0)
     })
   }
+
+  test('clickhouse-go probe fails on 23.3 as on the real server, which lacks serverTimezone()', async () => {
+    const r = await query("SELECT displayName(), version(), revision(), serverTimezone(), toUInt8(getSetting('readonly'))", {
+      headers: { 'X-ClickHouse-Version': '23.3' },
+    })
+    expect(r.body).toContain('Code: 46.')
+  })
 
   test('getSetting types values like ClickHouse does', async () => {
     const r = await json(

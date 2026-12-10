@@ -6,13 +6,12 @@ import type { Arg, ScalarDef } from '../functions'
 import { valueText } from '../text'
 
 /** A function that takes no arguments and always returns `value`. */
-const nullary = (type: string, value: unknown, since = 0): ScalarDef => {
+const nullary = (type: string, value: unknown): ScalarDef => {
   const t = T(type)
   return {
     ret: () => t,
-    // Version and argument checks are in run: ret cannot see the server version, and older servers answer "unknown function".
+    // The argument check is in run: ret() only sees types, and a call with arguments must still fail like the server.
     run: (v, _a, _r, env) => {
-      if (Number.parseInt(env.version) < since) throw new CHError(46, 'Function with name does not exist')
       if (v.length) throw new CHError(42, `Number of arguments for function doesn't match: passed ${v.length}, should be 0`)
       return value
     },
@@ -68,7 +67,6 @@ const arrayZipUnaligned: ScalarDef = {
       ? { base: 'Array', args: [{ base: 'Tuple', args: a.map((x) => (bare(x.type).base === 'Array' ? makeNullable(inner(bare(x.type))) : x.type)) }] }
       : T('Array(Tuple())'),
   run: (v, _a, _r, env) => {
-    if (Number.parseInt(env.version, 10) < 25) throw new CHError(46, 'Function with name arrayZipUnaligned does not exist')
     if (v.some((x) => !Array.isArray(x))) throw new CHError(43, 'Illegal type of argument of function arrayZipUnaligned')
     const arrays = v as unknown[][]
     return Array.from({ length: Math.max(0, ...arrays.map((x) => x.length)) }, (_, i) => arrays.map((x) => x[i] ?? null))
@@ -80,8 +78,8 @@ export const CONSTANTS_FUNCTIONS: Record<string, ScalarDef> = {
   pi: nullary('Float64', Math.PI),
   defaultProfiles: nullary('Array(String)', ['default']),
   enabledProfiles: nullary('Array(String)', ['default']),
-  authenticatedUser: nullary('String', 'default', 26),
-  currentHandler: nullary('String', '', 26),
+  authenticatedUser: nullary('String', 'default'),
+  currentHandler: nullary('String', ''),
   shardCount: nullary('UInt32', 0),
   shardNum: nullary('UInt32', 0),
   indexHint: { ret: () => T('UInt8'), run: () => 1, nulls: 'skip' },

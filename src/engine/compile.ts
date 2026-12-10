@@ -43,7 +43,7 @@ import {
 } from '../types'
 import { type ClickHouseVersion, meetsMinVersion } from '../versions'
 import { aggregateType, type ResolvedAgg, resolveAggregate, runAggregate } from './aggregates'
-import { type Arg, type Env, lookupFunction } from './functions'
+import { type Arg, CASE_INSENSITIVE, type Env, lookupFunction } from './functions'
 import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError, unknownSetting } from './messages'
 import { exprName } from './naming'
 import { valueText } from './text'
@@ -338,7 +338,7 @@ function serverHasFunction(version: string, name: string): boolean {
   let set = serverFunctions.get(version)
   if (!set) {
     const names = profileFor(version).functions
-    set = new Set([...names, ...names.filter((f) => f === f.toUpperCase()).map((f) => `~${f.toLowerCase()}`)])
+    set = new Set([...names, ...names.filter((f) => f === f.toUpperCase() || CASE_INSENSITIVE.has(f.toLowerCase())).map((f) => `~${f.toLowerCase()}`)])
     serverFunctions.set(version, set)
   }
   return set.has(name) || set.has(`~${name.toLowerCase()}`)
@@ -367,7 +367,8 @@ function guarded<R>(name: string, nargs: number, f: () => R): R {
 /** Default NULL / LowCardinality handling around a scalar function. */
 function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string): Compiled {
   const def = lookupFunction(name)
-  if (!def) {
+  // A function the version's server does not list is unknown there, whatever fakehouse implements.
+  if (!def || !serverHasFunction(sc.s.env.version, name)) {
     if (!serverHasFunction(sc.s.env.version, name)) throw unknownFunction(sc.s, name, call ?? `${name}()`)
     // The real server has it: a call without arguments fails its argument check, anything else is a gap in fakehouse.
     if (args.length === 0) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)

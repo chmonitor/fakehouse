@@ -511,9 +511,9 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   abs: {
     ret: (a) => {
       const t = bare((a[0] as Arg).type)
-      return isInt(t) ? intType(false, bits(t)) : t
+      return t.base === 'Bool' ? U8 : isInt(t) ? intType(false, bits(t)) : t
     },
-    run: (v) => Math.abs(toNumber(v[0])),
+    run: (v) => (typeof v[0] === 'bigint' ? (v[0] < 0n ? -v[0] : v[0]) : Math.abs(toNumber(v[0]))),
   },
   equals: cmp((c) => c === 0),
   notEquals: cmp((c) => c !== 0 || Number.isNaN(c)),
@@ -615,7 +615,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   pow: { ret: fixed(F64), run: (v) => toNumber(v[0]) ** toNumber(v[1]) },
   toString: {
     ret: () => S,
-    run: (v: unknown[], a: Arg[], _r: CHType, env: Env) => valueText(v[0], (a[0] as Arg).type, typeTimezone((a[0] as Arg).type) ?? str(v[1] ?? '') ?? env.tz),
+    run: (v: unknown[], a: Arg[], _r: CHType, env: Env) => valueText(v[0], (a[0] as Arg).type, typeTimezone((a[0] as Arg).type) ?? (str(v[1]) || env.tz)),
     lc: true,
   },
   toFloat64: { ret: fixed(F64), run: (v) => (typeof v[0] === 'string' ? Number(v[0]) : toNumber(v[0])) },
@@ -882,6 +882,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   transform: {
     ret: (a) => {
+      for (const i of [1, 2]) if (!isArray((a[i] as Arg).type)) throw illegal('transform', (a[i] as Arg).type, i + 1)
       if (a.length === 4) return supertype([inner(bare((a[2] as Arg).type)), (a[3] as Arg).type]) ?? (a[3] as Arg).type
       return (a[0] as Arg).type
     },
@@ -976,7 +977,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   has: {
     ret: fixed(U8),
-    run: (v) => ((v[0] as unknown[]).some((x) => compareValues(x, v[1]) === 0) ? 1 : 0),
+    run: (v) => ((v[0] instanceof Map ? [...v[0].keys()] : (v[0] as unknown[])).some((x) => compareValues(x, v[1]) === 0) ? 1 : 0),
   },
   hasAny: { ret: fixed(U8), run: (v) => ((v[0] as unknown[]).some((x) => (v[1] as unknown[]).some((y) => compareValues(x, y) === 0)) ? 1 : 0) },
   indexOf: { ret: fixed(U64), run: (v) => (v[0] as unknown[]).findIndex((x) => compareValues(x, v[1]) === 0) + 1 },
@@ -1013,14 +1014,28 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   arrayConcat: { ret: (a) => bare((a[0] as Arg).type), run: (v) => (v as unknown[][]).flat(1) },
   arrayZip: {
     ret: (a) => ({ base: 'Array', args: [{ base: 'Tuple', args: a.map((x) => inner(bare(x.type))) }] }),
-    run: (v) => (v[0] as unknown[]).map((_, i) => (v as unknown[][]).map((arr) => arr[i])),
+    run: (v, _a, _r, env) => {
+      // arrayZip() is an error before 25.8: too few arguments (42) up to 23.x, too many (35) in 24.x.
+      const major = Number.parseInt(env.version, 10)
+      if (v.length === 0 && major < 25) throw new CHError(major < 24 ? 42 : 35, "Number of arguments for function arrayZip doesn't match: passed 0")
+      if (v.some((x) => (x as unknown[]).length !== (v[0] as unknown[]).length)) throw new CHError(190, 'Arguments of function arrayZip must have equal sizes')
+      return (v[0] as unknown[] | undefined)?.map((_, i) => (v as unknown[][]).map((arr) => arr[i])) ?? []
+    },
   },
   range: {
-    ret: fixed(T('Array(UInt64)')),
-    run: (v) => {
-      const n = toNumber(v[v.length === 1 ? 0 : 1])
-      const s = v.length === 1 ? 0 : toNumber(v[0])
-      return Array.from({ length: Math.max(0, n - s) }, (_, i) => s + i)
+    ret: (a) => {
+      const t = supertype(a.map((x) => bare(x.type)))
+      if (!t || !a.every((x) => isInt(x.type) || bare(x.type).base === 'Bool')) throw illegal('range', (a.find((x) => !isInt(x.type)) ?? (a[0] as Arg)).type)
+      return { base: 'Array', args: [t] }
+    },
+    run: (v, _a, ret) => {
+      const [s, e, step] = (v.length === 1 ? [0, v[0], 1] : [v[0], v[1], v[2] ?? 1]).map((x) => BigInt(x as bigint))
+      if (!step) throw new CHError(36, 'The third argument of function range must not be zero')
+      const n = (e as bigint) > (s as bigint) ? ((e as bigint) - (s as bigint) + (step as bigint) - 1n) / (step as bigint) : 0n
+      if (n > 100000000n)
+        throw new CHError(69, `A call to function range would produce ${n} array elements, which is greater than the allowed maximum of 100000000`)
+      const bool = bare(inner(bare(ret))).base === 'Bool'
+      return Array.from({ length: Number(n) }, (_, i) => (bool ? i > 0 : narrow((s as bigint) + BigInt(i) * (step as bigint))))
     },
   },
   tuple: { ret: (a) => ({ base: 'Tuple', args: a.map((x) => x.type) }), run: (v) => v, nulls: 'skip' },
@@ -1061,6 +1076,44 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   identity: { ret: (a) => (a[0] as Arg).type, run: (v) => v[0], nulls: 'skip' },
   char: { ret: fixed(S), run: (v) => String.fromCharCode(...v.map((x) => toNumber(x) & 0xff)) },
   materialize: { ret: (a) => (a[0] as Arg).type, run: (v) => v[0], nulls: 'skip' },
+}
+
+/**
+ * [min, max, array positions] of functions whose result-type rule would crash on a missing or mistyped argument; the check
+ * runs first and reports ClickHouse's errors: 42 for the wrong count, 43 for a non-array (a Map for has/arrayElement).
+ */
+const SHAPE: [string, number, number, number[]?][] = [
+  ['abs', 1, 1],
+  ['range', 1, 3],
+  ['toString', 1, 2],
+  ['transform', 3, 4],
+  ['tupleElement', 2, 3],
+  ['greatest', 1, Infinity],
+  ['arrayMax', 1, Infinity],
+  ['arrayMin', 1, Infinity],
+  ['arraySort', 1, Infinity],
+  ['arrayReverseSort', 1, Infinity],
+  ['arrayDistinct', 1, 1, [0]],
+  ['arrayFlatten', 1, 1, [0]],
+  ['arrayReverse', 1, 1, [0]],
+  ['arraySlice', 2, 3, [0]],
+  ['arrayStringConcat', 1, 2, [0]],
+  ['arrayElement', 2, 2, [0]],
+  ['has', 2, 2, [0]],
+  ['arrayConcat', 1, Infinity, [0, 1, 2, 3, 4, 5, 6, 7]],
+  ['arrayZip', 0, Infinity, [0, 1, 2, 3, 4, 5, 6, 7]],
+]
+for (const [name, lo, hi, arrays = []] of SHAPE) {
+  const def = FUNCTIONS[name] as ScalarDef
+  const ret = def.ret
+  def.ret = (a) => {
+    if (a.length < lo || a.length > hi) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
+    for (const i of arrays) {
+      const t = a[i]?.type
+      if (t && !isArray(t) && !isNothing(t) && !(isMap(t) && (name === 'has' || name === 'arrayElement'))) throw illegal(name, t, i + 1)
+    }
+    return ret(a)
+  }
 }
 
 // Functions that opt out of ClickHouse's default LowCardinality handling.
@@ -1124,7 +1177,8 @@ FUNCTIONS.uptime = FUNCTIONS.uptime as ScalarDef
 FUNCTIONS.notILike = FUNCTIONS.notILike as ScalarDef
 
 /** Case-insensitive names ClickHouse accepts in any case. */
-const CASE_INSENSITIVE = new Set([
+/** Functions the server resolves in any letter case (it lists them in lower case). */
+export const CASE_INSENSITIVE = new Set([
   'round',
   'nullif',
   'coalesce',
