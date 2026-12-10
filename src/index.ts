@@ -204,15 +204,30 @@ export async function handle(req: Request, env: Env): Promise<Response> {
       fp
     )
     headers.set('Content-Type', out.contentType)
+    if (out.filename) headers.set('Content-Disposition', `attachment; filename="${out.filename}"`)
     // ClickHouse echoes the format name as written (TSV stays TSV), with its canonical case.
     headers.set('X-ClickHouse-Format', canonicalCase(formatName, resolved))
     headers.set('X-ClickHouse-Summary', summary(result.rows.length, bytesRead, result.rows.length, Date.now() - started))
-    return new Response(req.method === 'HEAD' ? null : out.body, { status: 200, headers })
+    return encoded(req.method === 'HEAD' ? null : out.body, compression(settings, req.headers), headers)
   } catch (e) {
     if (e instanceof CHError) return fail(e)
     console.error(e)
     return fail(new CHError(1001, `fakehouse internal error: ${(e as Error).message}`))
   }
+}
+
+/** Encoding for the response: only when the client enabled it and offers one the Worker can produce (gzip, deflate). */
+function compression(settings: Record<string, string>, req: Headers): 'gzip' | 'deflate' | null {
+  if (settings.enable_http_compression !== '1' && settings.enable_http_compression !== 'true') return null
+  const offered = new Set((req.get('accept-encoding') ?? '').split(',').map((e) => e.split(';')[0]?.trim().toLowerCase()))
+  return offered.has('gzip') ? 'gzip' : offered.has('deflate') ? 'deflate' : null
+}
+
+function encoded(body: string | Uint8Array | null, encoding: 'gzip' | 'deflate' | null, headers: Headers): Response {
+  if (!encoding || body === null) return new Response(body, { status: 200, headers })
+  headers.set('Content-Encoding', encoding)
+  const stream = new Response(body).body?.pipeThrough(new CompressionStream(encoding))
+  return new Response(stream, { status: 200, headers, encodeBody: 'manual' })
 }
 
 const canonicalCase = (written: string, resolved: string | null) => (resolved && resolved.toLowerCase() === written.toLowerCase() ? resolved : written)

@@ -15,6 +15,8 @@ export interface FormatProfile {
   prettyVerticalFallback: boolean
   /** CSV/TSV headers name tuple elements separately (26.x). */
   flattenTupleHeaders: boolean
+  /** Binary formats are sent with Content-Disposition: attachment (26.x). */
+  binaryAttachment: boolean
 }
 
 const at = (v: ClickHouseVersion, s: string) => compareVersions(v, parseVersion(s)) >= 0
@@ -31,5 +33,6 @@ export function formatProfile(v: ClickHouseVersion, settings: Record<string, str
     prettyRowNumbers: flag('output_format_pretty_row_numbers', at(v, '24.1')),
     prettyVerticalFallback: flag('output_format_pretty_fallback_to_vertical', at(v, '25.8')),
     flattenTupleHeaders: at(v, '26.1'),
+    binaryAttachment: at(v, '26.1'),
   }
 }

@@ -110,8 +110,9 @@ print(query("SELECT metric, value FROM system.metrics WHERE metric = {m:String} 
 print(query("SELECT hostName() AS host, uptime() AS up FORMAT JSONEachRow", instance=2))
 ```
 
-Drivers that ask for binary formats (Native, RowBinary), such as Python's `clickhouse-connect`, get an
-error. Use a JSON or text format instead.
+Binary formats (Native, RowBinary, RowBinaryWithNames, RowBinaryWithNamesAndTypes) are byte-exact, so drivers
+such as Python's `clickhouse-connect` work. With `enable_http_compression=1` the Worker answers in gzip or
+deflate; if the client offers neither (zstd, lz4, br only) the response stays uncompressed.
 
 ### chmonitor
 
@@ -293,7 +294,7 @@ finished `ok`.
 
 - **Row values are fixtures.** The contract covers shape, formats and errors, not data. Almost every query is
   shape-only.
-- **Binary formats** (RowBinary*, Native, Parquet, Arrow and so on) return error 1 "fakehouse does not implement
+- **Other binary formats** (Parquet, Arrow, ORC, Avro and so on) return error 1 "fakehouse does not implement
   the binary format".
 - **Syntax errors** end after the failing token. The "Expected one of: …" list and 26.x's "Maybe you meant" hint
   are not reproduced.

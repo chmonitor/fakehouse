@@ -121,8 +121,11 @@ const IGNORED_HEADERS = new Set([
 
 const masked = (s: string) => s.replace(/("elapsed": |<elapsed>)[0-9.e-]+/g, '$1X').replace(/("bytes_read": |<bytes_read>)\d+/g, '$1B')
 
-/** Formats fakehouse does not render (binary). Listed in the README as known gaps. */
-export const FORMAT_GAPS = new Set(['RowBinary', 'RowBinaryWithNames', 'RowBinaryWithNamesAndTypes'])
+/** Binary samples are recorded as base64; bodies are compared as latin1 strings, one char per byte. */
+const isBinaryFormat = (fmt: string) => /^RowBinary/.test(fmt)
+
+/** The recorded samples went through a UTF-8 text decode: invalid bytes became U+FFFD, kept as 0xFD. Reproduce that to compare. */
+const asRecorded = (latin1: string) => Buffer.from(new TextDecoder().decode(Buffer.from(latin1, 'latin1')), 'latin1').toString('latin1')
 
 export async function mockRequest(version: string, sql: string, search: Record<string, string> = {}): Promise<HttpSample> {
   const url = new URL('http://fakehouse.test/')
@@ -133,7 +136,9 @@ export async function mockRequest(version: string, sql: string, search: Record<s
   res.headers.forEach((v, k) => {
     headers[k] = v
   })
-  return { status: res.status, headers, body: await res.text() }
+  const bytes = Buffer.from(await res.arrayBuffer())
+  const binary = headers['content-type'] === 'application/octet-stream'
+  return { status: res.status, headers, body: bytes.toString(binary ? 'latin1' : 'utf8') }
 }
 
 function sameSample(want: HttpSample, got: HttpSample, compareBody: (a: string, b: string) => boolean): string | null {
@@ -154,16 +159,17 @@ function sameSample(want: HttpSample, got: HttpSample, compareBody: (a: string, 
 export async function compareFormats(o: Oracle & { formatSamples: Record<string, HttpSample & { empty?: string }> }): Promise<SampleOutcome[]> {
   const out: SampleOutcome[] = []
   for (const [fmt, sample] of Object.entries(o.formatSamples)) {
-    if (FORMAT_GAPS.has(fmt)) continue
     // The empty-result sample is recorded as a body only.
+    const typed = isBinaryFormat(fmt) ? { ...sample, body: Buffer.from(sample.body, 'base64').toString('latin1') } : sample
     const empty = sample.empty === undefined ? undefined : { status: 200, headers: {}, body: sample.empty }
     for (const [sql, want, tag] of [
-      [TYPED_SELECT, sample, ''],
+      [TYPED_SELECT, typed, ''],
       [EMPTY_SELECT, empty, ' (empty)'],
     ] as const) {
       if (!want) continue
       const got = await mockRequest(o.version, `${sql} FORMAT ${fmt}`)
-      const why = sameSample(want, got, (a, b) => masked(a) === masked(b))
+      const same = isBinaryFormat(fmt) && want === typed ? (a: string, b: string) => a === asRecorded(b) : (a: string, b: string) => masked(a) === masked(b)
+      const why = sameSample(want, got, same)
       out.push({ id: fmt + tag, ok: !why, detail: why ?? undefined })
     }
   }

@@ -3,6 +3,7 @@
 import type { Col } from '../engine/compile'
 import { CHError } from '../errors'
 import { bare, type CHType, tupleElements, typeToString } from '../types'
+import { native, rowBinary } from './binary'
 import type { FormatProfile } from './profile'
 import { alignRight, csvFields, escapeTsv, type JsonOpts, jsonString, jsonWriter, NULL_GLYPH, plainValue, sqlValue, tsvValue } from './values'
 
@@ -18,19 +19,23 @@ export interface Output {
 }
 
 export interface Rendered {
-  body: string
+  body: string | Uint8Array
   contentType: string
+  /** Download name for Content-Disposition, when the version sends one. */
+  filename?: string
 }
 
 const JSON_CT = 'application/json; charset=UTF-8'
 const NDJSON_CT = 'application/x-ndjson; charset=UTF-8'
 const TEXT_CT = 'text/plain; charset=UTF-8'
 const TSV_CT = 'text/tab-separated-values; charset=UTF-8'
+const BINARY_CT = 'application/octet-stream'
 
-type Writer = (o: Output, p: FormatProfile) => string
+type Writer = (o: Output, p: FormatProfile) => string | Uint8Array
 interface FormatDef {
   write: Writer
   contentType: string | ((p: FormatProfile) => string)
+  binary?: boolean
 }
 
 /** Names accepted case-insensitively, like ClickHouse. */
@@ -53,7 +58,7 @@ export function resolveFormat(name: string): string | null {
 }
 
 /** Binary formats ClickHouse has but fakehouse does not render (known gap). */
-const BINARY = /^(Native|RowBinary\w*|Parquet|Arrow\w*|ORC|Avro|MsgPack|Protobuf\w*|CapnProto|BSONEachRow|Npy|RawBLOB)$/i
+const BINARY = /^(Parquet|Arrow\w*|ORC|Avro|MsgPack|Protobuf\w*|CapnProto|BSONEachRow|Npy|RawBLOB)$/i
 
 export function render(format: string, o: Output, p: FormatProfile): Rendered {
   const name = resolveFormat(format)
@@ -62,7 +67,11 @@ export function render(format: string, o: Output, p: FormatProfile): Rendered {
     throw new CHError(73, `Unknown format ${format}`)
   }
   const def = FORMATS[name] as FormatDef
-  return { body: def.write(o, p), contentType: typeof def.contentType === 'function' ? def.contentType(p) : def.contentType }
+  return {
+    body: def.write(o, p),
+    contentType: typeof def.contentType === 'function' ? def.contentType(p) : def.contentType,
+    filename: def.binary && p.binaryAttachment ? `result.${name}` : undefined,
+  }
 }
 
 // ---------------------------------------------------------------- JSON family
@@ -243,6 +252,13 @@ Object.assign(FORMATS, {
   Markdown: { write: markdown, contentType: TEXT_CT },
   XML: { write: xml, contentType: 'application/xml; charset=UTF-8' },
   Null: { write: () => '', contentType: TEXT_CT },
+} satisfies Record<string, FormatDef>)
+
+Object.assign(FORMATS, {
+  RowBinary: { write: (o) => rowBinary(o, false, false), contentType: BINARY_CT, binary: true },
+  RowBinaryWithNames: { write: (o) => rowBinary(o, true, false), contentType: BINARY_CT, binary: true },
+  RowBinaryWithNamesAndTypes: { write: (o) => rowBinary(o, true, true), contentType: BINARY_CT, binary: true },
+  Native: { write: native, contentType: BINARY_CT, binary: true },
 } satisfies Record<string, FormatDef>)
 
 // ---------------------------------------------------------------- Pretty family
