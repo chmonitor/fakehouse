@@ -196,9 +196,11 @@ function tableFunction(ref: TableRef & { k: 'func' }, s: Session, ctes: Map<stri
       const first = s.catalog.table(db, names[0] as string, s, hint)
       const rows = names.flatMap((t) => {
         const rel = t === names[0] ? first : s.catalog.table(db, t, s, hint)
+        const at = new Map(rel.cols.map((x, j) => [x.name, j]))
+        const pick = first.cols.map((c) => at.get(c.name) ?? -1)
         return rel.rows.map((r) => {
-          const out = first.cols.map((c) => {
-            const j = rel.cols.findIndex((x) => x.name === c.name)
+          const out = first.cols.map((c, i) => {
+            const j = pick[i] as number
             return j >= 0 ? r[j] : defaultValue(c.type)
           })
           out.push(t)

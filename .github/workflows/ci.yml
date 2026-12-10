@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Typecheck, lint, unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: oven-sh/setup-bun@v2
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test
+      - name: Differential report (recorded oracles)
+        run: bun scripts/diff-report.ts >> "$GITHUB_STEP_SUMMARY"
+
+  differential:
+    name: Differential vs ClickHouse ${{ matrix.tag }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [v23.3.22.3-lts, v24.8.14.39-lts, v25.8.33.6-lts, v26.10.2.103-stable]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: oven-sh/setup-bun@v2
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/fakehouse/clickhouse/*.tgz
+          key: clickhouse-${{ matrix.tag }}
+      - name: Fetch ClickHouse
+        id: ch
+        run: echo "bin=$(scripts/fetch-clickhouse.sh ${{ matrix.tag }})" >> "$GITHUB_OUTPUT"
+      - name: Run differential tests against a live server
+        run: bun scripts/differential.ts "${{ steps.ch.outputs.bin }}"
+
+  deploy:
+    name: Deploy Worker
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [unit, differential]
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://fakehouse.chmonitor.dev
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: wrangler deploy
+        run: pnpm exec wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          url=https://fakehouse.chmonitor.dev
+          for i in 1 2 3 4 5 6; do
+            v=$(curl -fsS "$url/?query=SELECT%20version()" || true)
+            [ -n "$v" ] && break
+            sleep 10
+          done
+          echo "version: $v"
+          test -n "$v"
+          curl -fsS "$url/i/1?query=SELECT%20hostName()%2C%20count()%20FROM%20system.parts%20FORMAT%20JSONEachRow"
+          test "$(curl -fsS "$url/ping")" = "Ok."

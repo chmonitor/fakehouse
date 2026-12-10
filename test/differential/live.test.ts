@@ -6,6 +6,10 @@
  * Records the server (schema, formats, errors, every corpus query) and runs the
  * same requests through fakehouse emulating that version. Without
  * CLICKHOUSE_HOST the suite reports "differential: pending server".
+ *
+ * An attached server is only read from. Its system log tables should hold some
+ * activity; `bun scripts/differential.ts <binary>` starts and seeds a
+ * throwaway server instead.
  */
 
 import { expect, test } from 'bun:test'
