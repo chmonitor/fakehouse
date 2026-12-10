@@ -326,6 +326,8 @@ finished `ok`.
 ```sh
 pnpm install
 pnpm test                       # unit tests: corpus, formats, errors, HTTP, cluster, fixtures
+pnpm test:sql                   # SQL suite: no case in the baseline may regress (~20 s)
+pnpm sql:report                 # SQL suite pass rate per version and the largest failure groups
 pnpm typecheck && pnpm lint
 pnpm diff:report                # verdicts against the recorded oracles
 pnpm bench                      # CPU time per corpus query
@@ -342,6 +344,25 @@ Python (`clickhouse-connect`) and Go (`clickhouse-go`, HTTP) clients: ping, type
 parameters, instance addressing, error code 60, cluster topology and gzip. The checks are read-only. Set
 `FAKEHOUSE_URL` to test another server, such as the deployment. Suites whose toolchain is missing are skipped
 locally (Python needs `pip install -r test/e2e/python/requirements.txt`).
+
+### SQL suite
+
+`corpus/sql/` holds about 23,000 standalone queries whose answers do not depend on table data, each
+answered by real ClickHouse 23.3, 24.8, 25.8 and 26.10:
+
+- `ch:*`: single SELECTs from ClickHouse's own `tests/queries/0_stateless` (Apache-2.0, © ClickHouse, Inc.)
+- `fn:*`: every function over a pool of typed literals
+- `agg:*`, `clause:*`: aggregates and clause combinations
+- `schema:*`: `SELECT * FROM system.<table> LIMIT 0` for every system table
+
+Only answers that were the same on two runs are kept. `corpus/sql/baseline/<version>.json` lists the cases
+fakehouse already answers exactly like the server; `pnpm test:sql` fails if any of them regresses. After
+fixing something, `pnpm sql:baseline` records the new passes. To rebuild the suite:
+
+```sh
+bun scripts/build-sql-suite.ts --ch-tests <ClickHouse checkout>/tests/queries/0_stateless --bin <clickhouse>
+bun scripts/record-sql-oracle.ts --bin <clickhouse 23.3> --bin <24.8> --bin <25.8> --bin <26.10>
+```
 
 ### Differential tests against a real server
 

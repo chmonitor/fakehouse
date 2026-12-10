@@ -20,6 +20,8 @@ pnpm bench           # CPU per corpus query. Check it after touching the engine,
 bun scripts/q.ts 25.8 "SELECT ..."            # run SQL on the engine
 bun scripts/run-one.ts 25.8 chart:cpu-usage   # one corpus query against its oracle
 pnpm test:e2e        # real JS/Python/Go clients against wrangler dev, or FAKEHOUSE_URL=... for a deployed one
+pnpm test:sql        # ~23k recorded queries: no baseline case may regress. Must pass.
+pnpm sql:report      # SQL suite pass rate and largest failure groups; pnpm sql:baseline records new passes
 ```
 
 The e2e suites in `test/e2e/` are read-only and CI runs them against `wrangler dev` and after each deploy.

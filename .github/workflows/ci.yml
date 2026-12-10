@@ -29,6 +29,8 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test
+      - name: SQL suite (no baseline case may regress)
+        run: pnpm test:sql
       - name: Differential report (recorded oracles)
         run: bun scripts/diff-report.ts >> "$GITHUB_STEP_SUMMARY"
 
