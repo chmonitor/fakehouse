@@ -3,6 +3,7 @@
 import { CHError } from '../errors'
 import { bare, type CHType, decimalScale, defaultValue, enumValues, INT_BITS, inner, isUnsigned, tupleElements, typeToString } from '../types'
 import type { Output } from './index'
+import type { FormatProfile } from './profile'
 
 /** Growable little-endian byte buffer. */
 class Bytes {
@@ -376,14 +377,23 @@ function writeColumn(w: Bytes, t: CHType, values: unknown[]): void {
 const nativeTypeName = (t: CHType) => typeToString(t).replace(/DateTime\('[^']*'\)/g, 'DateTime')
 
 /** One block with every row. ClickHouse writes nothing for a result without rows. */
-export function native(o: Output): Uint8Array {
+// Protocol revisions from which a Native block carries BlockInfo and a per-column custom serialization flag.
+const REVISION_WITH_BLOCK_INFO = 51903
+const REVISION_WITH_CUSTOM_SERIALIZATION = 54454
+
+export function native(o: Output, p: FormatProfile): Uint8Array {
   if (!o.rows.length) return new Uint8Array(0)
   const w = new Bytes()
+  if (p.nativeRevision >= REVISION_WITH_BLOCK_INFO) {
+    // field 1 is_overflows = 0, field 2 bucket_num = -1, end
+    for (const b of [1, 0, 2, 0xff, 0xff, 0xff, 0xff, 0]) w.u8(b)
+  }
   w.varint(o.cols.length)
   w.varint(o.rows.length)
   o.cols.forEach((c, i) => {
     w.string(c.name)
     w.string(nativeTypeName(c.type))
+    if (p.nativeRevision >= REVISION_WITH_CUSTOM_SERIALIZATION) w.u8(0)
     writePrefix(w, c.type)
     writeColumn(
       w,

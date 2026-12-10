@@ -108,3 +108,26 @@ describe('response compression', () => {
     }
   })
 })
+
+// clickhouse-go sends client_protocol_version and reads Native as the TCP protocol
+// writes it: BlockInfo first and a custom-serialization byte after each type.
+// Bytes recorded from 23.3 and 26.10 servers (identical).
+describe('Native with client_protocol_version', () => {
+  const cases: [string, string][] = [
+    ['SELECT number FROM numbers(2)', '010002ffffffff000102066e756d6265720655496e7436340000000000000000000100000000000000'],
+    [
+      "SELECT toLowCardinality('a') AS l, toNullable(1) AS n",
+      '010002ffffffff000201016c164c6f7743617264696e616c69747928537472696e672900010000000000000000060000000000000200000000000000000161010000000000000001016e0f4e756c6c61626c652855496e743829000001',
+    ],
+    ['SELECT 1 AS x WHERE 0', ''],
+  ]
+  for (const [sql, hex] of cases) {
+    test(sql, async () => {
+      const url = new URL('http://fakehouse.test/')
+      url.searchParams.set('default_format', 'Native')
+      url.searchParams.set('client_protocol_version', '54460')
+      const res = await handle(new Request(url, { method: 'POST', body: sql }), {})
+      expect(Buffer.from(await res.arrayBuffer()).toString('hex')).toBe(hex)
+    })
+  }
+})

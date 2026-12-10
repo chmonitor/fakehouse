@@ -56,6 +56,8 @@ export interface Env {
   zkSessionUptime: number
   /** X-ClickHouse-Query-Id of the request (queryID()). */
   queryId: string
+  /** Server revision (revision()), per version. */
+  revision: number
 }
 
 export interface ScalarDef {
@@ -510,6 +512,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   greaterOrEquals: cmp((c) => c >= 0),
   not: { ret: fixed(U8), run: (v) => (truthy(v[0]) ? 0 : 1) },
   queryID: { ret: fixed(S), run: (_v, _a, _r, env) => env.queryId },
+  revision: { ret: fixed(T('UInt32')), run: (_v, _a, _r, env) => env.revision },
+  displayName: { ret: fixed(S), run: (_v, _a, _r, env) => env.hostName },
   initialQueryID: { ret: fixed(S), run: (_v, _a, _r, env) => env.queryId },
   like: { ret: fixed(U8), run: (v) => (likeToRegex(str(v[1]), 's').test(str(v[0])) ? 1 : 0) },
   notLike: { ret: fixed(U8), run: (v) => (likeToRegex(str(v[1]), 's').test(str(v[0])) ? 0 : 1) },

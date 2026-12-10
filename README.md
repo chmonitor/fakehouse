@@ -296,6 +296,8 @@ finished `ok`.
   shape-only.
 - **Other binary formats** (Parquet, Arrow, ORC, Avro and so on) return error 1 "fakehouse does not implement
   the binary format".
+- **ClickHouse block compression** (`compress=1`, which clickhouse-go uses for LZ4/ZSTD) is not implemented; the body is
+  sent uncompressed and such clients fail. Use gzip (`enable_http_compression=1`) or no compression.
 - **Syntax errors** end after the failing token. The "Expected one of: …" list and 26.x's "Maybe you meant" hint
   are not reproduced.
 - **A down instance** answers 502 with a text body. A real stopped server refuses the TCP connection, which a

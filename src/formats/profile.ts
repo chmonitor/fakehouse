@@ -3,6 +3,8 @@
 import { type ClickHouseVersion, compareVersions, parseVersion } from '../versions'
 
 export interface FormatProfile {
+  /** client_protocol_version URL parameter: Native adds block info and serialization flags for TCP-style clients (clickhouse-go). */
+  nativeRevision: number
   /** output_format_json_quote_64bit_integers default: on before 25.8. */
   quote64: boolean
   /** Multi-line JSON values in JSON/JSONCompact/JSONStrings: none (≤24.8), all (25.8), composite-only (26.x keeps scalar arrays inline). */
@@ -21,7 +23,7 @@ export interface FormatProfile {
 
 const at = (v: ClickHouseVersion, s: string) => compareVersions(v, parseVersion(s)) >= 0
 
-export function formatProfile(v: ClickHouseVersion, settings: Record<string, string> = {}): FormatProfile {
+export function formatProfile(v: ClickHouseVersion, settings: Record<string, string> = {}, clientProtocolVersion: string | null = null): FormatProfile {
   const flag = (name: string, dflt: boolean) => {
     const x = settings[name]
     return x === undefined ? dflt : x === '1' || x === 'true'
@@ -34,5 +36,6 @@ export function formatProfile(v: ClickHouseVersion, settings: Record<string, str
     prettyVerticalFallback: flag('output_format_pretty_fallback_to_vertical', at(v, '25.8')),
     flattenTupleHeaders: at(v, '26.1'),
     binaryAttachment: at(v, '26.1'),
+    nativeRevision: Number(clientProtocolVersion) || 0,
   }
 }

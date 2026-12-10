@@ -43,7 +43,7 @@ import {
 import { type ClickHouseVersion, meetsMinVersion } from '../versions'
 import { aggregateType, type ResolvedAgg, resolveAggregate, runAggregate } from './aggregates'
 import { type Arg, type Env, lookupFunction } from './functions'
-import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError } from './messages'
+import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError, unknownSetting } from './messages'
 import { exprName } from './naming'
 import { valueText } from './text'
 import { compareValues as cmpForSort, DAY, parseDate, parseDateTime, rowKey, toNumber, truthy, valueKey } from './values'
@@ -113,6 +113,8 @@ export interface Session {
   limitProbe?: { sel: object; rows: number }
   /** Lowercased column names the statement mentions; null when it needs every column (`*`, COLUMNS()). */
   demand?: ReadonlySet<string> | null
+  /** [value, type] of a setting in this session, for getSetting(); undefined when the version has no such setting. */
+  setting?: (name: string) => [string, string] | undefined
 }
 
 export interface WindowSlot {
@@ -753,6 +755,22 @@ function compileNode(e: Expr, sc: Scope): Compiled {
   }
 }
 
+/** getSetting('name'): the value with the type ClickHouse gives its Field (smallest integer, Float64 for seconds). */
+function compileGetSetting(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
+  const arg = e.args[0]
+  if (e.args.length !== 1 || arg?.k !== 'lit' || typeof arg.v !== 'string')
+    throw new CHError(43, 'The argument of function getSetting should be a constant string with the name of a setting')
+  const s = sc.s.setting?.(arg.v)
+  if (!s) throw unknownSetting(sc.s, arg.v)
+  const [raw, type] = s
+  const value = raw.replace(/^'(.*)'$/, '$1')
+  if (type === 'Bool') return konst(T('Bool'), value === '1' || value === 'true')
+  if (type === 'Seconds' || type.startsWith('Float')) return konst(T('Float64'), Number(value))
+  const n = /^(?:auto\()?(\d+)\)?$/.exec(value)
+  if (n && /Int|Milliseconds|MaxThreads/.test(type)) return konst(literalIntType(Number(n[1])), Number(n[1]))
+  return konst(T('String'), value)
+}
+
 function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   if (e.over) return compileWindow(e, sc)
   const name = e.name
@@ -772,6 +790,7 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     const branches = a.filter((_, i) => i % 2 === 1 || i === a.length - 1)
     return compileIf(conds, branches, sc)
   }
+  if (name === 'getSetting') return compileGetSetting(e, sc)
   if (name === 'and' || name === 'or') return compileLogical(e, sc, name)
   if (name === 'in' || name === 'globalIn') return compileIn(e, sc, false)
   if (name === 'notIn' || name === 'globalNotIn') return compileIn(e, sc, true)

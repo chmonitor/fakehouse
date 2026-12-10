@@ -185,10 +185,15 @@ export async function handle(req: Request, env: Env): Promise<Response> {
       settings,
       now,
       database: database && !/^i\/\d+$/.test(database) ? database : undefined,
+      queryId,
     })
     const formatName = result.statement.format ?? url.searchParams.get('default_format') ?? req.headers.get('x-clickhouse-format') ?? 'TabSeparated'
     const resolved = resolveFormat(formatName)
-    const fp = formatProfile(parseVersion(inst.version), { ...settings, ...stringSettings(result.statement.settings) })
+    const fp = formatProfile(
+      parseVersion(inst.version),
+      { ...settings, ...stringSettings(result.statement.settings) },
+      url.searchParams.get('client_protocol_version')
+    )
     const bytesRead = result.rows.length * Math.max(1, result.cols.length) * 8
     const elapsed = (Date.now() - started) / 1000
     const out = render(

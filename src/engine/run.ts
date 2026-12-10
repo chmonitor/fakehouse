@@ -222,6 +222,9 @@ function substituteIdentifiers(sql: string, params: Record<string, string>, v: C
   })
 }
 
+/** revision() of each recorded version. */
+const REVISIONS: Record<string, number> = { '23.3': 54472, '24.8': 54502, '25.8': 54533, '26.10': 54516 }
+
 function parseFor(sql: string, v: ClickHouseVersion): Statement {
   try {
     return parse(rewriteShow(sql) ?? sql)
@@ -251,6 +254,7 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
       errorName: (code) => profile.errorNames[String(code)] ?? '',
       zkSessionUptime: inst.uptime - 5,
       queryId: opts.queryId ?? crypto.randomUUID(),
+      revision: REVISIONS[profile.version.split('.').slice(0, 2).join('.')] ?? 0,
     },
     catalog: new FixtureCatalog(instances, opts.cluster, now, merged),
     params: opts.params ?? {},
@@ -261,6 +265,10 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
     instance: inst.index,
     database: opts.database,
     demand: columnDemand(statement),
+    setting: (name) => {
+      const d = profile.settings.find((x) => x[0] === name)
+      return d && [merged[name] ?? d[1], d[2]]
+    },
   }
   if (opts.database && opts.database !== 'system' && !DATABASES.some((d) => d.name === opts.database)) throw unknownDatabase(session, opts.database)
   const last = statement.query.selects[statement.query.selects.length - 1] as Select
