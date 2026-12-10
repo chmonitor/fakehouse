@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { parseClusterConfig } from '../../src/cluster'
+import { profileFor } from '../../src/data/schema'
 import { columnDemand, runSql } from '../../src/engine/run'
 import { parse } from '../../src/sql/parser'
 
@@ -55,4 +56,29 @@ describe('column demand', () => {
     const r = runSql('SELECT count() FROM system.metric_log', { cluster, instance: 0, now })
     expect(Number(r.rows[0]?.[0])).toBeGreaterThan(100)
   })
+})
+
+// Log history must reach the dashboard's longest preset (12M+) while the newest
+// row stays inside a 24h view, otherwise long or short presets render empty.
+const THIRTY_FIVE_MONTHS = 35 * 30 * 86400
+const TIME_COLUMNS = ['event_time', 'timestamp', 'start_time', 'finish_date']
+
+describe('history window', () => {
+  const profile = profileFor('25.8')
+  for (const full of profile.systemTables.filter((t) => t.endsWith('_log'))) {
+    const table = full.slice('system.'.length)
+    test(`${table} spans three years and ends now`, () => {
+      const cols = profile.columns[full] ?? []
+      const hit = TIME_COLUMNS.map((name) => cols.find(([c]) => c === name)).find(Boolean) as [string, string] | undefined
+      expect(hit).toBeDefined()
+      const [col, type] = hit as [string, string]
+      const r = runSql(`SELECT min(${col}) AS lo, max(${col}) AS hi FROM system.${table}`, { cluster, instance: 0, now })
+      const inDays = type === 'Date' || type.startsWith('Date32')
+      const secs = (v: unknown) => Number(v) * (inDays ? 86400 : 1)
+      const oldest = secs(r.rows[0]?.[0])
+      const newest = secs(r.rows[0]?.[1])
+      expect(now - oldest).toBeGreaterThanOrEqual(THIRTY_FIVE_MONTHS)
+      expect(now - newest).toBeLessThanOrEqual(inDays ? 86400 : 60)
+    })
+  }
 })
