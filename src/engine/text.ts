@@ -83,7 +83,10 @@ export function valueText(v: unknown, t: CHType, tz: string, nested = false): st
 }
 
 function quoteIf(s: string, nested: boolean): string {
-  return nested ? `'${s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'` : s
+  if (!nested) return s
+  // writeQuotedString: backslash escapes for \\, ' and control characters.
+  const esc = s.replace(/[\\'\t\n\r\b\f\0]/g, (c) => ({ '\\': '\\\\', "'": "\\'", '\t': '\\t', '\n': '\\n', '\r': '\\r', '\b': '\\b', '\f': '\\f', '\0': '\\0' })[c] as string)
+  return `'${esc}'`
 }
 
 export const isNullableType = isNullable

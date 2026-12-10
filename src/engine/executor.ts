@@ -143,7 +143,7 @@ export function resolveTable(ref: TableRef, s: Session, ctes: Map<string, Query>
         const rel = executeQuery(ctes.get(ref.name) as Query, s, ctes)
         return requal(rel, [ref.name, ...(ref.alias ? [ref.alias] : [])])
       }
-      const db = ref.db ?? 'default'
+      const db = ref.db ?? s.database ?? 'default'
       const rel = s.catalog.table(db, ref.name, s, hint)
       return requal(rel, [ref.name, `${db}.${ref.name}`, ...(ref.alias ? [ref.alias] : [])])
     }
@@ -604,6 +604,7 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
       return c > offset && c <= offset + n
     })
   }
+  if (s.limitProbe?.sel === sel) s.limitProbe.rows = resultRows.length
   if (sel.limit || sel.offset) {
     const sc = scopeFor(s, [], new Map(), ctes, null)
     const off = sel.offset ? toNumber(evalConst(compile(sel.offset, sc))) : 0

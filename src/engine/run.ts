@@ -5,13 +5,14 @@ import { CHError } from '../errors'
 import { type FixtureCtx, type InstanceInfo, systemTable, userTable } from '../data/fixtures'
 import { DATABASES, USER_TABLES } from '../data/model'
 import { profileFor } from '../data/schema'
+import { SyntaxFailure } from '../sql/lexer'
 import { parse } from '../sql/parser'
-import type { Statement } from '../sql/ast'
+import type { Select, Statement } from '../sql/ast'
 import { parseType } from '../types'
 import { parseVersion, type ClickHouseVersion } from '../versions'
 import type { Catalog, Col, Relation, Session } from './compile'
 import { executeQuery } from './executor'
-import { unknownDatabase, unknownTable } from './messages'
+import { syntaxError, unknownDatabase, unknownTable } from './messages'
 
 export interface RunOptions {
   cluster: ClusterConfig
@@ -22,6 +23,8 @@ export interface RunOptions {
   settings?: Record<string, string>
   /** Epoch seconds; defaults to Date.now(). */
   now?: number
+  /** Current database (the `database` URL parameter). */
+  database?: string
 }
 
 export interface RunResult {
@@ -29,6 +32,9 @@ export interface RunResult {
   rows: unknown[][]
   statement: Statement
   instance: InstanceInfo
+  /** The outermost SELECT has a LIMIT, and how many rows it had before it. */
+  limited: boolean
+  rowsBeforeLimit: number
 }
 
 const NUMBERS_CAP = 100_000
@@ -121,6 +127,15 @@ export function isWrite(sql: string): 'insert' | 'ddl' | null {
   return null
 }
 
+function parseFor(sql: string, v: ClickHouseVersion): Statement {
+  try {
+    return parse(rewriteShow(sql) ?? sql)
+  } catch (e) {
+    if (e instanceof SyntaxFailure) throw syntaxError(v, e.position, e.token, e.near)
+    throw e
+  }
+}
+
 export function runSql(sql: string, opts: RunOptions): RunResult {
   const now = opts.now ?? Date.now() / 1000
   const instances = clusterInstances(opts.cluster, now, opts.version)
@@ -128,7 +143,7 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
   if (!inst) throw new CHError(36, `Instance ${opts.instance} does not exist`)
   const settings = opts.settings ?? {}
   const profile = profileFor(inst.version)
-  const statement = parse(rewriteShow(sql) ?? sql)
+  const statement = parseFor(sql, parseVersion(inst.version))
   const merged = { ...settings, ...Object.fromEntries(Object.entries(statement.settings).map(([k, v]) => [k, String(v)])) }
   const version = parseVersion(inst.version)
   const session: Session = {
@@ -148,7 +163,12 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
     sql,
     scalarCache: new Map(),
     instance: inst.index,
+    database: opts.database,
   }
+  if (opts.database && opts.database !== 'system' && !DATABASES.some((d) => d.name === opts.database)) throw unknownDatabase(session, opts.database)
+  const last = statement.query.selects[statement.query.selects.length - 1] as Select
+  const limited = Boolean(last.limit || statement.query.limit)
+  session.limitProbe = { sel: last, rows: 0 }
   const rel = executeQuery(statement.query, session)
-  return { cols: rel.cols, rows: rel.rows, statement, instance: inst }
+  return { cols: rel.cols, rows: rel.rows, statement, instance: inst, limited, rowsBeforeLimit: Math.max(session.limitProbe.rows, rel.rows.length) }
 }

@@ -4,6 +4,8 @@
  */
 
 import { parseClusterConfig } from '../../src/cluster'
+import { handle } from '../../src/index'
+import { EMPTY_SELECT, ERROR_PROBES, TYPED_SELECT } from './samples'
 import { CHError } from '../../src/errors'
 import { runSql } from '../../src/engine/run'
 import { typeToString } from '../../src/types'
@@ -89,4 +91,86 @@ export function classify(entry: CorpusEntry, o: Oracle, sets = oracleSets(o)): O
   const gm = JSON.stringify(got.result?.meta)
   if (wm !== gm) return fail(`meta\n  want ${wm}\n  got  ${gm}`)
   return { id: entry.id, verdict: 'shape-only' }
+}
+
+/** Recorded HTTP sample: status, stable headers and body. */
+export interface HttpSample {
+  status: number
+  headers: Record<string, string>
+  body: string
+}
+
+export interface SampleOutcome {
+  id: string
+  ok: boolean
+  detail?: string
+}
+
+/** Headers that vary per request or per transport (compression, chunking, random tags). */
+const IGNORED_HEADERS = new Set(['date', 'x-clickhouse-query-id', 'x-clickhouse-summary', 'keep-alive', 'connection', 'content-length', 'content-encoding', 'transfer-encoding', 'x-clickhouse-exception-tag'])
+
+const masked = (s: string) => s.replace(/("elapsed": |<elapsed>)[0-9.e-]+/g, '$1X').replace(/("bytes_read": |<bytes_read>)\d+/g, '$1B')
+
+/** Formats fakehouse does not render (binary). Listed in the README as known gaps. */
+export const FORMAT_GAPS = new Set(['RowBinary', 'RowBinaryWithNames', 'RowBinaryWithNamesAndTypes'])
+
+export async function mockRequest(version: string, sql: string, search: Record<string, string> = {}): Promise<HttpSample> {
+  const url = new URL('http://fakehouse.test/')
+  url.searchParams.set('query', sql)
+  for (const [k, v] of Object.entries(search)) url.searchParams.set(k, v)
+  const res = await handle(new Request(url), { MOCK_CLICKHOUSE_VERSION: version, INSTANCES: '1' })
+  const headers: Record<string, string> = {}
+  res.headers.forEach((v, k) => {
+    headers[k] = v
+  })
+  return { status: res.status, headers, body: await res.text() }
+}
+
+function sameSample(want: HttpSample, got: HttpSample, compareBody: (a: string, b: string) => boolean): string | null {
+  if (want.status !== got.status) return `status ${got.status}, want ${want.status}: ${got.body.slice(0, 200)}`
+  for (const [k, v] of Object.entries(want.headers)) {
+    if (IGNORED_HEADERS.has(k) || k === 'x-clickhouse-server-display-name') continue
+    if (got.headers[k] !== v) return `header ${k}: ${got.headers[k]}, want ${v}`
+  }
+  if (!compareBody(want.body, got.body)) {
+    let i = 0
+    while (i < want.body.length && want.body[i] === got.body[i]) i++
+    return `body differs at ${i}: want ${JSON.stringify(want.body.slice(i, i + 60))}, got ${JSON.stringify(got.body.slice(i, i + 60))}`
+  }
+  return null
+}
+
+/** Every text format sample (typed rows and an empty result) through the Worker. */
+export async function compareFormats(o: Oracle & { formatSamples: Record<string, HttpSample & { empty?: string }> }): Promise<SampleOutcome[]> {
+  const out: SampleOutcome[] = []
+  for (const [fmt, sample] of Object.entries(o.formatSamples)) {
+    if (FORMAT_GAPS.has(fmt)) continue
+    // The empty-result sample is recorded as a body only.
+    const empty = sample.empty === undefined ? undefined : { status: 200, headers: {}, body: sample.empty }
+    for (const [sql, want, tag] of [[TYPED_SELECT, sample, ''], [EMPTY_SELECT, empty, ' (empty)']] as const) {
+      if (!want) continue
+      const got = await mockRequest(o.version, `${sql} FORMAT ${fmt}`)
+      const why = sameSample(want, got, (a, b) => masked(a) === masked(b))
+      out.push({ id: fmt + tag, ok: !why, detail: why ?? undefined })
+    }
+  }
+  return out
+}
+
+/** Error probes: status, headers, code and the exact message (syntax errors: up to "Expected"). */
+export async function compareErrors(o: Oracle & { errorSamples: Record<string, HttpSample> }): Promise<SampleOutcome[]> {
+  const out: SampleOutcome[] = []
+  for (const probe of ERROR_PROBES) {
+    const want = o.errorSamples[probe.id]
+    if (!want) continue
+    const got = await mockRequest(o.version, probe.sql, probe.search)
+    // Syntax errors: the "Maybe you meant" hint and "Expected one of" list are not emulated.
+    const body =
+      probe.id === 'syntax'
+        ? (s: string) => (s.split(/\. (?:Expected one of|\(SYNTAX_ERROR\))/)[0] ?? s).replace(/\. Maybe you meant: \w+$/, '')
+        : (s: string) => s
+    const why = sameSample(want, got, (a, b) => body(a) === body(b))
+    out.push({ id: probe.id, ok: !why, detail: why ?? undefined })
+  }
+  return out
 }

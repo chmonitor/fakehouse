@@ -71,6 +71,10 @@ export interface Session {
   instance: number
   /** `WITH expr AS name` aliases of enclosing queries (enable_global_with_statement). */
   withAliases?: Map<string, Expr>
+  /** Current database for unqualified table names (default `default`). */
+  database?: string
+  /** The outermost SELECT records its row count before LIMIT here (JSON rows_before_limit_at_least). */
+  limitProbe?: { sel: object; rows: number }
 }
 
 export interface WindowSlot {

@@ -45,11 +45,13 @@ export const ERROR_NAMES: Record<number, string> = {
 }
 
 const STATUS_400 = new Set([6, 27, 41, 53, 62, 72, 130])
-const STATUS_403 = new Set([164, 192, 193, 194, 497, 516])
+const STATUS_401 = new Set([192, 193, 194, 516])
+const STATUS_403 = new Set([164, 497])
 const STATUS_404 = new Set([46, 47, 50, 60, 63, 73, 81, 115])
 
 export function httpStatusFor(code: number): number {
   if (STATUS_400.has(code)) return 400
+  if (STATUS_401.has(code)) return 401
   if (STATUS_403.has(code)) return 403
   if (STATUS_404.has(code)) return 404
   return 500
@@ -67,9 +69,10 @@ export class CHError extends Error {
     return ERROR_NAMES[this.code] ?? 'UNKNOWN_EXCEPTION'
   }
 
-  /** The text body ClickHouse sends for an exception. */
-  body(version: string): string {
-    return `Code: ${this.code}. DB::Exception: ${this.message}. (${this.errorName}) (version ${version} (official build))\n`
+  /** The text body ClickHouse sends for an exception; `names` is the version's error-code table. */
+  body(version: string, names: Record<string, string> = {}): string {
+    const name = names[String(this.code)] ?? this.errorName
+    return `Code: ${this.code}. DB::Exception: ${this.message}. (${name}) (version ${version} (official build))\n`
   }
 }
 

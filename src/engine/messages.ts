@@ -25,6 +25,10 @@ const scopeText = (sql: string) =>
 const quote = (m: MessageCtx, name: string) => (at(m.version, 25) ? `\`${name}\`` : `'${name}'`)
 const inScope = (m: MessageCtx) => (at(m.version, 26) ? `. In scope ${scopeText(m.sql)}` : ` in scope ${scopeText(m.sql)}`)
 
+/** Syntax errors quote the failing token before 25.8. The "Expected one of" list is not emulated. */
+export const syntaxError = (v: ClickHouseVersion, position: number, token: string, near: string) =>
+  new CHError(62, `Syntax error: failed at position ${position} (${at(v, 25, 8) || token === 'end of query' ? token : `'${token}'`}): ${near}`)
+
 export const unknownTable = (m: MessageCtx, db: string, table: string) =>
   new CHError(
     60,

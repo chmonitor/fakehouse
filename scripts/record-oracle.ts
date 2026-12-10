@@ -41,7 +41,7 @@ function errorOf(r: HttpResult) {
 const clip = (v: unknown): unknown =>
   typeof v === 'string' ? v.slice(0, 120) : Array.isArray(v) ? v.slice(0, 5).map(clip) : v
 
-async function record(server: ClickHouseServer) {
+export async function record(server: ClickHouseServer) {
   await server.warmUp()
   const version = (await server.text('SELECT version()')).trim()
   const parsed = parseVersion(version)
@@ -152,4 +152,4 @@ async function main() {
   process.exit(0)
 }
 
-await main()
+if (import.meta.main) await main()

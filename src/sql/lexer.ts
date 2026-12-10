@@ -15,9 +15,20 @@ export interface Token {
 
 const OPS = ['->', '<=>', '<>', '!=', '>=', '<=', '==', '||', '::', '(', ')', '[', ']', ',', '.', '+', '-', '*', '/', '%', '=', '<', '>', '?', ':', ';', '{', '}']
 
+/** A parse failure; the engine rewrites the message in the dialect of the target version. */
+export class SyntaxFailure extends CHError {
+  constructor(
+    readonly position: number,
+    readonly token: string,
+    readonly near: string
+  ) {
+    super(62, `Syntax error: failed at position ${position} (${token}): ${near}`)
+  }
+}
+
 function syntaxError(sql: string, pos: number): CHError {
   const near = sql.slice(pos, pos + 30)
-  return new CHError(62, `Syntax error: failed at position ${pos + 1} (${near.split(/\s/)[0] || 'end of query'}): ${near}`)
+  return new SyntaxFailure(pos + 1, near.split(/\s/)[0] || 'end of query', near)
 }
 
 function decodeString(sql: string, start: number, quote: string): { value: string; end: number } {

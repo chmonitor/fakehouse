@@ -148,6 +148,15 @@ function arith(op: string): ScalarDef {
         if (isTimeLike(xt) && isInt(yt)) return Number(x) + (op === 'plus' ? 1 : -1) * toNumber(y)
         if (op === 'minus' && isTimeLike(xt) && isTimeLike(yt)) return toNumber(x) - toNumber(y)
       }
+      // Exact 64-bit integer arithmetic when doubles would round.
+      if (isInt(ret) && isIntegral(x) && isIntegral(y) && (op === 'plus' || op === 'minus' || op === 'multiply')) {
+        const approx = op === 'plus' ? toNumber(x) + toNumber(y) : op === 'minus' ? toNumber(x) - toNumber(y) : toNumber(x) * toNumber(y)
+        if (typeof x === 'bigint' || typeof y === 'bigint' || !Number.isSafeInteger(approx)) {
+          const bx = BigInt(x as number | bigint)
+          const by = BigInt(y as number | bigint)
+          return wrapBig(op === 'plus' ? bx + by : op === 'minus' ? bx - by : bx * by, ret)
+        }
+      }
       const p = toNumber(x)
       const q = toNumber(y)
       let r: number
@@ -171,9 +180,24 @@ function arith(op: string): ScalarDef {
 }
 
 /** Integer overflow wraps like ClickHouse for sizes up to 32 bits. */
-function wrapInt(r: number, t: CHType): number {
+/** A BigInt result back to a number when it fits exactly. */
+const narrow = (n: bigint): number | bigint => (n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n)
+
+/** Wrap an exact integer to the width of an integer type (overflow like ClickHouse). */
+function wrapBig(r: bigint, t: CHType): number | bigint {
   const b = INT_BITS[bare(t).base] ?? 64
-  if (b >= 64) return Math.trunc(r)
+  return narrow(isUnsigned(t) ? BigInt.asUintN(b, r) : BigInt.asIntN(b, r))
+}
+
+const isIntegral = (v: unknown) => typeof v === 'bigint' || (typeof v === 'number' && Number.isInteger(v))
+
+function wrapInt(r: number, t: CHType): number | bigint {
+  const b = INT_BITS[bare(t).base] ?? 64
+  if (b >= 64) {
+    const x = Math.trunc(r)
+    if (Number.isSafeInteger(x) && (x >= 0 || !isUnsigned(t))) return x
+    return Number.isFinite(x) ? wrapBig(BigInt(x), t) : 0
+  }
   const m = 2 ** b
   let x = ((Math.trunc(r) % m) + m) % m
   if (!isUnsigned(t) && x >= m / 2) x -= m
@@ -338,9 +362,11 @@ function toInt(name: string, mode: 'throw' | 'zero' | 'null'): ScalarDef {
       const x = v[0]
       const at = bare((a[0] as Arg).type)
       let n: number
+      if (typeof x === 'bigint') return wrapBig(x, t)
       if (typeof x === 'string' && at.base.startsWith('Enum')) n = enumValues(at).get(x) ?? 0
       else if (typeof x === 'string') {
         const s = x.trim()
+        if (/^[+-]?\d+$/.test(s) && !Number.isSafeInteger(Number(s))) return wrapBig(BigInt(s), t)
         n = /^[+-]?\d+$/.test(s) ? Number(s) : Number.NaN
         if (Number.isNaN(n)) {
           if (mode === 'zero') return 0
@@ -827,6 +853,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   throwIf: { ret: fixed(U8), run: (v) => { if (truthy(v[0])) throw new CHError(395, str(v[1] ?? 'Value passed to \'throwIf\' function is non-zero')); return 0 } },
   ignore: { ret: fixed(U8), run: () => 0, nulls: 'skip' },
   identity: { ret: (a) => (a[0] as Arg).type, run: (v) => v[0], nulls: 'skip' },
+  char: { ret: fixed(S), run: (v) => String.fromCharCode(...v.map((x) => toNumber(x) & 0xff)) },
   materialize: { ret: (a) => (a[0] as Arg).type, run: (v) => v[0], nulls: 'skip' },
 }
 

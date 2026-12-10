@@ -1,0 +1,19 @@
+# fakehouse: a fake ClickHouse HTTP server for demos.
+name = "fakehouse"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[routes]]
+pattern = "fakehouse.chmonitor.dev"
+custom_domain = true
+
+[vars]
+# One version for every instance, or one per instance ("25.8,25.8,24.8").
+MOCK_CLICKHOUSE_VERSION = "25.8"
+INSTANCES = "3"
+# Instance indexes that refuse connections, e.g. "2".
+DOWN_INSTANCES = ""
+
+[observability]
+enabled = true

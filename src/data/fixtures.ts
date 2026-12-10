@@ -630,8 +630,26 @@ const GENERATORS: Record<string, (ctx: FixtureCtx) => Row[]> = {
   dictionaries: (ctx) => [{ database: 'analytics', name: 'countries', uuid: uuid('dict:countries'), status: 'LOADED', origin: 'analytics.countries', type: 'Hashed', key: 'UInt64', key_names: ['id'], key_types: ['UInt64'], attribute_names: ['name'], attribute_types: ['String'], bytes_allocated: 1_212_441, hierarchical_index_bytes_allocated: 0, query_count: 120_331, hit_rate: 1, found_rate: 0.99, element_count: 249, load_factor: 0.48, source: 'ClickHouse: analytics.countries_src', lifetime_min: 300, lifetime_max: 600, loading_start_time: Math.floor(ctx.now) - 300, last_successful_update_time: Math.floor(ctx.now) - 300, loading_duration: 0.042, last_exception: '', comment: '' }],
 }
 
+/**
+ * Generated tables, cached per instance, version and minute: rows are
+ * relative to `now`, so a new minute regenerates them. Small enough to
+ * keep in a Worker isolate (tens of tables per version).
+ */
+const cache = new Map<string, { cols: [string, string][]; rows: unknown[][] }>()
+const CACHE_LIMIT = 400
+
 /** Rows for system.<table> projected onto the version schema. */
 export function systemTable(name: string, ctx: FixtureCtx): { cols: [string, string][]; rows: unknown[][] } {
+  const key = `${name}|${ctx.inst.index}|${ctx.inst.hostName}|${ctx.profile.version}|${ctx.cluster.instances.length}|${Math.floor(ctx.now / 60)}`
+  const hit = cache.get(key)
+  if (hit) return hit
+  const t = buildSystemTable(name, ctx)
+  if (cache.size >= CACHE_LIMIT) cache.clear()
+  cache.set(key, t)
+  return t
+}
+
+function buildSystemTable(name: string, ctx: FixtureCtx): { cols: [string, string][]; rows: unknown[][] } {
   const cols = ctx.profile.columns[`system.${name}`]
   if (!cols) throw new CHError(60, '')
   const types = cols.map(([, t]) => parseType(t))
