@@ -1,6 +1,6 @@
 /** Entry point: run one SQL statement against the simulated cluster. */
 
-import { CLUSTER_NAME, type ClusterConfig, clusterInstances } from '../cluster'
+import { CLUSTER_NAME, CLUSTER_NAMES, type ClusterConfig, clusterInstances } from '../cluster'
 import { type FixtureCtx, type InstanceInfo, systemTable, userTable } from '../data/fixtures'
 import { DATABASES, USER_TABLES } from '../data/model'
 import { profileFor } from '../data/schema'
@@ -92,7 +92,7 @@ class FixtureCatalog implements Catalog {
   }
 
   fanOut(cluster: string, s: Session, fn: (s: Session) => Relation): Relation {
-    if (cluster !== CLUSTER_NAME && cluster !== '__remote__') throw new CHError(701, `Requested cluster '${cluster}' not found`)
+    if (!(CLUSTER_NAMES as readonly string[]).includes(cluster) && cluster !== '__remote__') throw new CHError(701, `Requested cluster '${cluster}' not found`)
     const targets = cluster === '__remote__' ? [s.instance] : this.instances.map((i) => i.index)
     const skip = this.settings.skip_unavailable_shards === '1'
     const parts: Relation[] = []

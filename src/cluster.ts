@@ -1,13 +1,18 @@
 /**
- * The simulated cluster: N instances (default 3) in cluster `default`,
- * two replicas per shard. Each instance has its own hostname, shard/replica,
- * uptime, version and fixture seed, and can be marked down.
+ * The simulated cluster: N ClickHouse instances (default 3), two replicas per
+ * shard, coordinated by a three-node Keeper quorum. Each instance has its own
+ * hostname, shard/replica, uptime, version and fixture seed, and can be marked
+ * down. Besides the physical cluster `default`, the instances form the logical
+ * clusters a Kubernetes operator adds: one shard with every replica, and one
+ * shard per instance.
  */
 
 import type { InstanceInfo } from './data/fixtures'
 import { fullVersion } from './data/schema'
 
 export const CLUSTER_NAME = 'default'
+/** Every cluster name system.clusters lists; each one spans all instances. */
+export const CLUSTER_NAMES = [CLUSTER_NAME, 'all-replicated', 'all-sharded'] as const
 const WEEK = 7 * 86400
 
 export interface ClusterConfig {
@@ -44,7 +49,8 @@ export function instanceInfo(cfg: ClusterConfig, index: number, now: number, ver
   const version = fullVersion(versionOverride ?? cfg.versions[Math.min(index, cfg.versions.length - 1)] ?? (cfg.versions[0] as string))
   return {
     index,
-    hostName: `chi-fakehouse-${CLUSTER_NAME}-${shard - 1}-${replica - 1}`,
+    // Short names: dashboards label a node with its first DNS label, cut to a dozen characters.
+    hostName: `ch-s${shard}-r${replica}`,
     shard,
     replica,
     uptime: Math.max(1, Math.floor(now) - started),

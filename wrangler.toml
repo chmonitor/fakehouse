@@ -10,8 +10,10 @@ custom_domain = true
 
 [vars]
 # One version for every instance, or one per instance ("25.8,25.8,24.8").
-MOCK_CLICKHOUSE_VERSION = "25.8"
-INSTANCES = "3"
+# 26.x has system.zookeeper_info, which dashboards need to show the Keeper quorum's roles.
+MOCK_CLICKHOUSE_VERSION = "26.10"
+# Three shards of two replicas.
+INSTANCES = "6"
 # Instance indexes that refuse connections, e.g. "2".
 DOWN_INSTANCES = ""
 

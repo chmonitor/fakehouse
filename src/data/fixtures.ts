@@ -12,6 +12,7 @@ import { hash64 } from '../engine/functions'
 import { DAY, hashString, rng } from '../engine/values'
 import { CHError } from '../errors'
 import { bare, type CHType, inner, isDate, isDateTime, isDateTime64, isFloat, isInt, parseType, tupleElements } from '../types'
+import { keeperCluster, zookeeper, zookeeperConnection, zookeeperInfo } from './keeper'
 import { DATABASES, ERROR_SAMPLES, isMergeTree, SAMPLE_QUERIES, USER_TABLES, USERS, type UserTable } from './model'
 import type { SchemaProfile } from './schema'
 
@@ -695,12 +696,22 @@ function settingsRows(list: [string, string, string][], tableKey: string): Row[]
 }
 
 function clusters(ctx: FixtureCtx): Row[] {
-  return ctx.cluster.instances.map((inst) => ({
-    cluster: ctx.cluster.name,
-    shard_num: inst.shard,
+  // [cluster, shard, replica] of each instance: the physical layout, then the operator's logical clusters.
+  const layouts: [string, (i: InstanceInfo) => [number, number]][] = [
+    [ctx.cluster.name, (i) => [i.shard, i.replica]],
+    ['all-replicated', (i) => [1, i.index + 1]],
+    ['all-sharded', (i) => [i.index + 1, 1]],
+  ]
+  return layouts.flatMap(([cluster, at]) => ctx.cluster.instances.map((inst) => clusterRow(ctx, inst, cluster, ...at(inst))))
+}
+
+function clusterRow(ctx: FixtureCtx, inst: InstanceInfo, cluster: string, shard: number, replica: number): Row {
+  return {
+    cluster,
+    shard_num: shard,
     shard_weight: 1,
     internal_replication: 1,
-    replica_num: inst.replica,
+    replica_num: replica,
     host_name: inst.hostName,
     host_address: `10.0.0.${10 + inst.index}`,
     port: 9000,
@@ -715,8 +726,8 @@ function clusters(ctx: FixtureCtx): Row[] {
     is_active: null,
     replication_lag: null,
     recovery_time: null,
-    shard_name: String(inst.shard),
-  }))
+    shard_name: String(shard),
+  }
 }
 
 function replicas(ctx: FixtureCtx): Row[] {
@@ -1101,6 +1112,10 @@ const GENERATORS: Record<string, (ctx: FixtureCtx) => Row[]> = {
   merge_tree_settings: (ctx) => settingsRows(ctx.profile.mergeTreeSettings, 'MergeTree'),
   clusters,
   replicas,
+  zookeeper,
+  zookeeper_info: zookeeperInfo,
+  zookeeper_connection: zookeeperConnection,
+  keeper_cluster: keeperCluster,
   disks,
   errors,
   users,

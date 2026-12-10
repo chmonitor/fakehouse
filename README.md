@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" width="112" alt="fakehouse logo: a dashed-outline house holding a bar chart"></p>
+
 # fakehouse
 
 [![CI](https://github.com/chmonitor/fakehouse/actions/workflows/ci.yml/badge.svg)](https://github.com/chmonitor/fakehouse/actions/workflows/ci.yml)
@@ -6,7 +8,7 @@
 **A fake ClickHouse server for demos, running on Cloudflare Workers.**
 
 fakehouse answers ClickHouse's HTTP interface with generated data. It has a real SQL parser and executor,
-every `system.*` table, 34 output formats, a simulated 3-node cluster and four ClickHouse versions. Column
+every `system.*` table, 34 output formats, a simulated cluster (3 shards × 2 replicas and a 3-node Keeper quorum) and four ClickHouse versions. Column
 names and types, formats and error responses match real ClickHouse 23.3, 24.8, 25.8 and 26.10, and CI
 checks this against the official binaries on every push.
 
@@ -37,18 +39,18 @@ The public instance is `https://fakehouse.chmonitor.dev`. No password is needed.
 B=https://fakehouse.chmonitor.dev
 
 curl "$B/?query=SELECT%20version()"
-# 25.8.33.6
+# 26.10.2.103
 
 curl "$B/" --data-binary "
   SELECT hostName() AS host, count() AS parts
   FROM clusterAllReplicas('default', system.parts)
   GROUP BY host ORDER BY host
   FORMAT PrettyCompact"
-#    ┌─host──────────────────────┬─parts─┐
-# 1. │ chi-fakehouse-default-0-0 │   126 │
-# 2. │ chi-fakehouse-default-0-1 │   137 │
-# 3. │ chi-fakehouse-default-1-0 │   149 │
-#    └───────────────────────────┴───────┘
+#    ┌─host─────┬─parts─┐
+# 1. │ ch-s1-r1 │   126 │
+# 2. │ ch-s1-r2 │   137 │
+# 3. │ ch-s2-r1 │   149 │
+#    …           (six hosts)
 
 # Query parameters, as with a real server
 curl "$B/?param_db=analytics" --data-binary \
@@ -127,9 +129,23 @@ CLICKHOUSE_PASSWORD=
 
 ## The simulated cluster
 
-fakehouse runs `INSTANCES` servers (default 3) in a cluster named `default`, with 2 replicas per shard. Each
-instance has its own hostname, shard and replica numbers, uptime, version and data. `system.clusters` lists
-them.
+fakehouse runs `INSTANCES` servers in a cluster named `default`, with 2 replicas per shard. The demo runs 6:
+`ch-s1-r1` … `ch-s3-r2`, three shards of two replicas. Each instance has its own hostname, shard and replica
+numbers, uptime, version and data. `system.clusters` lists them in `default` and in the two logical clusters a
+Kubernetes operator adds: `all-replicated` (one shard, every replica) and `all-sharded` (one shard per
+instance). All three work with `clusterAllReplicas`.
+
+A three-node ClickHouse Keeper quorum coordinates the cluster; `keeper-1` leads:
+
+| Table | What it shows |
+|---|---|
+| `system.zookeeper_info` (26.1+) | Each Keeper's role, latency, znode and watch counts, Raft log and commit indexes |
+| `system.keeper_cluster` | The Raft configuration |
+| `system.zookeeper_connection` | The instance's one session; instances spread over the three Keepers |
+| `system.zookeeper` | The znode tree: `/clickhouse/tables/<shard>/<db>/<table>/replicas/<host>` for every replicated table, and the DDL queue |
+
+Keeper data is deterministic: the same minute gives the same values, and Raft indexes grow with time. Keeper
+roles exist only from 26.1, as on a real server, which is why the demo runs 26.10.
 
 Address an instance in any of these ways (instance 0 when none is given):
 
@@ -170,8 +186,8 @@ Set these in `wrangler.toml` under `[vars]`:
 
 | Var | Default | Meaning |
 |---|---|---|
-| `MOCK_CLICKHOUSE_VERSION` | `25.8` | One version for every instance, or one per instance: `25.8,25.8,24.8` |
-| `INSTANCES` | `3` | Number of simulated servers |
+| `MOCK_CLICKHOUSE_VERSION` | `26.10` | One version for every instance, or one per instance: `25.8,25.8,24.8` |
+| `INSTANCES` | `6` | Number of simulated servers (1 to 16), two replicas per shard |
 | `DOWN_INSTANCES` | empty | Comma-separated instance indexes that fail, e.g. `2` |
 
 To require a password, set the secret `MOCK_CH_KEY`. Every request must then send it, as Basic auth, the
