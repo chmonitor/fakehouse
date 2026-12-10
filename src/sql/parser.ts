@@ -1,0 +1,819 @@
+/** Recursive-descent parser for ClickHouse SELECT queries. */
+
+import { CHError } from '../errors'
+import type { ArrayJoin, Expr, FrameBound, Join, OrderItem, Query, Select, Statement, TableRef, WindowSpec } from './ast'
+import { syntaxError, type Token, tokenize } from './lexer'
+
+const RESERVED = new Set(
+  (
+    'FROM WHERE GROUP ORDER LIMIT HAVING UNION FORMAT SETTINGS PREWHERE JOIN LEFT RIGHT INNER FULL CROSS ON USING ARRAY AS ' +
+    'WINDOW QUALIFY OFFSET BY WITH AND OR NOT IN IS LIKE ILIKE BETWEEN THEN ELSE END WHEN ASC DESC ASCENDING DESCENDING NULLS ' +
+    'GLOBAL FINAL SAMPLE INTERSECT EXCEPT OUTER SEMI ANTI ALL ASOF PASTE INTERPOLATE COLLATE FILL TO STEP SELECT DISTINCT CASE ' +
+    'ROWS RANGE OVER PARTITION FOR'
+  ).split(' ')
+)
+
+const INTERVAL_UNITS: Record<string, string> = {
+  NANOSECOND: 'Nanosecond', MICROSECOND: 'Microsecond', MILLISECOND: 'Millisecond', SECOND: 'Second', MINUTE: 'Minute',
+  HOUR: 'Hour', DAY: 'Day', WEEK: 'Week', MONTH: 'Month', QUARTER: 'Quarter', YEAR: 'Year',
+}
+for (const [k, v] of Object.entries({ ...INTERVAL_UNITS })) INTERVAL_UNITS[`${k}S`] = v
+Object.assign(INTERVAL_UNITS, { SQL_TSI_DAY: 'Day', SS: 'Second', MI: 'Minute', HH: 'Hour', DD: 'Day', MM: 'Month', YYYY: 'Year' })
+
+const COMPARISON: Record<string, string> = {
+  '=': 'equals', '==': 'equals', '!=': 'notEquals', '<>': 'notEquals', '<': 'less', '>': 'greater', '<=': 'lessOrEquals',
+  '>=': 'greaterOrEquals', '<=>': 'isNotDistinctFrom',
+}
+
+export class Parser {
+  private t: Token[]
+  private i = 0
+  constructor(private readonly sql: string) {
+    this.t = tokenize(sql)
+  }
+
+  private get cur(): Token {
+    return this.t[this.i] as Token
+  }
+  private peek(n = 1): Token {
+    return this.t[Math.min(this.i + n, this.t.length - 1)] as Token
+  }
+  private fail(): never {
+    throw syntaxError(this.sql, this.cur.pos)
+  }
+  private isKw(word: string, tok = this.cur): boolean {
+    return tok.kind === 'ident' && tok.value.toUpperCase() === word
+  }
+  private acceptKw(...words: string[]): boolean {
+    for (let n = 0; n < words.length; n++) if (!this.isKw(words[n] as string, this.peek(n))) return false
+    this.i += words.length
+    return true
+  }
+  private expectKw(...words: string[]): void {
+    if (!this.acceptKw(...words)) this.fail()
+  }
+  private isOp(op: string, tok = this.cur): boolean {
+    return tok.kind === 'op' && tok.value === op
+  }
+  private acceptOp(op: string): boolean {
+    if (!this.isOp(op)) return false
+    this.i++
+    return true
+  }
+  private expectOp(op: string): void {
+    if (!this.acceptOp(op)) this.fail()
+  }
+  private ident(): string {
+    const tok = this.cur
+    if (tok.kind === 'ident' || tok.kind === 'qident') {
+      this.i++
+      return tok.value
+    }
+    return this.fail()
+  }
+  private isAliasToken(): boolean {
+    const tok = this.cur
+    return tok.kind === 'qident' || (tok.kind === 'ident' && !RESERVED.has(tok.value.toUpperCase()))
+  }
+
+  statement(): Statement {
+    const query = this.union()
+    let format: string | undefined
+    let settings: Record<string, unknown> = {}
+    for (;;) {
+      if (this.acceptKw('FORMAT')) format = this.ident()
+      else if (this.acceptKw('SETTINGS')) settings = { ...settings, ...this.settingsList() }
+      else break
+    }
+    this.acceptOp(';')
+    if (this.cur.kind !== 'eof') this.fail()
+    return { query, format, settings }
+  }
+
+  private settingsList(): Record<string, unknown> {
+    const out: Record<string, unknown> = {}
+    do {
+      const name = this.ident()
+      this.expectOp('=')
+      const v = this.expr()
+      out[name] = v.k === 'lit' ? v.v : v.k === 'id' ? v.parts.join('.') : null
+    } while (this.acceptOp(','))
+    return out
+  }
+
+  union(): Query {
+    const selects: Select[] = []
+    const modes: ('ALL' | 'DISTINCT')[] = []
+    const one = (): Select[] => {
+      if (this.isOp('(') && this.startsQuery(1)) {
+        this.i++
+        const q = this.union()
+        this.expectOp(')')
+        if (q.selects.length === 1 && !q.orderBy && !q.limit) return q.selects
+        return [this.wrap(q)]
+      }
+      return [this.select()]
+    }
+    selects.push(...one())
+    while (this.isKw('UNION')) {
+      this.i++
+      modes.push(this.acceptKw('DISTINCT') ? 'DISTINCT' : (this.acceptKw('ALL'), 'ALL'))
+      selects.push(...one())
+    }
+    return { k: 'union', selects, modes }
+  }
+
+  /** A parenthesized union used as one union member: SELECT * FROM (q). */
+  private wrap(q: Query): Select {
+    return {
+      k: 'select', with: [], ctes: [], distinct: false, columns: [{ k: 'star' }], from: { k: 'subq', q }, joins: [],
+      windows: {}, settings: {},
+    }
+  }
+
+  private startsQuery(offset = 0): boolean {
+    const tok = this.peek(offset)
+    if (this.isKw('SELECT', tok) || this.isKw('WITH', tok)) return true
+    if (this.isOp('(', tok)) return this.startsQuery(offset + 1)
+    return false
+  }
+
+  select(): Select {
+    const s: Select = { k: 'select', with: [], ctes: [], distinct: false, columns: [], joins: [], windows: {}, settings: {} }
+    if (this.acceptKw('WITH')) {
+      do {
+        // CTE: name AS (SELECT ...)
+        if ((this.cur.kind === 'ident' || this.cur.kind === 'qident') && this.isKw('AS', this.peek()) && this.isOp('(', this.peek(2)) && this.startsQuery(3)) {
+          const name = this.ident()
+          this.i++
+          this.expectOp('(')
+          s.ctes.push({ name, q: this.union() })
+          this.expectOp(')')
+        } else {
+          const e = this.aliased(this.expr())
+          s.with.push(e)
+        }
+      } while (this.acceptOp(','))
+    }
+    this.expectKw('SELECT')
+    if (this.acceptKw('DISTINCT')) s.distinct = true
+    else this.acceptKw('ALL')
+    s.columns = this.selectList()
+    if (this.acceptKw('FROM')) {
+      s.from = this.tableRef()
+      this.joins(s)
+    }
+    if (this.acceptKw('PREWHERE')) s.prewhere = this.expr()
+    if (this.acceptKw('WHERE')) s.where = this.expr()
+    if (this.acceptKw('GROUP', 'BY')) {
+      if (this.acceptKw('ALL')) s.groupBy = 'ALL'
+      else s.groupBy = this.exprList()
+      if (this.acceptKw('WITH', 'TOTALS')) s.totals = true
+      else if (this.acceptKw('WITH', 'ROLLUP') || this.acceptKw('WITH', 'CUBE')) throw new CHError(48, 'GROUP BY WITH ROLLUP/CUBE is not supported by fakehouse')
+    }
+    if (this.acceptKw('HAVING')) s.having = this.expr()
+    if (this.acceptKw('WINDOW')) {
+      do {
+        const name = this.ident()
+        this.expectKw('AS')
+        s.windows[name] = this.windowSpec()
+      } while (this.acceptOp(','))
+    }
+    if (this.acceptKw('QUALIFY')) s.qualify = this.expr()
+    if (this.acceptKw('ORDER', 'BY')) s.orderBy = this.orderList()
+    if (this.isKw('LIMIT')) {
+      this.i++
+      let a = this.expr()
+      let off: Expr | undefined
+      if (this.acceptOp(',')) {
+        off = a
+        a = this.expr()
+      } else if (this.acceptKw('OFFSET')) off = this.expr()
+      if (this.acceptKw('BY')) {
+        s.limitBy = { n: Number((a as { v: number }).v), offset: off ? Number((off as { v: number }).v) : 0, by: this.exprList() }
+        if (this.acceptKw('LIMIT')) {
+          a = this.expr()
+          if (this.acceptOp(',')) {
+            s.offset = a
+            s.limit = this.expr()
+          } else {
+            s.limit = a
+            if (this.acceptKw('OFFSET')) s.offset = this.expr()
+          }
+        }
+      } else {
+        s.limit = a
+        s.offset = off
+      }
+    }
+    if (this.acceptKw('OFFSET')) {
+      s.offset = this.expr()
+      this.acceptKw('ROWS') || this.acceptKw('ROW')
+    }
+    if (this.isKw('SETTINGS') && !this.isTopLevelEnd()) s.settings = (this.i++, this.settingsList())
+    return s
+  }
+
+  /** SETTINGS right after a SELECT belongs to the select; the statement handles it otherwise. */
+  private isTopLevelEnd(): boolean {
+    return false
+  }
+
+  private selectList(): Expr[] {
+    const out: Expr[] = []
+    do out.push(this.aliased(this.expr()))
+    while (this.acceptOp(','))
+    return out
+  }
+
+  private exprList(): Expr[] {
+    const out: Expr[] = []
+    do out.push(this.aliased(this.expr()))
+    while (this.acceptOp(','))
+    return out
+  }
+
+  private aliased(e: Expr): Expr {
+    if (this.acceptKw('AS')) {
+      e.alias = this.ident()
+    } else if (this.isAliasToken() && !this.isKw('FILL')) {
+      e.alias = this.ident()
+    }
+    return e
+  }
+
+  private orderList(): OrderItem[] {
+    const out: OrderItem[] = []
+    do {
+      const e = this.expr()
+      const item: OrderItem = { e, desc: false }
+      if (this.acceptKw('DESC') || this.acceptKw('DESCENDING')) item.desc = true
+      else this.acceptKw('ASC') || this.acceptKw('ASCENDING')
+      if (this.acceptKw('NULLS', 'FIRST')) item.nullsFirst = true
+      else if (this.acceptKw('NULLS', 'LAST')) item.nullsFirst = false
+      if (this.acceptKw('COLLATE')) this.i++
+      if (this.acceptKw('WITH', 'FILL')) {
+        item.fill = {}
+        for (;;) {
+          if (this.acceptKw('FROM')) item.fill.from = this.expr()
+          else if (this.acceptKw('TO')) item.fill.to = this.expr()
+          else if (this.acceptKw('STEP')) item.fill.step = this.expr()
+          else if (this.acceptKw('STALENESS')) this.expr()
+          else break
+        }
+      }
+      out.push(item)
+    } while (this.acceptOp(','))
+    if (this.acceptKw('INTERPOLATE')) {
+      if (this.acceptOp('(')) {
+        let depth = 1
+        while (depth > 0 && this.cur.kind !== 'eof') {
+          if (this.isOp('(')) depth++
+          if (this.isOp(')')) depth--
+          this.i++
+        }
+      }
+    }
+    return out
+  }
+
+  private tableRef(): TableRef {
+    let ref: TableRef
+    if (this.isOp('(')) {
+      this.i++
+      if (this.startsQuery()) {
+        ref = { k: 'subq', q: this.union() }
+        this.expectOp(')')
+      } else {
+        ref = this.tableRef()
+        this.expectOp(')')
+      }
+    } else {
+      const first = this.ident()
+      if (this.isOp('(')) {
+        this.i++
+        const args: Expr[] = []
+        if (!this.isOp(')')) {
+          do args.push(this.startsQuery() ? { k: 'subq', q: this.union() } : this.expr())
+          while (this.acceptOp(','))
+        }
+        this.expectOp(')')
+        ref = { k: 'func', name: first, args }
+      } else if (this.acceptOp('.')) {
+        ref = { k: 'table', db: first, name: this.ident() }
+      } else ref = { k: 'table', name: first }
+    }
+    if (this.acceptKw('FINAL') && ref.k === 'table') ref.final = true
+    if (this.acceptKw('SAMPLE')) {
+      this.expr()
+      if (this.acceptKw('OFFSET')) this.expr()
+    }
+    if (this.acceptKw('AS')) ref.alias = this.ident()
+    else if (this.isAliasToken()) ref.alias = this.ident()
+    return ref
+  }
+
+  private joins(s: Select): void {
+    for (;;) {
+      if (this.acceptOp(',')) {
+        s.joins.push({ kind: 'COMMA', table: this.tableRef() })
+        continue
+      }
+      const start = this.i
+      if (this.acceptKw('LEFT', 'ARRAY', 'JOIN') || this.acceptKw('ARRAY', 'JOIN')) {
+        const left = this.isKw('LEFT', this.t[start])
+        const items = this.exprList()
+        const aj: ArrayJoin = { left, items }
+        s.joins.push({ arrayJoin: aj })
+        continue
+      }
+      this.acceptKw('GLOBAL')
+      let strictness: Join['strictness']
+      let kind: Join['kind'] = 'INNER'
+      const strict = () => {
+        for (const w of ['ANY', 'ALL', 'SEMI', 'ANTI', 'ASOF'] as const) if (this.acceptKw(w)) strictness = w
+      }
+      strict()
+      for (const w of ['INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS'] as const) if (this.acceptKw(w)) kind = w
+      this.acceptKw('OUTER')
+      strict()
+      if (!this.acceptKw('JOIN')) {
+        this.i = start
+        return
+      }
+      const j: Join = { kind, strictness, table: this.tableRef() }
+      if (this.acceptKw('ON')) j.on = this.expr()
+      else if (this.acceptKw('USING')) {
+        const paren = this.acceptOp('(')
+        j.using = []
+        do j.using.push(this.ident())
+        while (this.acceptOp(','))
+        if (paren) this.expectOp(')')
+      }
+      s.joins.push(j)
+    }
+  }
+
+  private windowSpec(): WindowSpec {
+    if (!this.isOp('(')) return { ref: this.ident(), partitionBy: [], orderBy: [] }
+    this.expectOp('(')
+    const w: WindowSpec = { partitionBy: [], orderBy: [] }
+    if ((this.cur.kind === 'ident' || this.cur.kind === 'qident') && !RESERVED.has(this.cur.value.toUpperCase())) w.ref = this.ident()
+    if (this.acceptKw('PARTITION', 'BY')) w.partitionBy = this.exprList()
+    if (this.acceptKw('ORDER', 'BY')) w.orderBy = this.orderList()
+    const unit = this.acceptKw('ROWS') ? 'ROWS' : this.acceptKw('RANGE') ? 'RANGE' : null
+    if (unit) {
+      const bound = (): FrameBound => {
+        if (this.acceptKw('UNBOUNDED')) {
+          this.acceptKw('PRECEDING') || this.acceptKw('FOLLOWING')
+          return { kind: 'unbounded' }
+        }
+        if (this.acceptKw('CURRENT', 'ROW')) return { kind: 'current' }
+        const n = Number((this.expr() as { v: number }).v)
+        if (this.acceptKw('PRECEDING')) return { kind: 'preceding', n }
+        this.expectKw('FOLLOWING')
+        return { kind: 'following', n }
+      }
+      if (this.acceptKw('BETWEEN')) {
+        const startB = bound()
+        this.expectKw('AND')
+        w.frame = { unit, start: startB, end: bound() }
+      } else w.frame = { unit, start: bound(), end: { kind: 'current' } }
+    }
+    this.expectOp(')')
+    return w
+  }
+
+  // ---- expressions, lowest precedence first ----
+
+  expr(): Expr {
+    return this.lambda()
+  }
+
+  private lambda(): Expr {
+    // x -> body  |  (x, y) -> body
+    if ((this.cur.kind === 'ident' || this.cur.kind === 'qident') && this.isOp('->', this.peek())) {
+      const p = this.ident()
+      this.i++
+      return { k: 'lambda', params: [p], body: this.lambda() }
+    }
+    if (this.isOp('(')) {
+      let j = this.i + 1
+      const params: string[] = []
+      while ((this.t[j]?.kind === 'ident' || this.t[j]?.kind === 'qident') && (this.isOp(',', this.t[j + 1]) || this.isOp(')', this.t[j + 1]))) {
+        params.push((this.t[j] as Token).value)
+        if (this.isOp(')', this.t[j + 1])) {
+          j += 2
+          break
+        }
+        j += 2
+      }
+      if (params.length && this.isOp('->', this.t[j])) {
+        this.i = j + 1
+        return { k: 'lambda', params, body: this.lambda() }
+      }
+    }
+    return this.ternary()
+  }
+
+  private ternary(): Expr {
+    const cond = this.or()
+    if (this.acceptOp('?')) {
+      const a = this.lambda()
+      this.expectOp(':')
+      const b = this.lambda()
+      return { k: 'fn', name: 'if', args: [cond, a, b], op: true }
+    }
+    return cond
+  }
+
+  private or(): Expr {
+    let e = this.and()
+    while (this.acceptKw('OR')) {
+      const r = this.and()
+      e = e.k === 'fn' && e.name === 'or' && e.op && !e.alias ? { ...e, args: [...e.args, r] } : { k: 'fn', name: 'or', args: [e, r], op: true }
+    }
+    return e
+  }
+
+  private and(): Expr {
+    let e = this.not()
+    while (this.isKw('AND')) {
+      this.i++
+      const r = this.not()
+      e = e.k === 'fn' && e.name === 'and' && e.op && !e.alias ? { ...e, args: [...e.args, r] } : { k: 'fn', name: 'and', args: [e, r], op: true }
+    }
+    return e
+  }
+
+  private not(): Expr {
+    if (this.isKw('NOT') && !this.isOp('(', this.peek())) {
+      this.i++
+      return { k: 'fn', name: 'not', args: [this.not()], op: true }
+    }
+    return this.isNull()
+  }
+
+  private isNull(): Expr {
+    let e = this.between()
+    while (this.isKw('IS')) {
+      this.i++
+      const neg = this.acceptKw('NOT')
+      this.expectKw('NULL')
+      e = { k: 'fn', name: neg ? 'isNotNull' : 'isNull', args: [e], op: true }
+    }
+    return e
+  }
+
+  private between(): Expr {
+    const e = this.comparison()
+    const neg = this.isKw('NOT') && this.isKw('BETWEEN', this.peek())
+    if (neg || this.isKw('BETWEEN')) {
+      this.i += neg ? 2 : 1
+      const lo = this.comparison()
+      this.expectKw('AND')
+      const hi = this.comparison()
+      return neg
+        ? { k: 'fn', name: 'or', args: [{ k: 'fn', name: 'less', args: [e, lo], op: true }, { k: 'fn', name: 'greater', args: [e, hi], op: true }], op: true }
+        : { k: 'fn', name: 'and', args: [{ k: 'fn', name: 'greaterOrEquals', args: [e, lo], op: true }, { k: 'fn', name: 'lessOrEquals', args: [e, hi], op: true }], op: true }
+    }
+    return e
+  }
+
+  private comparison(): Expr {
+    let e = this.concat()
+    for (;;) {
+      const tok = this.cur
+      if (tok.kind === 'op' && COMPARISON[tok.value]) {
+        this.i++
+        e = { k: 'fn', name: COMPARISON[tok.value] as string, args: [e, this.concat()], op: true }
+        continue
+      }
+      let neg = false
+      const save = this.i
+      this.acceptKw('GLOBAL')
+      if (this.acceptKw('NOT')) neg = true
+      if (this.acceptKw('LIKE')) e = { k: 'fn', name: neg ? 'notLike' : 'like', args: [e, this.concat()], op: true }
+      else if (this.acceptKw('ILIKE')) e = { k: 'fn', name: neg ? 'notILike' : 'ilike', args: [e, this.concat()], op: true }
+      else if (this.acceptKw('IN')) e = { k: 'fn', name: neg ? 'notIn' : 'in', args: [e, this.inRhs()], op: true }
+      else {
+        this.i = save
+        return e
+      }
+    }
+  }
+
+  private inRhs(): Expr {
+    if (this.isOp('(') && this.startsQuery(1)) {
+      this.i++
+      const q = this.union()
+      this.expectOp(')')
+      return { k: 'subq', q }
+    }
+    return this.concat()
+  }
+
+  private concat(): Expr {
+    let e = this.additive()
+    while (this.acceptOp('||')) e = { k: 'fn', name: 'concat', args: [e, this.additive()], op: true }
+    return e
+  }
+
+  private additive(): Expr {
+    let e = this.multiplicative()
+    for (;;) {
+      if (this.acceptOp('+')) e = { k: 'fn', name: 'plus', args: [e, this.multiplicative()], op: true }
+      else if (this.acceptOp('-')) e = { k: 'fn', name: 'minus', args: [e, this.multiplicative()], op: true }
+      else return e
+    }
+  }
+
+  private multiplicative(): Expr {
+    let e = this.unary()
+    for (;;) {
+      if (this.acceptOp('*')) e = { k: 'fn', name: 'multiply', args: [e, this.unary()], op: true }
+      else if (this.acceptOp('/')) e = { k: 'fn', name: 'divide', args: [e, this.unary()], op: true }
+      else if (this.acceptOp('%') || this.acceptKw('MOD')) e = { k: 'fn', name: 'modulo', args: [e, this.unary()], op: true }
+      else if (this.acceptKw('DIV')) e = { k: 'fn', name: 'intDiv', args: [e, this.unary()], op: true }
+      else return e
+    }
+  }
+
+  private unary(): Expr {
+    if (this.acceptOp('-')) {
+      const e = this.unary()
+      if (e.k === 'lit' && typeof e.v === 'number' && !e.alias) return { k: 'lit', v: -e.v, raw: `-${e.raw}` }
+      if (e.k === 'lit' && typeof e.v === 'bigint' && !e.alias) return { k: 'lit', v: -e.v, raw: `-${e.raw}` }
+      return { k: 'fn', name: 'negate', args: [e], op: true }
+    }
+    if (this.acceptOp('+')) return this.unary()
+    return this.postfix()
+  }
+
+  private postfix(): Expr {
+    let e = this.primary()
+    for (;;) {
+      if (this.isOp('[')) {
+        this.i++
+        const idx = this.expr()
+        this.expectOp(']')
+        e = { k: 'fn', name: 'arrayElement', args: [e, idx], op: true }
+      } else if (this.isOp('::')) {
+        this.i++
+        e = { k: 'cast', e, type: this.typeText(), op: true }
+      } else if (this.isOp('.') && this.peek().kind === 'number') {
+        this.i++
+        const n = Number(this.cur.value)
+        this.i++
+        e = { k: 'fn', name: 'tupleElement', args: [e, { k: 'lit', v: n, raw: String(n) }], op: true }
+      } else return e
+    }
+  }
+
+  /** A type name with its argument list, as raw text. */
+  private typeText(): string {
+    const start = this.cur.pos
+    this.ident()
+    if (this.isOp('(')) {
+      let depth = 0
+      do {
+        if (this.isOp('(')) depth++
+        else if (this.isOp(')')) depth--
+        this.i++
+      } while (depth > 0 && this.cur.kind !== 'eof')
+    }
+    const end = this.cur.pos
+    return this.sql.slice(start, end).trim()
+  }
+
+  private number(text: string): Expr {
+    if (/^0x/i.test(text)) return { k: 'lit', v: Number.parseInt(text, 16), raw: text }
+    if (/^0b/i.test(text)) return { k: 'lit', v: Number.parseInt(text.slice(2), 2), raw: text }
+    if (/^\d+$/.test(text)) {
+      const big = BigInt(text)
+      return { k: 'lit', v: big > BigInt(Number.MAX_SAFE_INTEGER) ? big : Number(text), raw: text }
+    }
+    return { k: 'lit', v: Number(text), raw: text, float: true } as Expr
+  }
+
+  private primary(): Expr {
+    const tok = this.cur
+    if (tok.kind === 'number') {
+      this.i++
+      return this.number(tok.value)
+    }
+    if (tok.kind === 'string') {
+      this.i++
+      return { k: 'lit', v: tok.value }
+    }
+    if (tok.kind === 'param') {
+      this.i++
+      return { k: 'param', name: tok.param?.name as string, type: tok.param?.type as string }
+    }
+    if (this.isOp('*')) {
+      this.i++
+      return this.starModifiers({ k: 'star' })
+    }
+    if (this.isOp('[')) {
+      this.i++
+      const items: Expr[] = []
+      if (!this.isOp(']')) {
+        do items.push(this.expr())
+        while (this.acceptOp(','))
+      }
+      this.expectOp(']')
+      return { k: 'array', items }
+    }
+    if (this.isOp('(')) {
+      this.i++
+      if (this.startsQuery()) {
+        // `((SELECT a) - (SELECT b))` starts like a subquery but is an expression.
+        const save = this.i
+        try {
+          const q = this.union()
+          this.expectOp(')')
+          return { k: 'subq', q }
+        } catch (err) {
+          if (!(err instanceof CHError) || err.code !== 62) throw err
+          this.i = save
+        }
+      }
+      if (this.acceptOp(')')) return { k: 'tuple', items: [] }
+      const first = this.aliased(this.expr())
+      if (this.acceptOp(')')) return first
+      const items = [first]
+      while (this.acceptOp(',')) {
+        if (this.isOp(')')) break
+        items.push(this.aliased(this.expr()))
+      }
+      this.expectOp(')')
+      return { k: 'tuple', items }
+    }
+    if (tok.kind === 'qident') return this.identifierChain()
+    if (tok.kind !== 'ident') return this.fail()
+    const upper = tok.value.toUpperCase()
+    const next = this.peek()
+    if (upper === 'NULL' && !this.isOp('(', next)) {
+      this.i++
+      return { k: 'lit', v: null, raw: 'NULL' }
+    }
+    if ((upper === 'TRUE' || upper === 'FALSE') && !this.isOp('(', next)) {
+      this.i++
+      return { k: 'lit', v: upper === 'TRUE', raw: upper.toLowerCase() }
+    }
+    if ((upper === 'INF' || upper === 'NAN' || upper === 'INFINITY') && !this.isOp('(', next) && !this.isOp('.', next)) {
+      this.i++
+      return { k: 'lit', v: upper === 'NAN' ? Number.NaN : Number.POSITIVE_INFINITY, raw: tok.value.toLowerCase(), float: true } as Expr
+    }
+    if (upper === 'CASE') return this.caseExpr()
+    if (upper === 'INTERVAL' && !this.isOp('(', next)) {
+      this.i++
+      const v = this.unaryForInterval()
+      if (v.k === 'lit' && typeof v.v === 'string') {
+        const m = /^\s*(-?\d+)\s+([A-Za-z]+)\s*$/.exec(v.v)
+        if (m) return { k: 'fn', name: `toInterval${INTERVAL_UNITS[(m[2] as string).toUpperCase()] ?? 'Second'}`, args: [{ k: 'lit', v: Number(m[1]), raw: m[1] }] }
+      }
+      const unitTok = this.ident().toUpperCase()
+      const unit = INTERVAL_UNITS[unitTok]
+      if (!unit) this.fail()
+      return { k: 'fn', name: `toInterval${unit}`, args: [v] }
+    }
+    if ((upper === 'DATE' || upper === 'TIMESTAMP') && next.kind === 'string') {
+      this.i += 2
+      return { k: 'fn', name: upper === 'DATE' ? 'toDate' : 'toDateTime', args: [{ k: 'lit', v: next.value }] }
+    }
+    if (this.isOp('(', next)) return this.functionCall()
+    return this.identifierChain()
+  }
+
+  private unaryForInterval(): Expr {
+    if (this.acceptOp('-')) {
+      const e = this.postfix()
+      return e.k === 'lit' && typeof e.v === 'number' ? { k: 'lit', v: -e.v, raw: `-${e.raw}` } : { k: 'fn', name: 'negate', args: [e], op: true }
+    }
+    return this.postfix()
+  }
+
+  private starModifiers(e: Expr & { k: 'star' | 'columns' }): Expr {
+    if (this.acceptKw('EXCEPT')) {
+      const paren = this.acceptOp('(')
+      const names: string[] = []
+      do names.push(this.cur.kind === 'string' ? (this.i++, (this.t[this.i - 1] as Token).value) : this.ident())
+      while (this.acceptOp(','))
+      if (paren) this.expectOp(')')
+      e.except = names
+    }
+    return e
+  }
+
+  private identifierChain(): Expr {
+    const parts = [this.ident()]
+    while (this.isOp('.') && (this.peek().kind === 'ident' || this.peek().kind === 'qident' || this.isOp('*', this.peek()))) {
+      this.i++
+      if (this.acceptOp('*')) return this.starModifiers({ k: 'star', qual: parts })
+      parts.push(this.ident())
+    }
+    return { k: 'id', parts }
+  }
+
+  private caseExpr(): Expr {
+    this.i++
+    let base: Expr | undefined
+    if (!this.isKw('WHEN')) base = this.expr()
+    const whens: [Expr, Expr][] = []
+    while (this.acceptKw('WHEN')) {
+      const w = this.expr()
+      this.expectKw('THEN')
+      whens.push([w, this.expr()])
+    }
+    let els: Expr | undefined
+    if (this.acceptKw('ELSE')) els = this.expr()
+    this.expectKw('END')
+    return { k: 'case', base, whens, else: els }
+  }
+
+  private functionCall(): Expr {
+    const name = this.ident()
+    const upper = name.toUpperCase()
+    this.expectOp('(')
+    if (upper === 'CAST') {
+      const e = this.expr()
+      if (this.acceptKw('AS')) {
+        const type = this.typeText()
+        this.expectOp(')')
+        return { k: 'cast', e, type }
+      }
+      this.expectOp(',')
+      const t = this.expr()
+      this.expectOp(')')
+      return { k: 'cast', e, type: String((t as { v: unknown }).v) }
+    }
+    if (upper === 'EXTRACT' && this.cur.kind === 'ident' && INTERVAL_UNITS[this.cur.value.toUpperCase()] && this.isKw('FROM', this.peek())) {
+      const unit = INTERVAL_UNITS[this.ident().toUpperCase()] as string
+      this.expectKw('FROM')
+      const e = this.expr()
+      this.expectOp(')')
+      const fn: Record<string, string> = { Second: 'toSecond', Minute: 'toMinute', Hour: 'toHour', Day: 'toDayOfMonth', Month: 'toMonth', Year: 'toYear', Week: 'toISOWeek', Quarter: 'toQuarter' }
+      return { k: 'fn', name: fn[unit] ?? 'toSecond', args: [e] }
+    }
+    if (upper === 'COLUMNS') {
+      const re = this.cur.value
+      this.i++
+      this.expectOp(')')
+      return this.starModifiers({ k: 'columns', re })
+    }
+    if ((upper === 'TRIM') && (this.isKw('BOTH') || this.isKw('LEADING') || this.isKw('TRAILING'))) {
+      const mode = this.ident().toUpperCase()
+      const chars = this.expr()
+      this.expectKw('FROM')
+      const e = this.expr()
+      this.expectOp(')')
+      return { k: 'fn', name: mode === 'BOTH' ? 'trimBoth' : mode === 'LEADING' ? 'trimLeft' : 'trimRight', args: [e, chars] }
+    }
+    const fn: Expr & { k: 'fn' } = { k: 'fn', name, args: [] }
+    if (this.acceptKw('DISTINCT')) fn.distinct = true
+    else if (this.isKw('ALL') && !this.isOp(')', this.peek()) && !this.isOp(',', this.peek())) this.i++
+    if (!this.isOp(')')) {
+      do {
+        if (this.isOp('*') && (this.isOp(')', this.peek()) || this.isOp(',', this.peek()))) {
+          this.i++
+          continue
+        }
+        const bare = this.isKw('SELECT') || this.isKw('WITH')
+        fn.args.push(bare ? { k: 'subq' as const, q: this.union() } : this.aliased(this.expr()))
+      } while (this.acceptOp(','))
+    }
+    this.expectOp(')')
+    // Parametric aggregate: quantile(0.9)(x)
+    if (this.isOp('(')) {
+      this.i++
+      fn.params = fn.args
+      fn.args = []
+      if (this.acceptKw('DISTINCT')) fn.distinct = true
+      if (!this.isOp(')')) {
+        do fn.args.push(this.expr())
+        while (this.acceptOp(','))
+      }
+      this.expectOp(')')
+    }
+    if (this.acceptKw('RESPECT', 'NULLS') || this.acceptKw('IGNORE', 'NULLS')) {
+      // accepted, no effect
+    }
+    if (this.acceptKw('FILTER')) {
+      this.expectOp('(')
+      this.expectKw('WHERE')
+      const cond = this.expr()
+      this.expectOp(')')
+      fn.name = `${fn.name}If`
+      fn.args.push(cond)
+    }
+    if (this.acceptKw('OVER')) fn.over = this.windowSpec()
+    return fn
+  }
+}
+
+export function parse(sql: string): Statement {
+  return new Parser(sql).statement()
+}
+
+export type { Query, Select }

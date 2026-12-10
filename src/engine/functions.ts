@@ -1,0 +1,937 @@
+/**
+ * Scalar functions: return-type rule + implementation for each function the
+ * dashboard corpus uses (and a few common neighbours). NULL handling and
+ * LowCardinality wrapping follow ClickHouse's default implementation unless a
+ * function opts out.
+ */
+
+import { CHError } from '../errors'
+import {
+  bare, type CHType, decimalScale, inner, INT_BITS, intType, isArray, isDate, isDateTime, isDateTime64, isDecimal, isFloat, isInt,
+  isMap, isNothing, isStringType, isTimeLike, isTuple, isUnsigned, makeNullable, stripLC, stripNullable, supertype, T, tupleElements,
+  typeTimezone, typeToString, enumValues,
+} from '../types'
+import { floatText, valueText } from './text'
+import { civil, compareValues, DAY, formatDate, parseDate, parseDateTime, toEpochSeconds, toNumber, truthy, tzOffset } from './values'
+
+export interface Arg {
+  type: CHType
+  konst: boolean
+  value?: unknown
+}
+
+export interface Env {
+  tz: string
+  /** Query start, epoch seconds. */
+  now: number
+  hostName: string
+  version: string
+  uptime: number
+  errorName: (code: number) => string
+  zkSessionUptime: number
+}
+
+export interface ScalarDef {
+  ret: (a: Arg[]) => CHType
+  run: (v: unknown[], a: Arg[], ret: CHType, env: Env) => unknown
+  /** 'skip': the function handles NULL arguments itself. */
+  nulls?: 'skip'
+  /** Result is LowCardinality when every non-constant argument is. */
+  lc?: boolean
+  args?: [number, number]
+}
+
+const S = T('String')
+const U8 = T('UInt8')
+const U32 = T('UInt32')
+const U64 = T('UInt64')
+const I64 = T('Int64')
+const F64 = T('Float64')
+
+const illegal = (fn: string, t: CHType, n = 1) =>
+  new CHError(43, `Illegal type ${typeToString(t)} of argument #${n} of function ${fn}`)
+
+const fixed = (t: CHType): ScalarDef['ret'] => () => t
+
+function bits(t: CHType): number {
+  const b = bare(t)
+  if (b.base === 'Bool') return 8
+  if (isFloat(b)) return b.base === 'Float32' ? 32 : 64
+  return INT_BITS[b.base] ?? 64
+}
+
+/** ClickHouse arithmetic result types. */
+export function arithmeticType(op: string, a: CHType, b: CHType): CHType {
+  const x = bare(a)
+  const y = bare(b)
+  const isIv = (t: CHType) => t.base.startsWith('Interval')
+  if (op === 'plus' || op === 'minus') {
+    if (isTimeLike(x) && (isIv(y) || isInt(y))) {
+      if (isDate(x) && isIv(y) && !/Day|Week|Month|Quarter|Year/.test(y.base)) return T('DateTime')
+      return x
+    }
+    if (op === 'plus' && isTimeLike(y) && (isIv(x) || isInt(x))) return y
+    if (op === 'minus' && isTimeLike(x) && isTimeLike(y)) return isDate(x) && isDate(y) ? T('Int32') : T('Int32')
+    if (isIv(x) && isIv(y) && x.base === y.base) return x
+  }
+  if (op === 'multiply' && (isIv(x) || isIv(y))) return isIv(x) ? x : y
+  if (isDecimal(x) || isDecimal(y)) {
+    if (op === 'divide' && (isFloat(x) || isFloat(y))) return F64
+    const sx = isDecimal(x) ? decimalScale(x) : 0
+    const sy = isDecimal(y) ? decimalScale(y) : 0
+    if (isFloat(x) || isFloat(y)) return F64
+    const scale = op === 'multiply' ? sx + sy : op === 'divide' ? sx : Math.max(sx, sy)
+    const prec = [x, y].some((t) => /128|256|Decimal\(3[89]/.test(typeToString(t))) ? 38 : 18
+    return T(`Decimal(${prec}, ${scale})`)
+  }
+  const num = (t: CHType) => isInt(t) || isFloat(t) || t.base === 'Bool'
+  if (!num(x)) throw illegal(op, a, 1)
+  if (!num(y)) throw illegal(op, b, 2)
+  const anyFloat = isFloat(x) || isFloat(y)
+  const signedX = !isUnsigned(x) && x.base !== 'Bool'
+  const signedY = !isUnsigned(y) && y.base !== 'Bool'
+  const size = Math.max(bits(x), bits(y))
+  const next = (n: number) => (n >= 64 ? n : n * 2)
+  switch (op) {
+    case 'divide':
+      return F64
+    case 'intDiv':
+      if (anyFloat) return intType(signedX || signedY, 64)
+      return intType(signedX || signedY, bits(x))
+    case 'modulo':
+      if (anyFloat) return F64
+      return intType(signedX, Math.min(bits(x), bits(y)) === bits(y) ? bits(y) : bits(y))
+    case 'minus':
+      if (anyFloat) return T(size >= 64 || !(isFloat(x) && isFloat(y)) ? 'Float64' : 'Float64')
+      return intType(true, next(size))
+    default:
+      if (anyFloat) return F64
+      return intType(signedX || signedY, next(size))
+  }
+}
+
+function intervalSeconds(t: CHType): number {
+  const m: Record<string, number> = {
+    IntervalNanosecond: 1e-9, IntervalMicrosecond: 1e-6, IntervalMillisecond: 1e-3, IntervalSecond: 1, IntervalMinute: 60,
+    IntervalHour: 3600, IntervalDay: DAY, IntervalWeek: 7 * DAY,
+  }
+  return m[bare(t).base] ?? 0
+}
+
+function addInterval(v: number, vt: CHType, n: number, it: CHType, sign: number, rt: CHType, tz: string): number {
+  const unit = bare(it).base
+  const isDays = isDate(vt)
+  if (unit === 'IntervalMonth' || unit === 'IntervalQuarter' || unit === 'IntervalYear') {
+    const months = n * sign * (unit === 'IntervalYear' ? 12 : unit === 'IntervalQuarter' ? 3 : 1)
+    const secs = isDays ? v * DAY : v
+    const c = civil(secs, isDays ? 'UTC' : tz)
+    const d = new Date(Date.UTC(c.y, c.m - 1 + months, 1))
+    const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate()
+    const out = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), Math.min(c.d, lastDay), c.h, c.mi, c.s) / 1000
+    return isDays && isDate(rt) ? Math.floor(out / DAY) : out - (isDays ? 0 : tzOffset(out, tz))
+  }
+  if (isDays && isDate(rt)) return v + (n * sign * intervalSeconds(it)) / DAY
+  const base = isDays ? v * DAY : v
+  return base + n * sign * intervalSeconds(it)
+}
+
+function arith(op: string): ScalarDef {
+  return {
+    ret: (a) => arithmeticType(op, a[0]?.type as CHType, a[1]?.type as CHType),
+    run: (v, a, ret, env) => {
+      const [x, y] = v as [unknown, unknown]
+      const xt = bare((a[0] as Arg).type)
+      const yt = bare((a[1] as Arg).type)
+      if (op === 'plus' || op === 'minus') {
+        if (isTimeLike(xt) && yt.base.startsWith('Interval')) return addInterval(Number(x), xt, toNumber(y), yt, op === 'plus' ? 1 : -1, ret, env.tz)
+        if (isTimeLike(yt) && xt.base.startsWith('Interval')) return addInterval(Number(y), yt, toNumber(x), xt, 1, ret, env.tz)
+        if (isTimeLike(xt) && isInt(yt)) return Number(x) + (op === 'plus' ? 1 : -1) * toNumber(y)
+        if (op === 'minus' && isTimeLike(xt) && isTimeLike(yt)) return toNumber(x) - toNumber(y)
+      }
+      const p = toNumber(x)
+      const q = toNumber(y)
+      let r: number
+      switch (op) {
+        case 'plus': r = p + q; break
+        case 'minus': r = p - q; break
+        case 'multiply': r = p * q; break
+        case 'divide': return p / q
+        case 'intDiv':
+          if (q === 0) throw new CHError(153, 'Division by zero')
+          return Math.trunc(p / q)
+        case 'modulo':
+          if (q === 0 && !isFloat(ret)) throw new CHError(153, 'Division by zero')
+          return p % q
+        default: r = Number.NaN
+      }
+      if (isInt(ret)) return wrapInt(r, ret)
+      return r
+    },
+  }
+}
+
+/** Integer overflow wraps like ClickHouse for sizes up to 32 bits. */
+function wrapInt(r: number, t: CHType): number {
+  const b = INT_BITS[bare(t).base] ?? 64
+  if (b >= 64) return Math.trunc(r)
+  const m = 2 ** b
+  let x = ((Math.trunc(r) % m) + m) % m
+  if (!isUnsigned(t) && x >= m / 2) x -= m
+  return x
+}
+
+function comparable(a: unknown, at: CHType, b: unknown, bt: CHType, tz: string): [unknown, unknown] {
+  // Strings compared to dates are parsed as dates.
+  if (isTimeLike(at) && typeof b === 'string') return [toEpochSeconds(a, at, tz), toEpochSeconds(b, isDate(at) ? T('DateTime') : at, tz) ]
+  if (isTimeLike(bt) && typeof a === 'string') return [toEpochSeconds(a, isDate(bt) ? T('DateTime') : bt, tz), toEpochSeconds(b, bt, tz)]
+  if (isTimeLike(at) && isTimeLike(bt) && (isDate(at) !== isDate(bt))) return [toEpochSeconds(a, at, tz), toEpochSeconds(b, bt, tz)]
+  if (typeof a === 'boolean') a = a ? 1 : 0
+  if (typeof b === 'boolean') b = b ? 1 : 0
+  if (typeof a === 'string' && typeof b === 'number') return [Number(a), b]
+  if (typeof a === 'number' && typeof b === 'string') return [a, Number(b)]
+  return [a, b]
+}
+
+function cmp(pred: (c: number) => boolean): ScalarDef {
+  return {
+    ret: fixed(U8),
+    run: (v, a, _r, env) => {
+      const [x, y] = comparable(v[0], (a[0] as Arg).type, v[1], (a[1] as Arg).type, env.tz)
+      if (typeof x === 'number' && typeof y === 'number' && (Number.isNaN(x) || Number.isNaN(y))) return pred(Number.NaN) ? 1 : 0
+      return pred(compareValues(x, y)) ? 1 : 0
+    },
+  }
+}
+
+const str = (v: unknown) => (v === null || v === undefined ? '' : String(v))
+
+function likeToRegex(pattern: string, flags = ''): RegExp {
+  let re = ''
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i] as string
+    if (c === '\\' && i + 1 < pattern.length) {
+      re += (pattern[++i] as string).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+    } else if (c === '%') re += '[\\s\\S]*'
+    else if (c === '_') re += '[\\s\\S]'
+    else re += c.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+  }
+  return new RegExp(`^${re}$`, flags)
+}
+
+const reCache = new Map<string, RegExp>()
+/** RE2 pattern → JS RegExp (handles the inline flags RE2 allows). */
+export function re2(pattern: string, global = false): RegExp {
+  const key = `${global}:${pattern}`
+  let r = reCache.get(key)
+  if (!r) {
+    let flags = global ? 'gu' : 'u'
+    let p = pattern
+    const m = /^\(\?([imsU]+)\)/.exec(p)
+    if (m) {
+      p = p.slice(m[0].length)
+      if ((m[1] as string).includes('i')) flags += 'i'
+      if ((m[1] as string).includes('s')) flags += 's'
+      if ((m[1] as string).includes('m')) flags += 'm'
+    }
+    p = p.replace(/\\x([0-9a-fA-F]{2})/g, '\\x$1').replace(/\\z/g, '$').replace(/\\A/g, '^').replace(/\(\?P</g, '(?<')
+    try {
+      r = new RegExp(p, flags)
+    } catch {
+      try {
+        r = new RegExp(p, flags.replace('u', ''))
+      } catch (e) {
+        throw new CHError(427, `OptimizedRegularExpression: cannot compile re2: ${pattern}, error: ${(e as Error).message}`)
+      }
+    }
+    reCache.set(key, r)
+  }
+  r.lastIndex = 0
+  return r
+}
+
+/** RE2 replacement string (\\0..\\9) → JS function. */
+function re2Replace(re: RegExp, s: string, repl: string, all: boolean): string {
+  const fn = (...m: unknown[]) => repl.replace(/\\(\d)/g, (_x, d: string) => str(m[Number(d)]))
+  if (all) return s.replace(re, fn as never)
+  const one = new RegExp(re.source, re.flags.replace('g', ''))
+  return s.replace(one, fn as never)
+}
+
+const SIZE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB', 'ZiB', 'YiB']
+export function formatReadableSize(x: number): string {
+  if (!Number.isFinite(x)) return floatText(x)
+  let i = 0
+  let v = x
+  while (Math.abs(v) >= 1024 && i < SIZE_UNITS.length - 1) {
+    v /= 1024
+    i++
+  }
+  return `${roundHalf(v, 2)} ${SIZE_UNITS[i]}`
+}
+
+function roundHalf(v: number, digits: number): string {
+  // ClickHouse prints with fixed precision then drops trailing zeros.
+  const s = v.toFixed(digits)
+  return s.includes('.') ? s.replace(/\.?0+$/, '') : s
+}
+
+const QTY_UNITS = ['', ' thousand', ' million', ' billion', ' trillion', ' quadrillion']
+export function formatReadableQuantity(x: number): string {
+  if (!Number.isFinite(x)) return floatText(x)
+  let i = 0
+  let v = x
+  while (Math.abs(v) >= 1000 && i < QTY_UNITS.length - 1) {
+    v /= 1000
+    i++
+  }
+  return `${roundHalf(v, 2)}${QTY_UNITS[i]}`
+}
+
+const DELTA_UNITS: [string, number][] = [
+  ['years', 365 * DAY], ['months', 30.5 * DAY], ['days', DAY], ['hours', 3600], ['minutes', 60], ['seconds', 1],
+  ['milliseconds', 1e-3], ['microseconds', 1e-6], ['nanoseconds', 1e-9],
+]
+export function formatReadableTimeDelta(x: number, maxUnit = 'years', minUnit = 'seconds'): string {
+  if (!Number.isFinite(x)) return floatText(x)
+  const neg = x < 0
+  let rest = Math.abs(x)
+  const start = DELTA_UNITS.findIndex(([u]) => u === maxUnit)
+  const end = DELTA_UNITS.findIndex(([u]) => u === minUnit)
+  const parts: string[] = []
+  for (let i = Math.max(start, 0); i <= (end < 0 ? 5 : end); i++) {
+    const [unit, size] = DELTA_UNITS[i] as [string, number]
+    const last = i === (end < 0 ? 5 : end)
+    const n = last ? Math.floor(rest / size + 1e-9) : Math.floor(rest / size + 1e-9)
+    rest -= n * size
+    if (n === 0) continue
+    const name = n === 1 ? unit.slice(0, -1) : unit
+    parts.push(`${n} ${name}`)
+  }
+  if (!parts.length) return `0 ${minUnit}`
+  const text = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}` : (parts[0] as string)
+  return neg ? `-${text}` : text
+}
+
+function startOf(seconds: number): ScalarDef {
+  return {
+    ret: (a) => {
+      const t = bare((a[0] as Arg).type)
+      if (!isTimeLike(t)) throw illegal('toStartOf', t)
+      const tz = typeTimezone(t)
+      return T(tz ? `DateTime('${tz}')` : 'DateTime')
+    },
+    run: (v, a, _r, env) => {
+      const t = (a[0] as Arg).type
+      const tz = typeTimezone(t) ?? env.tz
+      const secs = Math.floor(toEpochSeconds(v[0], t, tz))
+      const off = tzOffset(secs, tz)
+      return Math.floor((secs + off) / seconds) * seconds - off
+    },
+  }
+}
+
+function toInt(name: string, mode: 'throw' | 'zero' | 'null'): ScalarDef {
+  const t = T(name)
+  return {
+    ret: () => (mode === 'null' ? makeNullable(t) : t),
+    run: (v, a) => {
+      const x = v[0]
+      const at = bare((a[0] as Arg).type)
+      let n: number
+      if (typeof x === 'string' && at.base.startsWith('Enum')) n = enumValues(at).get(x) ?? 0
+      else if (typeof x === 'string') {
+        const s = x.trim()
+        n = /^[+-]?\d+$/.test(s) ? Number(s) : Number.NaN
+        if (Number.isNaN(n)) {
+          if (mode === 'zero') return 0
+          if (mode === 'null') return null
+          throw new CHError(6, `Cannot parse string '${x}' as ${name}`)
+        }
+      } else if (isDate(at)) n = Number(x)
+      else n = toNumber(x)
+      if (!Number.isFinite(n)) return 0
+      return wrapInt(Math.trunc(n), t)
+    },
+  }
+}
+
+function lcString(fn: (v: unknown[], a: Arg[], env: Env) => unknown): ScalarDef {
+  return { ret: fixed(S), run: (v, a, _r, env) => fn(v, a, env), lc: true }
+}
+
+function jsonPath(json: unknown, keys: unknown[]): unknown {
+  let cur: unknown
+  try {
+    cur = JSON.parse(str(json))
+  } catch {
+    return undefined
+  }
+  for (const k of keys) {
+    if (cur === null || typeof cur !== 'object') return undefined
+    if (typeof k === 'number') cur = Array.isArray(cur) ? cur[k > 0 ? k - 1 : cur.length + k] : Object.values(cur)[k - 1]
+    else cur = (cur as Record<string, unknown>)[String(k)]
+  }
+  return cur
+}
+
+function formatPattern(pattern: string, args: string[]): string {
+  let auto = 0
+  return pattern.replace(/\{(\d*)\}|\{\{|\}\}/g, (m, d: string | undefined) => {
+    if (m === '{{') return '{'
+    if (m === '}}') return '}'
+    return args[d ? Number(d) : auto++] ?? ''
+  })
+}
+
+function sqlLiteralText(v: unknown, t: CHType, tz: string): string {
+  return valueText(v, t, tz, false)
+}
+
+export const FUNCTIONS: Record<string, ScalarDef> = {
+  plus: arith('plus'),
+  minus: arith('minus'),
+  multiply: arith('multiply'),
+  divide: arith('divide'),
+  intDiv: arith('intDiv'),
+  modulo: arith('modulo'),
+  negate: {
+    ret: (a) => {
+      const t = bare((a[0] as Arg).type)
+      if (isFloat(t) || isDecimal(t)) return t
+      if (t.base.startsWith('Interval')) return t
+      return intType(true, isUnsigned(t) ? Math.min(bits(t) * 2, 64) : bits(t))
+    },
+    run: (v) => -toNumber(v[0]),
+  },
+  abs: {
+    ret: (a) => {
+      const t = bare((a[0] as Arg).type)
+      return isInt(t) ? intType(false, bits(t)) : t
+    },
+    run: (v) => Math.abs(toNumber(v[0])),
+  },
+  equals: cmp((c) => c === 0),
+  notEquals: cmp((c) => c !== 0 || Number.isNaN(c)),
+  less: cmp((c) => c < 0),
+  greater: cmp((c) => c > 0),
+  lessOrEquals: cmp((c) => c <= 0),
+  greaterOrEquals: cmp((c) => c >= 0),
+  not: { ret: fixed(U8), run: (v) => (truthy(v[0]) ? 0 : 1) },
+  like: { ret: fixed(U8), run: (v) => (likeToRegex(str(v[1]), 's').test(str(v[0])) ? 1 : 0) },
+  notLike: { ret: fixed(U8), run: (v) => (likeToRegex(str(v[1]), 's').test(str(v[0])) ? 0 : 1) },
+  ilike: { ret: fixed(U8), run: (v) => (likeToRegex(str(v[1]), 'is').test(str(v[0])) ? 1 : 0) },
+  notILike: { ret: fixed(U8), run: (v) => (likeToRegex(str(v[1]), 'is').test(str(v[0])) ? 0 : 1) },
+  match: { ret: fixed(U8), run: (v) => (re2(str(v[1])).test(str(v[0])) ? 1 : 0) },
+  isNull: { ret: fixed(U8), run: (v) => (v[0] === null ? 1 : 0), nulls: 'skip' },
+  isNotNull: { ret: fixed(U8), run: (v) => (v[0] === null ? 0 : 1), nulls: 'skip' },
+  isFinite: { ret: fixed(U8), run: (v) => (Number.isFinite(toNumber(v[0])) ? 1 : 0) },
+  isNaN: { ret: fixed(U8), run: (v) => (Number.isNaN(toNumber(v[0])) ? 1 : 0) },
+  ifNotFinite: {
+    ret: (a) => supertype([(a[0] as Arg).type, (a[1] as Arg).type]) ?? F64,
+    run: (v) => (Number.isFinite(toNumber(v[0])) ? v[0] : v[1]),
+  },
+  nullIf: {
+    ret: (a) => makeNullable((a[0] as Arg).type),
+    run: (v, a, _r, env) => {
+      if (v[0] === null) return null
+      const [x, y] = comparable(v[0], (a[0] as Arg).type, v[1], (a[1] as Arg).type, env.tz)
+      return v[1] !== null && compareValues(x, y) === 0 ? null : v[0]
+    },
+    nulls: 'skip',
+  },
+  ifNull: {
+    ret: (a) => {
+      const x = (a[0] as Arg).type
+      const y = (a[1] as Arg).type
+      if (bare(x).base === 'Nothing') return y
+      return supertype([stripNullable(x), y]) ?? stripNullable(x)
+    },
+    run: (v) => (v[0] === null ? v[1] : v[0]),
+    nulls: 'skip',
+  },
+  coalesce: {
+    ret: (a) => {
+      const types = a.map((x) => x.type).filter((t) => bare(t).base !== 'Nothing')
+      if (!types.length) return makeNullable(T('Nothing'))
+      const allNullable = types.every((t) => bare(t) !== t && (t.base === 'Nullable' || (t.base === 'LowCardinality' && inner(t).base === 'Nullable')))
+      const st = supertype(types.map(stripNullable)) ?? stripNullable(types[0] as CHType)
+      return allNullable ? makeNullable(st) : st
+    },
+    run: (v) => v.find((x) => x !== null) ?? null,
+    nulls: 'skip',
+  },
+  assumeNotNull: { ret: (a) => stripNullable((a[0] as Arg).type), run: (v, a) => v[0] ?? null, nulls: 'skip' },
+  toNullable: { ret: (a) => makeNullable((a[0] as Arg).type), run: (v) => v[0], nulls: 'skip' },
+  least: {
+    ret: (a) => supertype(a.map((x) => x.type)) ?? (a[0] as Arg).type,
+    run: (v) => v.reduce((m, x) => (compareValues(x, m) < 0 ? x : m)),
+  },
+  greatest: {
+    ret: (a) => supertype(a.map((x) => x.type)) ?? (a[0] as Arg).type,
+    run: (v) => v.reduce((m, x) => (compareValues(x, m) > 0 ? x : m)),
+  },
+  round: {
+    ret: (a) => bare((a[0] as Arg).type),
+    run: (v, a) => {
+      const x = toNumber(v[0])
+      const d = v.length > 1 ? toNumber(v[1]) : 0
+      const t = bare((a[0] as Arg).type)
+      if (isInt(t) && d >= 0) return v[0]
+      const f = 10 ** d
+      // Banker's rounding for floats, as ClickHouse does.
+      const y = x * f
+      const r = Math.round(y)
+      const out = Math.abs(y % 1) === 0.5 ? (r % 2 === 0 ? r : r - 1) / f : r / f
+      return t.base === 'Float32' ? Math.fround(out) : out
+    },
+  },
+  floor: { ret: (a) => bare((a[0] as Arg).type), run: (v) => { const f = 10 ** toNumber(v[1] ?? 0); return Math.floor(toNumber(v[0]) * f) / f } },
+  ceil: { ret: (a) => bare((a[0] as Arg).type), run: (v) => { const f = 10 ** toNumber(v[1] ?? 0); return Math.ceil(toNumber(v[0]) * f) / f } },
+  log10: { ret: fixed(F64), run: (v) => Math.log10(toNumber(v[0])) },
+  log: { ret: fixed(F64), run: (v) => Math.log(toNumber(v[0])) },
+  sqrt: { ret: fixed(F64), run: (v) => Math.sqrt(toNumber(v[0])) },
+  exp: { ret: fixed(F64), run: (v) => Math.exp(toNumber(v[0])) },
+  pow: { ret: fixed(F64), run: (v) => toNumber(v[0]) ** toNumber(v[1]) },
+  toString: {
+    ret: () => S,
+    run: (v: unknown[], a: Arg[], _r: CHType, env: Env) => valueText(v[0], (a[0] as Arg).type, typeTimezone((a[0] as Arg).type) ?? str(v[1] ?? '') ?? env.tz),
+    lc: true,
+  },
+  toFloat64: { ret: fixed(F64), run: (v) => (typeof v[0] === 'string' ? Number(v[0]) : toNumber(v[0])) },
+  toFloat32: { ret: fixed(T('Float32')), run: (v) => Math.fround(toNumber(v[0])) },
+  toFloat64OrZero: { ret: fixed(F64), run: (v) => { const n = Number(v[0]); return Number.isNaN(n) ? 0 : n } },
+  toFloat64OrNull: { ret: fixed(makeNullable(F64)), run: (v) => { const n = Number(v[0]); return Number.isNaN(n) || str(v[0]).trim() === '' ? null : n } },
+  toDecimal64: {
+    ret: (a) => T(`Decimal(18, ${Number((a[1] as Arg).value ?? 0)})`),
+    run: (v) => { const f = 10 ** toNumber(v[1]); return Math.trunc(toNumber(v[0]) * f) / f },
+  },
+  toBool: { ret: fixed(T('Bool')), run: (v) => truthy(v[0]) },
+  toDate: {
+    ret: fixed(T('Date')),
+    run: (v, a, _r, env) => {
+      const t = bare((a[0] as Arg).type)
+      if (isDate(t)) return v[0]
+      if (typeof v[0] === 'string') return parseDate(v[0]) ?? 0
+      if (isDateTime(t) || isDateTime64(t)) {
+        const tz = typeTimezone(t) ?? env.tz
+        const s = toNumber(v[0])
+        return Math.floor((s + tzOffset(s, tz)) / DAY)
+      }
+      const n = toNumber(v[0])
+      return n < 65536 ? n : Math.floor(n / DAY)
+    },
+  },
+  toDateTime: {
+    ret: (a) => (a[1]?.value ? T(`DateTime('${a[1].value}')`) : T('DateTime')),
+    run: (v, a, _r, env) => {
+      const t = bare((a[0] as Arg).type)
+      const tz = v[1] ? str(v[1]) : env.tz
+      if (typeof v[0] === 'string') return parseDateTime(v[0], tz) ?? 0
+      if (isDate(t)) return toEpochSeconds(v[0], t, tz)
+      return Math.floor(toNumber(v[0]))
+    },
+  },
+  toDateTime64: {
+    ret: (a) => T(a[2]?.value ? `DateTime64(${a[1]?.value}, '${a[2].value}')` : `DateTime64(${a[1]?.value ?? 3})`),
+    run: (v, a, _r, env) => (typeof v[0] === 'string' ? parseDateTime(v[0], v[2] ? str(v[2]) : env.tz) ?? 0 : toEpochSeconds(v[0], (a[0] as Arg).type, env.tz)),
+  },
+  toUnixTimestamp: { ret: fixed(U32), run: (v, a, _r, env) => Math.floor(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz)) },
+  toHour: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), typeTimezone((a[0] as Arg).type) ?? env.tz).h },
+  toMinute: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), typeTimezone((a[0] as Arg).type) ?? env.tz).mi },
+  toSecond: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz).s },
+  toDayOfWeek: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), isDate((a[0] as Arg).type) ? 'UTC' : env.tz).dow },
+  toDayOfMonth: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz).d },
+  toMonth: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz).m },
+  toYear: { ret: fixed(T('UInt16')), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz).y },
+  toYYYYMM: { ret: fixed(U32), run: (v, a, _r, env) => { const c = civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz); return c.y * 100 + c.m } },
+  toStartOfMinute: startOf(60),
+  toStartOfFiveMinutes: startOf(300),
+  toStartOfFiveMinute: startOf(300),
+  toStartOfTenMinutes: startOf(600),
+  toStartOfFifteenMinutes: startOf(900),
+  toStartOfHour: startOf(3600),
+  toStartOfDay: startOf(DAY),
+  toStartOfInterval: {
+    ret: (a) => (isDate((a[0] as Arg).type) ? T('Date') : bare((a[0] as Arg).type)),
+    run: (v, a, _r, env) => {
+      const step = intervalSeconds((a[1] as Arg).type) * toNumber(v[1])
+      const t = (a[0] as Arg).type
+      if (isDate(t)) return Math.floor(toNumber(v[0]) / (step / DAY)) * (step / DAY)
+      const secs = toEpochSeconds(v[0], t, env.tz)
+      const off = tzOffset(secs, env.tz)
+      return Math.floor((secs + off) / step) * step - off
+    },
+  },
+  toMonday: { ret: fixed(T('Date')), run: (v, a, _r, env) => { const d = FUNCTIONS.toDate?.run(v, a, T('Date'), env) as number; return d - ((d + 3) % 7) } },
+  toStartOfMonth: { ret: fixed(T('Date')), run: (v, a, _r, env) => { const c = civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz); return Date.UTC(c.y, c.m - 1, 1) / 1000 / DAY } },
+  now: {
+    ret: (a) => (a[0]?.value ? T(`DateTime('${a[0].value}')`) : T('DateTime')),
+    run: (_v, _a, _r, env) => Math.floor(env.now),
+  },
+  now64: { ret: (a) => T(`DateTime64(${a[0]?.value ?? 3})`), run: (_v, _a, _r, env) => env.now },
+  today: { ret: fixed(T('Date')), run: (_v, _a, _r, env) => Math.floor((env.now + tzOffset(env.now, env.tz)) / DAY) },
+  yesterday: { ret: fixed(T('Date')), run: (_v, _a, _r, env) => Math.floor((env.now + tzOffset(env.now, env.tz)) / DAY) - 1 },
+  dateDiff: {
+    ret: fixed(I64),
+    run: (v, a, _r, env) => {
+      const unit = str(v[0]).toLowerCase().replace(/s$/, '')
+      const x = toEpochSeconds(v[1], (a[1] as Arg).type, env.tz)
+      const y = toEpochSeconds(v[2], (a[2] as Arg).type, env.tz)
+      const sizes: Record<string, number> = { microsecond: 1e-6, millisecond: 1e-3, second: 1, minute: 60, hour: 3600, day: DAY, week: 7 * DAY }
+      if (unit === 'month' || unit === 'year' || unit === 'quarter') {
+        const cx = civil(x, env.tz)
+        const cy = civil(y, env.tz)
+        const months = (cy.y - cx.y) * 12 + (cy.m - cx.m)
+        return unit === 'month' ? months : unit === 'quarter' ? Math.trunc(months / 3) : cy.y - cx.y
+      }
+      const size = sizes[unit]
+      if (!size) throw new CHError(36, `Function dateDiff does not support '${str(v[0])}' unit`)
+      if (size >= 1) return Math.floor((y + tzOffset(y, env.tz)) / size) - Math.floor((x + tzOffset(x, env.tz)) / size)
+      return Math.round((y - x) / size)
+    },
+  },
+  timezone: { ret: fixed(S), run: (_v, _a, _r, env) => env.tz },
+  timeZone: { ret: fixed(S), run: (_v, _a, _r, env) => env.tz },
+  serverTimezone: { ret: fixed(S), run: () => 'UTC' },
+  version: { ret: fixed(S), run: (_v, _a, _r, env) => env.version },
+  hostName: { ret: fixed(S), run: (_v, _a, _r, env) => env.hostName },
+  hostname: { ret: fixed(S), run: (_v, _a, _r, env) => env.hostName },
+  fqdn: { ret: fixed(S), run: (_v, _a, _r, env) => env.hostName },
+  uptime: { ret: fixed(U32), run: (_v, _a, _r, env) => env.uptime },
+  currentDatabase: { ret: fixed(S), run: () => 'default' },
+  currentUser: { ret: fixed(S), run: () => 'default' },
+  zookeeperSessionUptime: { ret: fixed(U32), run: (_v, _a, _r, env) => env.zkSessionUptime },
+  errorCodeToName: { ret: fixed(T('LowCardinality(String)')), run: (v, _a, _r, env) => env.errorName(toNumber(v[0])) },
+  formatReadableSize: { ret: fixed(S), run: (v) => formatReadableSize(toNumber(v[0])) },
+  formatReadableDecimalSize: { ret: fixed(S), run: (v) => formatReadableSize(toNumber(v[0])) },
+  formatReadableQuantity: { ret: fixed(S), run: (v) => formatReadableQuantity(toNumber(v[0])) },
+  formatReadableTimeDelta: {
+    ret: fixed(S),
+    run: (v) => formatReadableTimeDelta(toNumber(v[0]), v[1] === undefined ? 'years' : str(v[1]), v[2] === undefined ? 'seconds' : str(v[2])),
+  },
+  length: {
+    ret: fixed(U64),
+    run: (v) => (Array.isArray(v[0]) ? v[0].length : v[0] instanceof Map ? v[0].size : new TextEncoder().encode(str(v[0])).length),
+  },
+  lengthUTF8: { ret: fixed(U64), run: (v) => [...str(v[0])].length },
+  empty: { ret: fixed(U8), run: (v) => ((Array.isArray(v[0]) ? v[0].length : str(v[0]).length) === 0 ? 1 : 0) },
+  notEmpty: { ret: fixed(U8), run: (v) => ((Array.isArray(v[0]) ? v[0].length : str(v[0]).length) === 0 ? 0 : 1) },
+  concat: { ret: fixed(S), run: (v, a, _r, env) => v.map((x, i) => (typeof x === 'string' ? x : valueText(x, (a[i] as Arg).type, env.tz))).join(''), lc: true },
+  substring: lcString((v) => {
+    const s = str(v[0])
+    const bytes = new TextEncoder().encode(s)
+    let off = toNumber(v[1])
+    const len = v[2] === undefined ? undefined : toNumber(v[2])
+    off = off > 0 ? off - 1 : off < 0 ? bytes.length + off : 0
+    const end = len === undefined ? bytes.length : off + len
+    return new TextDecoder().decode(bytes.slice(Math.max(off, 0), Math.max(end, 0)))
+  }),
+  substringUTF8: lcString((v) => {
+    const s = [...str(v[0])]
+    const off = toNumber(v[1])
+    const start = off > 0 ? off - 1 : off < 0 ? s.length + off : 0
+    return s.slice(start, v[2] === undefined ? undefined : start + toNumber(v[2])).join('')
+  }),
+  left: lcString((v) => str(v[0]).slice(0, toNumber(v[1]))),
+  right: lcString((v) => str(v[0]).slice(-toNumber(v[1]))),
+  lower: lcString((v) => str(v[0]).toLowerCase()),
+  upper: lcString((v) => str(v[0]).toUpperCase()),
+  lowerUTF8: lcString((v) => str(v[0]).toLowerCase()),
+  upperUTF8: lcString((v) => str(v[0]).toUpperCase()),
+  reverse: lcString((v) => [...str(v[0])].reverse().join('')),
+  trimBoth: lcString((v) => trimChars(str(v[0]), v[1] === undefined ? ' ' : str(v[1]), true, true)),
+  trimLeft: lcString((v) => trimChars(str(v[0]), v[1] === undefined ? ' ' : str(v[1]), true, false)),
+  trimRight: lcString((v) => trimChars(str(v[0]), v[1] === undefined ? ' ' : str(v[1]), false, true)),
+  replaceOne: lcString((v) => (str(v[1]) ? str(v[0]).replace(str(v[1]), () => str(v[2])) : str(v[0]))),
+  replaceAll: lcString((v) => (str(v[1]) ? str(v[0]).split(str(v[1])).join(str(v[2])) : str(v[0]))),
+  replaceRegexpOne: lcString((v) => re2Replace(re2(str(v[1])), str(v[0]), str(v[2]), false)),
+  replaceRegexpAll: lcString((v) => re2Replace(re2(str(v[1]), true), str(v[0]), str(v[2]), true)),
+  position: { ret: fixed(U64), run: (v) => bytePos(str(v[0]), str(v[1]), false) },
+  positionCaseInsensitive: { ret: fixed(U64), run: (v) => bytePos(str(v[0]), str(v[1]), true) },
+  startsWith: { ret: fixed(U8), run: (v) => (str(v[0]).startsWith(str(v[1])) ? 1 : 0) },
+  endsWith: { ret: fixed(U8), run: (v) => (str(v[0]).endsWith(str(v[1])) ? 1 : 0) },
+  extract: {
+    ret: fixed(S),
+    run: (v) => {
+      const m = re2(str(v[1])).exec(str(v[0]))
+      if (!m) return ''
+      return m.length > 1 ? (m[1] ?? '') : m[0]
+    },
+  },
+  extractAll: {
+    ret: fixed(T('Array(String)')),
+    run: (v) => [...str(v[0]).matchAll(re2(str(v[1]), true))].map((m) => (m.length > 1 ? (m[1] ?? '') : m[0])),
+  },
+  extractAllGroups: {
+    ret: fixed(T('Array(Array(String))')),
+    run: (v) => [...str(v[0]).matchAll(re2(str(v[1]), true))].map((m) => m.slice(1).map((x) => x ?? '')),
+  },
+  splitByChar: { ret: fixed(T('Array(String)')), run: (v) => str(v[1]).split(str(v[0])) },
+  splitByString: { ret: fixed(T('Array(String)')), run: (v) => (str(v[0]) ? str(v[1]).split(str(v[0])) : [...str(v[1])]) },
+  arrayStringConcat: {
+    ret: fixed(S),
+    run: (v, a, _r, env) => {
+      const el = inner(bare((a[0] as Arg).type))
+      return (v[0] as unknown[]).map((x) => (typeof x === 'string' ? x : valueText(x, el, env.tz))).join(v[1] === undefined ? '' : str(v[1]))
+    },
+  },
+  format: {
+    ret: fixed(S),
+    run: (v, a, _r, env) => formatPattern(str(v[0]), v.slice(1).map((x, i) => (typeof x === 'string' ? x : valueText(x, (a[i + 1] as Arg).type, env.tz)))),
+  },
+  encodeURLComponent: { ret: fixed(S), run: (v) => encodeURIComponent(str(v[0])) },
+  decodeURLComponent: { ret: fixed(S), run: (v) => decodeURIComponent(str(v[0])) },
+  hex: {
+    ret: fixed(S),
+    run: (v) => (typeof v[0] === 'string' ? [...new TextEncoder().encode(v[0])].map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase() : toNumber(v[0]).toString(16).toUpperCase().padStart(2, '0')),
+  },
+  normalizeQuery: {
+    ret: fixed(S),
+    run: (v) =>
+      str(v[0])
+        .replace(/'(?:[^'\\]|\\.)*'/g, '?')
+        .replace(/\b\d+(\.\d+)?\b/g, '?')
+        .replace(/\(\s*\?(\s*,\s*\?)+\s*\)/g, '(?..)')
+        .replace(/\s+/g, ' ')
+        .trim(),
+  },
+  normalizedQueryHash: { ret: fixed(U64), run: (v) => hash64(str(v[0])) },
+  cityHash64: { ret: fixed(U64), run: (v) => hash64(v.map(String).join('\u0000')) },
+  sipHash64: { ret: fixed(U64), run: (v) => hash64(v.map(String).join('\u0000')) },
+  demangle: { ret: fixed(S), run: (v) => str(v[0]) },
+  addressToSymbol: { ret: fixed(S), run: (v) => `fakehouse::symbol_${toNumber(v[0]).toString(16)}` },
+  addressToLine: { ret: fixed(S), run: (v) => `/src/fakehouse.cpp:${toNumber(v[0]) % 1000}` },
+  bar: {
+    ret: fixed(S),
+    run: (v) => {
+      const [x, lo, hi, w] = v.map(toNumber) as [number, number, number, number]
+      const width = w ?? 80
+      const frac = Math.max(0, Math.min(1, (x - lo) / (hi - lo || 1))) * width
+      const full = Math.floor(frac)
+      const parts = ['', '▏', '▎', '▍', '▌', '▋', '▊', '▉']
+      return '█'.repeat(full) + (parts[Math.floor((frac - full) * 8)] ?? '')
+    },
+  },
+  transform: {
+    ret: (a) => {
+      if (a.length === 4) return supertype([inner(bare((a[2] as Arg).type)), (a[3] as Arg).type]) ?? (a[3] as Arg).type
+      return (a[0] as Arg).type
+    },
+    run: (v) => {
+      const from = v[1] as unknown[]
+      const to = v[2] as unknown[]
+      const i = from.findIndex((x) => compareValues(x, v[0]) === 0)
+      if (i >= 0) return to[i]
+      return v.length === 4 ? v[3] : v[0]
+    },
+  },
+  JSONExtractString: { ret: fixed(S), run: (v) => { const x = jsonPath(v[0], v.slice(1)); return typeof x === 'string' ? x : '' } },
+  JSONExtractRaw: { ret: fixed(S), run: (v) => { const x = jsonPath(v[0], v.slice(1)); return x === undefined ? '' : JSON.stringify(x) } },
+  JSONExtractInt: { ret: fixed(I64), run: (v) => Math.trunc(Number(jsonPath(v[0], v.slice(1)) ?? 0)) || 0 },
+  JSONExtractUInt: { ret: fixed(U64), run: (v) => Math.trunc(Number(jsonPath(v[0], v.slice(1)) ?? 0)) || 0 },
+  JSONExtractFloat: { ret: fixed(F64), run: (v) => Number(jsonPath(v[0], v.slice(1)) ?? 0) || 0 },
+  JSONExtractBool: { ret: fixed(U8), run: (v) => (jsonPath(v[0], v.slice(1)) === true ? 1 : 0) },
+  JSONHas: { ret: fixed(U8), run: (v) => (jsonPath(v[0], v.slice(1)) === undefined ? 0 : 1) },
+  JSONExtractKeysAndValues: {
+    ret: (a) => T(`Array(Tuple(String, ${String(a[a.length - 1]?.value ?? 'String')}))`),
+    run: (v) => {
+      const obj = jsonPath(v[0], v.slice(1, -1))
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return []
+      return Object.entries(obj).map(([k, x]) => [k, typeof x === 'string' ? x : String(x)])
+    },
+  },
+  formatRowNoNewline: {
+    ret: fixed(S),
+    run: (v, a, _r, env) => v.slice(1).map((x, i) => valueText(x, (a[i + 1] as Arg).type, env.tz)).join('\t'),
+  },
+  arrayElement: {
+    ret: (a) => {
+      const t = bare((a[0] as Arg).type)
+      if (isMap(t)) {
+        const vt = inner(t, 1)
+        return vt
+      }
+      if (!isArray(t)) throw illegal('arrayElement', (a[0] as Arg).type)
+      return stripLC(inner(t))
+    },
+    run: (v, a, ret) => {
+      const t = bare((a[0] as Arg).type)
+      if (isMap(t)) {
+        const m = v[0] as Map<unknown, unknown>
+        for (const [k, x] of m) if (compareValues(k, v[1]) === 0) return x
+        return defaultFor(ret)
+      }
+      const arr = v[0] as unknown[]
+      const i = toNumber(v[1])
+      const x = i > 0 ? arr[i - 1] : i < 0 ? arr[arr.length + i] : undefined
+      return x === undefined ? defaultFor(ret) : x
+    },
+  },
+  tupleElement: {
+    ret: (a) => {
+      const t = bare((a[0] as Arg).type)
+      const idx = (a[1] as Arg).value
+      const els = tupleElements(t)
+      const el = typeof idx === 'number' ? els[idx - 1] : els.find((e) => e.name === idx)
+      if (!el) throw new CHError(10, `Tuple doesn't have element ${String(idx)}`)
+      return el.type
+    },
+    run: (v, a) => {
+      const els = tupleElements(bare((a[0] as Arg).type))
+      const idx = v[1]
+      const i = typeof idx === 'number' ? idx - 1 : els.findIndex((e) => e.name === idx)
+      return (v[0] as unknown[])[i]
+    },
+  },
+  has: {
+    ret: fixed(U8),
+    run: (v) => ((v[0] as unknown[]).some((x) => compareValues(x, v[1]) === 0) ? 1 : 0),
+  },
+  hasAny: { ret: fixed(U8), run: (v) => ((v[0] as unknown[]).some((x) => (v[1] as unknown[]).some((y) => compareValues(x, y) === 0)) ? 1 : 0) },
+  indexOf: { ret: fixed(U64), run: (v) => (v[0] as unknown[]).findIndex((x) => compareValues(x, v[1]) === 0) + 1 },
+  arrayFlatten: {
+    ret: (a) => {
+      let t = bare((a[0] as Arg).type)
+      while (isArray(inner(t))) t = inner(t)
+      return t
+    },
+    run: (v) => (v[0] as unknown[]).flat(Number.POSITIVE_INFINITY),
+  },
+  arrayMax: { ret: (a) => inner(bare((a[0] as Arg).type)), run: (v) => (v[0] as unknown[]).reduce((m: unknown, x) => (m === undefined || compareValues(x, m) > 0 ? x : m), undefined) ?? 0 },
+  arrayMin: { ret: (a) => inner(bare((a[0] as Arg).type)), run: (v) => (v[0] as unknown[]).reduce((m: unknown, x) => (m === undefined || compareValues(x, m) < 0 ? x : m), undefined) ?? 0 },
+  arraySum: { ret: (a) => sumType(inner(bare((a[0] as Arg).type))), run: (v) => (v[0] as unknown[]).reduce((s: number, x) => s + toNumber(x), 0) },
+  arraySort: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].sort(compareValues) },
+  arrayReverse: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].reverse() },
+  arrayDistinct: { ret: (a) => bare((a[0] as Arg).type), run: (v) => uniqueValues(v[0] as unknown[]) },
+  arraySlice: { ret: (a) => bare((a[0] as Arg).type), run: (v) => { const arr = v[0] as unknown[]; const o = toNumber(v[1]); const s = o > 0 ? o - 1 : arr.length + o; return arr.slice(s, v[2] === undefined ? undefined : s + toNumber(v[2])) } },
+  arrayConcat: { ret: (a) => bare((a[0] as Arg).type), run: (v) => (v as unknown[][]).flat(1) },
+  arrayZip: {
+    ret: (a) => ({ base: 'Array', args: [{ base: 'Tuple', args: a.map((x) => inner(bare(x.type))) }] }),
+    run: (v) => (v[0] as unknown[]).map((_, i) => (v as unknown[][]).map((arr) => arr[i])),
+  },
+  range: { ret: fixed(T('Array(UInt64)')), run: (v) => { const n = toNumber(v[v.length === 1 ? 0 : 1]); const s = v.length === 1 ? 0 : toNumber(v[0]); return Array.from({ length: Math.max(0, n - s) }, (_, i) => s + i) } },
+  tuple: { ret: (a) => ({ base: 'Tuple', args: a.map((x) => x.type) }), run: (v) => v, nulls: 'skip' },
+  array: { ret: (a) => ({ base: 'Array', args: [supertype(a.map((x) => x.type)) ?? S] }), run: (v) => v, nulls: 'skip' },
+  map: {
+    ret: (a) => ({ base: 'Map', args: [supertype(a.filter((_, i) => i % 2 === 0).map((x) => x.type)) ?? S, supertype(a.filter((_, i) => i % 2 === 1).map((x) => x.type)) ?? S] }),
+    run: (v) => { const m = new Map(); for (let i = 0; i + 1 < v.length; i += 2) m.set(v[i], v[i + 1]); return m },
+  },
+  mapKeys: { ret: (a) => ({ base: 'Array', args: [inner(bare((a[0] as Arg).type), 0)] }), run: (v) => [...(v[0] as Map<unknown, unknown>).keys()] },
+  mapValues: { ret: (a) => ({ base: 'Array', args: [inner(bare((a[0] as Arg).type), 1)] }), run: (v) => [...(v[0] as Map<unknown, unknown>).values()] },
+  toTypeName: { ret: fixed(S), run: (_v, a) => typeToString((a[0] as Arg).type), nulls: 'skip' },
+  toLowCardinality: { ret: (a) => ({ base: 'LowCardinality', args: [(a[0] as Arg).type] }), run: (v) => v[0] },
+  toUUID: { ret: fixed(T('UUID')), run: (v) => str(v[0]) },
+  toIPv4: { ret: fixed(T('IPv4')), run: (v) => str(v[0]) },
+  IPv4NumToString: { ret: fixed(S), run: (v) => { const n = toNumber(v[0]); return [24, 16, 8, 0].map((s) => (n >>> s) & 255).join('.') } },
+  sleep: { ret: fixed(U8), run: () => 0 },
+  throwIf: { ret: fixed(U8), run: (v) => { if (truthy(v[0])) throw new CHError(395, str(v[1] ?? 'Value passed to \'throwIf\' function is non-zero')); return 0 } },
+  ignore: { ret: fixed(U8), run: () => 0, nulls: 'skip' },
+  identity: { ret: (a) => (a[0] as Arg).type, run: (v) => v[0], nulls: 'skip' },
+  materialize: { ret: (a) => (a[0] as Arg).type, run: (v) => v[0], nulls: 'skip' },
+}
+
+// Functions that opt out of ClickHouse's default LowCardinality handling.
+for (const name of ['isNull', 'isNotNull', 'ifNull', 'coalesce', 'assumeNotNull', 'toTypeName', 'toColumnTypeName', 'toLowCardinality', 'nullIf', 'CAST', '_CAST', 'arrayElement', 'tupleElement', 'in', 'notIn', 'has', 'hasAny', 'indexOf']) {
+  const def = FUNCTIONS[name]
+  if (def) def.lc = false
+}
+
+for (const [name, sz] of [['UInt8', 8], ['UInt16', 16], ['UInt32', 32], ['UInt64', 64], ['Int8', 8], ['Int16', 16], ['Int32', 32], ['Int64', 64]] as const) {
+  void sz
+  FUNCTIONS[`to${name}`] = toInt(name, 'throw')
+  FUNCTIONS[`to${name}OrZero`] = toInt(name, 'zero')
+  FUNCTIONS[`to${name}OrNull`] = toInt(name, 'null')
+}
+for (const unit of ['Nanosecond', 'Microsecond', 'Millisecond', 'Second', 'Minute', 'Hour', 'Day', 'Week', 'Month', 'Quarter', 'Year']) {
+  FUNCTIONS[`toInterval${unit}`] = { ret: fixed(T(`Interval${unit}`)), run: (v) => toNumber(v[0]) }
+}
+FUNCTIONS.substr = FUNCTIONS.substring as ScalarDef
+FUNCTIONS.mid = FUNCTIONS.substring as ScalarDef
+FUNCTIONS.lcase = FUNCTIONS.lower as ScalarDef
+FUNCTIONS.ucase = FUNCTIONS.upper as ScalarDef
+FUNCTIONS.replace = FUNCTIONS.replaceAll as ScalarDef
+FUNCTIONS.trim = FUNCTIONS.trimBoth as ScalarDef
+FUNCTIONS.ltrim = FUNCTIONS.trimLeft as ScalarDef
+FUNCTIONS.rtrim = FUNCTIONS.trimRight as ScalarDef
+FUNCTIONS.locate = FUNCTIONS.position as ScalarDef
+FUNCTIONS.date_diff = FUNCTIONS.dateDiff as ScalarDef
+FUNCTIONS.DATE_DIFF = FUNCTIONS.dateDiff as ScalarDef
+FUNCTIONS.timestamp_diff = FUNCTIONS.dateDiff as ScalarDef
+FUNCTIONS.current_database = FUNCTIONS.currentDatabase as ScalarDef
+FUNCTIONS.database = FUNCTIONS.currentDatabase as ScalarDef
+FUNCTIONS.uptime = FUNCTIONS.uptime as ScalarDef
+FUNCTIONS.notILike = FUNCTIONS.notILike as ScalarDef
+
+/** Case-insensitive names ClickHouse accepts in any case. */
+const CASE_INSENSITIVE = new Set([
+  'round', 'nullif', 'coalesce', 'ifnull', 'concat', 'substring', 'substr', 'lower', 'upper', 'length', 'abs', 'floor', 'ceil', 'least',
+  'greatest', 'now', 'today', 'yesterday', 'position', 'replace', 'trim', 'ltrim', 'rtrim', 'lcase', 'ucase', 'locate', 'datediff', 'log10',
+  'log', 'sqrt', 'exp', 'pow', 'version', 'timezone', 'hostname', 'tostring', 'date_diff', 'timestamp_diff', 'current_database', 'database',
+  'left', 'right', 'reverse', 'mid', 'if', 'multiif',
+])
+const LOWER = new Map(Object.keys(FUNCTIONS).map((k) => [k.toLowerCase(), k]))
+
+export function lookupFunction(name: string): ScalarDef | undefined {
+  if (FUNCTIONS[name]) return FUNCTIONS[name]
+  const lower = name.toLowerCase()
+  if (CASE_INSENSITIVE.has(lower)) {
+    const real = LOWER.get(lower)
+    return real ? FUNCTIONS[real] : undefined
+  }
+  return undefined
+}
+
+function trimChars(s: string, chars: string, left: boolean, right: boolean): string {
+  let a = 0
+  let b = s.length
+  if (left) while (a < b && chars.includes(s[a] as string)) a++
+  if (right) while (b > a && chars.includes(s[b - 1] as string)) b--
+  return s.slice(a, b)
+}
+
+function bytePos(hay: string, needle: string, ci: boolean): number {
+  const h = ci ? hay.toLowerCase() : hay
+  const n = ci ? needle.toLowerCase() : needle
+  const i = h.indexOf(n)
+  if (i < 0) return 0
+  return new TextEncoder().encode(h.slice(0, i)).length + 1
+}
+
+export function hash64(s: string): number {
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (let i = 0; i < s.length; i++) {
+    h1 = Math.imul(h1 ^ s.charCodeAt(i), 16777619)
+    h2 = Math.imul(h2 ^ s.charCodeAt(i), 2246822507)
+  }
+  return (h1 >>> 0) * 2 ** 21 + ((h2 >>> 0) % 2 ** 21)
+}
+
+function uniqueValues(arr: unknown[]): unknown[] {
+  const out: unknown[] = []
+  for (const x of arr) if (!out.some((y) => compareValues(x, y) === 0)) out.push(x)
+  return out
+}
+
+export function sumType(t: CHType): CHType {
+  const b = bare(t)
+  if (isDecimal(b)) return T(`Decimal(38, ${decimalScale(b)})`)
+  if (isFloat(b)) return F64
+  if (isUnsigned(b) || b.base === 'Bool') return (INT_BITS[b.base] ?? 0) > 64 ? b : U64
+  if (isInt(b)) return (INT_BITS[b.base] ?? 0) > 64 ? b : I64
+  if (b.base.startsWith('Interval')) return b
+  throw illegal('sum', t)
+}
+
+function defaultFor(t: CHType): unknown {
+  const b = stripLC(t)
+  if (b.base === 'Nullable') return null
+  if (isStringType(b)) return ''
+  if (isArray(b)) return []
+  if (isTuple(b)) return tupleElements(b).map((e) => defaultFor(e.type))
+  if (isMap(b)) return new Map()
+  if (isNothing(b)) return null
+  return 0
+}
+
+export { defaultFor, str }

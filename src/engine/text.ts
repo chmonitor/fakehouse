@@ -1,0 +1,89 @@
+/** Plain-text rendering of values (toString semantics and text formats). */
+
+import { bare, type CHType, decimalScale, dt64Precision, inner, isNullable, tupleElements, typeTimezone } from '../types'
+import { formatDate, formatDateTime, formatDateTime64 } from './values'
+
+export function floatText(v: number, float32 = false): string {
+  if (Number.isNaN(v)) return 'nan'
+  if (v === Number.POSITIVE_INFINITY) return 'inf'
+  if (v === Number.NEGATIVE_INFINITY) return '-inf'
+  if (float32) {
+    const f = Math.fround(v)
+    for (let p = 1; p <= 9; p++) {
+      const s = f.toPrecision(p)
+      if (Math.fround(Number(s)) === f) return normalizeExp(String(Number(s)))
+    }
+  }
+  return normalizeExp(String(v))
+}
+
+function normalizeExp(s: string): string {
+  return s.replace('e+', 'e')
+}
+
+export function decimalText(v: number, scale: number): string {
+  // ClickHouse trims trailing zeros of decimals in text output.
+  const fixed = v.toFixed(scale)
+  return scale > 0 ? fixed.replace(/\.?0+$/, '') || '0' : fixed
+}
+
+/**
+ * Text of a value as `toString` renders it (no escaping).
+ * Inside composite values strings are quoted: ['a','b'].
+ */
+export function valueText(v: unknown, t: CHType, tz: string, nested = false): string {
+  if (v === null || v === undefined) return nested ? 'NULL' : '\\N'
+  const b = bare(t)
+  switch (b.base) {
+    case 'Float32':
+      return floatText(Number(v), true)
+    case 'Float64':
+    case 'BFloat16':
+      return floatText(Number(v))
+    case 'Decimal':
+    case 'Decimal32':
+    case 'Decimal64':
+    case 'Decimal128':
+    case 'Decimal256':
+      return decimalText(Number(v), decimalScale(b))
+    case 'Date':
+    case 'Date32':
+      return quoteIf(formatDate(Number(v)), nested)
+    case 'DateTime':
+      return quoteIf(formatDateTime(Number(v), typeTimezone(b) ?? tz), nested)
+    case 'DateTime64':
+      return quoteIf(formatDateTime64(Number(v), dt64Precision(b), typeTimezone(b) ?? tz), nested)
+    case 'Bool':
+      return v ? 'true' : 'false'
+    case 'Array': {
+      const el = inner(b)
+      return `[${(v as unknown[]).map((x) => valueText(x, el, tz, true)).join(',')}]`
+    }
+    case 'Tuple': {
+      const els = tupleElements(b)
+      return `(${(v as unknown[]).map((x, i) => valueText(x, els[i]?.type ?? b, tz, true)).join(',')})`
+    }
+    case 'Map': {
+      const kt = inner(b, 0)
+      const vt = inner(b, 1)
+      return `{${[...(v as Map<unknown, unknown>)].map(([k, x]) => `${valueText(k, kt, tz, true)}:${valueText(x, vt, tz, true)}`).join(',')}}`
+    }
+    case 'String':
+    case 'FixedString':
+    case 'UUID':
+    case 'IPv4':
+    case 'IPv6':
+    case 'Enum8':
+    case 'Enum16':
+      return quoteIf(String(v), nested)
+    default:
+      if (typeof v === 'number' && !Number.isInteger(v)) return floatText(v)
+      return String(v)
+  }
+}
+
+function quoteIf(s: string, nested: boolean): string {
+  return nested ? `'${s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'` : s
+}
+
+export const isNullableType = isNullable

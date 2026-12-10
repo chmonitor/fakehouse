@@ -1,0 +1,172 @@
+/**
+ * Runtime value helpers. Representation:
+ *   integers/floats/decimals → number (bigint only for literals beyond 2^53)
+ *   Date/Date32 → days since epoch, DateTime → epoch seconds,
+ *   DateTime64 → epoch seconds as a float
+ *   Bool → boolean, Array/Tuple → JS array, Map → Map, NULL → null
+ *   String/FixedString/UUID/IPv4/IPv6/Enum → string
+ */
+
+import { bare, type CHType, dt64Precision, typeTimezone } from '../types'
+
+const DAY = 86400
+
+const fmtCache = new Map<string, Intl.DateTimeFormat>()
+function formatter(tz: string): Intl.DateTimeFormat {
+  let f = fmtCache.get(tz)
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+    })
+    fmtCache.set(tz, f)
+  }
+  return f
+}
+
+/** Seconds east of UTC for an instant in a timezone. */
+export function tzOffset(secs: number, tz: string): number {
+  if (tz === 'UTC' || tz === 'Etc/UTC' || tz === 'GMT') return 0
+  const parts = formatter(tz).formatToParts(new Date(Math.floor(secs) * 1000))
+  const get = (t: string) => Number(parts.find((p) => p.type === t)?.value)
+  const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second')) / 1000
+  return asUtc - Math.floor(secs)
+}
+
+const pad = (n: number, w = 2) => String(n).padStart(w, '0')
+
+/** Calendar parts of an instant in a timezone. */
+export function civil(secs: number, tz = 'UTC') {
+  const local = Math.floor(secs) + tzOffset(secs, tz)
+  const d = new Date(local * 1000)
+  return {
+    y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes(), s: d.getUTCSeconds(),
+    dow: ((d.getUTCDay() + 6) % 7) + 1, local,
+  }
+}
+
+export function formatDate(days: number): string {
+  const d = new Date(days * DAY * 1000)
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`
+}
+
+export function formatDateTime(secs: number, tz = 'UTC'): string {
+  const c = civil(secs, tz)
+  return `${c.y}-${pad(c.m)}-${pad(c.d)} ${pad(c.h)}:${pad(c.mi)}:${pad(c.s)}`
+}
+
+export function formatDateTime64(secs: number, precision: number, tz = 'UTC'): string {
+  const scale = 10 ** precision
+  const ticks = Math.round(secs * scale)
+  const whole = Math.floor(ticks / scale)
+  const frac = ticks - whole * scale
+  const base = formatDateTime(whole, tz)
+  return precision > 0 ? `${base}.${String(frac).padStart(precision, '0')}` : base
+}
+
+/** Local wall-clock text → epoch seconds in a timezone. */
+export function parseDateTime(text: string, tz = 'UTC'): number | null {
+  const m = /^\s*(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?)?\s*(Z)?\s*$/.exec(text)
+  if (!m) {
+    if (/^\d+$/.test(text.trim())) return Number(text)
+    return null
+  }
+  const utc = Date.UTC(+(m[1] as string), +(m[2] as string) - 1, +(m[3] as string), +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0)) / 1000
+  const frac = m[7] ? Number(m[7]) : 0
+  if (m[8]) return utc + frac
+  return utc - tzOffset(utc - tzOffset(utc, tz), tz) + frac
+}
+
+export function parseDate(text: string): number | null {
+  const s = parseDateTime(text, 'UTC')
+  return s === null ? null : Math.floor(s / DAY)
+}
+
+export const timezoneOf = (t: CHType, fallback: string) => typeTimezone(t) ?? fallback
+
+/** Epoch seconds of any time-like value of type t. */
+export function toEpochSeconds(v: unknown, t: CHType, tz = 'UTC'): number {
+  const b = bare(t).base
+  if (b === 'Date' || b === 'Date32') return (v as number) * DAY - tzOffset((v as number) * DAY, tz)
+  if (typeof v === 'string') return parseDateTime(v, tz) ?? 0
+  return Number(v)
+}
+
+export function dt64Text(v: number, t: CHType, tz: string): string {
+  return formatDateTime64(v, dt64Precision(t), typeTimezone(t) ?? tz)
+}
+
+/** Total order used by ORDER BY, min/max and comparisons. NULLs sort last. */
+export function compareValues(a: unknown, b: unknown): number {
+  if (a === b) return 0
+  if (a === null || a === undefined) return 1
+  if (b === null || b === undefined) return -1
+  if (typeof a === 'number' && typeof b === 'number') {
+    if (Number.isNaN(a)) return Number.isNaN(b) ? 0 : 1
+    if (Number.isNaN(b)) return -1
+    return a < b ? -1 : a > b ? 1 : 0
+  }
+  if (typeof a === 'bigint' || typeof b === 'bigint') {
+    const x = typeof a === 'bigint' ? a : BigInt(Math.trunc(Number(a)))
+    const y = typeof b === 'bigint' ? b : BigInt(Math.trunc(Number(b)))
+    return x < y ? -1 : x > y ? 1 : 0
+  }
+  if (typeof a === 'boolean' || typeof b === 'boolean') return Number(a) - Number(b)
+  if (Array.isArray(a) && Array.isArray(b)) {
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      const c = compareValues(a[i], b[i])
+      if (c) return c
+    }
+    return a.length - b.length
+  }
+  if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0
+  if (typeof a === 'number' && typeof b === 'string') return compareValues(String(a), b)
+  if (typeof a === 'string' && typeof b === 'number') return compareValues(a, String(b))
+  return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0
+}
+
+/** A stable key for grouping and DISTINCT. */
+export function valueKey(v: unknown): string {
+  if (v === null || v === undefined) return '\u0000N'
+  if (typeof v === 'bigint') return `${v}`
+  if (typeof v === 'number') return Number.isNaN(v) ? 'nan' : String(v)
+  if (Array.isArray(v)) return `[${v.map(valueKey).join('\u0001')}]`
+  if (v instanceof Map) return `{${[...v].map(([k, x]) => `${valueKey(k)}:${valueKey(x)}`).join('\u0001')}}`
+  return `${typeof v}:${String(v)}`
+}
+
+export const rowKey = (vals: unknown[]) => vals.map(valueKey).join('\u0002')
+
+export function toNumber(v: unknown): number {
+  if (typeof v === 'number') return v
+  if (typeof v === 'bigint') return Number(v)
+  if (typeof v === 'boolean') return v ? 1 : 0
+  if (typeof v === 'string') return Number(v)
+  return Number(v)
+}
+
+export function truthy(v: unknown): boolean {
+  if (v === null || v === undefined) return false
+  if (typeof v === 'number') return v !== 0 && !Number.isNaN(v)
+  if (typeof v === 'bigint') return v !== 0n
+  return Boolean(v)
+}
+
+/** Deterministic PRNG (mulberry32) so fixtures are stable. */
+export function rng(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+export function hashString(s: string): number {
+  let h = 2166136261
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619)
+  return h >>> 0
+}
+
+export { DAY }

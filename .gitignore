@@ -1,0 +1,8 @@
+node_modules/
+.wrangler/
+.env
+.env.*
+!.env.example
+.dev.vars
+dist/
+corpus/oracle/*.tmp

@@ -1,0 +1,304 @@
+/**
+ * ClickHouse data types: parse, print (exactly as ClickHouse prints them in
+ * `meta`), classify, default values, and the common-supertype rule.
+ */
+
+export type TypeArg = CHType | { lit: string } | { field: string; type: CHType }
+
+export interface CHType {
+  base: string
+  args: TypeArg[]
+}
+
+const isType = (a: TypeArg): a is CHType => 'base' in a
+
+export function typeToString(t: CHType): string {
+  if (!t.args.length) return t.base
+  const args = t.args.map((a) => (isType(a) ? typeToString(a) : 'lit' in a ? a.lit : `${a.field} ${typeToString(a.type)}`))
+  return `${t.base}(${args.join(', ')})`
+}
+
+const cache = new Map<string, CHType>()
+
+/** Parse a type string such as `Array(LowCardinality(Nullable(String)))`. */
+export function parseType(text: string): CHType {
+  const hit = cache.get(text)
+  if (hit) return hit
+  let i = 0
+  const s = text
+  const ws = () => {
+    while (i < s.length && /\s/.test(s[i] as string)) i++
+  }
+  const literal = (): string => {
+    // A raw argument up to the next top-level comma or closing paren.
+    const start = i
+    let depth = 0
+    let q: string | null = null
+    for (; i < s.length; i++) {
+      const c = s[i] as string
+      if (q) {
+        if (c === '\\') i++
+        else if (c === q) q = null
+        continue
+      }
+      if (c === "'" || c === '"' || c === '`') q = c
+      else if (c === '(') depth++
+      else if (c === ')') {
+        if (depth === 0) break
+        depth--
+      } else if (c === ',' && depth === 0) break
+    }
+    return s.slice(start, i).trim()
+  }
+  const parse = (): CHType => {
+    ws()
+    const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(s.slice(i))
+    if (!m) throw new Error(`bad type: ${text}`)
+    i += m[0].length
+    const base = m[0]
+    ws()
+    const args: TypeArg[] = []
+    if (s[i] === '(') {
+      i++
+      ws()
+      while (s[i] !== ')') {
+        if (i >= s.length) throw new Error(`bad type: ${text}`)
+        ws()
+        if (/^(Array|Nullable|LowCardinality|Map|Tuple|Nested|Variant|SimpleAggregateFunction)$/.test(base)) {
+          if (base === 'SimpleAggregateFunction' && args.length === 0) args.push({ lit: literal() })
+          else {
+            // Named tuple element: `name Type`.
+            const named = /^([A-Za-z_][A-Za-z0-9_]*)\s+(?=[A-Z])/.exec(s.slice(i))
+            if ((base === 'Tuple' || base === 'Nested') && named) {
+              i += named[0].length
+              args.push({ field: named[1] as string, type: parse() })
+            } else args.push(parse())
+          }
+        } else args.push({ lit: literal() })
+        ws()
+        if (s[i] === ',') i++
+        ws()
+      }
+      i++
+    }
+    return { base, args }
+  }
+  const t = parse()
+  cache.set(text, t)
+  return t
+}
+
+export const T = (text: string): CHType => parseType(text)
+
+export const inner = (t: CHType, n = 0): CHType => {
+  const a = t.args[n]
+  if (!a) throw new Error(`${typeToString(t)} has no argument ${n}`)
+  return isType(a) ? a : 'type' in a ? a.type : T('String')
+}
+
+export const tupleElements = (t: CHType): { name?: string; type: CHType }[] =>
+  t.args.map((a) => (isType(a) ? { type: a } : 'type' in a ? { name: a.field, type: a.type } : { type: T('String') }))
+
+export const isNullable = (t: CHType) => t.base === 'Nullable'
+export const isLowCardinality = (t: CHType) => t.base === 'LowCardinality'
+
+/** Strip LowCardinality and Nullable wrappers. */
+export function bare(t: CHType): CHType {
+  let x = t
+  while (x.base === 'LowCardinality' || x.base === 'Nullable') x = inner(x)
+  return x
+}
+
+export const stripLC = (t: CHType): CHType => (t.base === 'LowCardinality' ? inner(t) : t)
+export const stripNullable = (t: CHType): CHType => {
+  if (t.base === 'Nullable') return inner(t)
+  if (t.base === 'LowCardinality' && inner(t).base === 'Nullable') return { base: 'LowCardinality', args: [inner(inner(t))] }
+  return t
+}
+export const hasNullable = (t: CHType): boolean => t.base === 'Nullable' || (t.base === 'LowCardinality' && isNullable(inner(t)))
+
+const CANNOT_BE_NULLABLE = new Set(['Array', 'Tuple', 'Map', 'Nullable', 'LowCardinality', 'Nothing', 'Variant', 'Dynamic', 'JSON', 'Object'])
+
+export function canBeNullable(t: CHType): boolean {
+  return !CANNOT_BE_NULLABLE.has(t.base)
+}
+
+/** Nullable(T), keeping LowCardinality outermost. Types that cannot be Nullable are returned unchanged. */
+export function makeNullable(t: CHType): CHType {
+  if (t.base === 'Nullable') return t
+  if (t.base === 'LowCardinality') {
+    const i = inner(t)
+    return i.base === 'Nullable' ? t : { base: 'LowCardinality', args: [{ base: 'Nullable', args: [i] }] }
+  }
+  if (t.base === 'Nothing') return { base: 'Nullable', args: [t] }
+  if (!canBeNullable(t)) return t
+  return { base: 'Nullable', args: [t] }
+}
+
+export const INT_BITS: Record<string, number> = {
+  UInt8: 8, UInt16: 16, UInt32: 32, UInt64: 64, UInt128: 128, UInt256: 256,
+  Int8: 8, Int16: 16, Int32: 32, Int64: 64, Int128: 128, Int256: 256,
+}
+export const isInt = (t: CHType) => bare(t).base in INT_BITS
+export const isUnsigned = (t: CHType) => bare(t).base.startsWith('UInt')
+export const isFloat = (t: CHType) => /^(Float32|Float64|BFloat16)$/.test(bare(t).base)
+export const isDecimal = (t: CHType) => /^Decimal/.test(bare(t).base)
+export const isNumber = (t: CHType) => isInt(t) || isFloat(t) || isDecimal(t) || bare(t).base === 'Bool'
+export const isStringType = (t: CHType) => /^(String|FixedString)$/.test(bare(t).base)
+export const isDate = (t: CHType) => /^(Date|Date32)$/.test(bare(t).base)
+export const isDateTime = (t: CHType) => bare(t).base === 'DateTime'
+export const isDateTime64 = (t: CHType) => bare(t).base === 'DateTime64'
+export const isTimeLike = (t: CHType) => isDate(t) || isDateTime(t) || isDateTime64(t)
+export const isArray = (t: CHType) => bare(t).base === 'Array'
+export const isTuple = (t: CHType) => bare(t).base === 'Tuple'
+export const isMap = (t: CHType) => bare(t).base === 'Map'
+export const isNothing = (t: CHType) => bare(t).base === 'Nothing'
+
+export function intType(signed: boolean, bits: number): CHType {
+  return T(`${signed ? 'Int' : 'UInt'}${Math.min(Math.max(bits, 8), 256)}`)
+}
+
+export function decimalScale(t: CHType): number {
+  const b = bare(t)
+  if (b.base === 'Decimal') return Number((b.args[1] as { lit: string })?.lit ?? 0)
+  return Number((b.args[0] as { lit: string })?.lit ?? 0)
+}
+
+/** DateTime64 precision. */
+export function dt64Precision(t: CHType): number {
+  return Number((bare(t).args[0] as { lit: string } | undefined)?.lit ?? 3)
+}
+
+/** Timezone of a DateTime / DateTime64 type, if it names one. */
+export function typeTimezone(t: CHType): string | undefined {
+  const b = bare(t)
+  const a = b.base === 'DateTime' ? b.args[0] : b.base === 'DateTime64' ? b.args[1] : undefined
+  if (!a || !('lit' in a)) return undefined
+  return a.lit.replace(/^'|'$/g, '')
+}
+
+/** Default value of a type (what JOINs and WITH FILL put in empty cells). */
+export function defaultValue(t: CHType): unknown {
+  const b = t.base === 'LowCardinality' ? inner(t) : t
+  switch (b.base) {
+    case 'Nullable':
+    case 'Nothing':
+      return null
+    case 'String':
+    case 'FixedString':
+      return ''
+    case 'UUID':
+      return '00000000-0000-0000-0000-000000000000'
+    case 'IPv4':
+      return '0.0.0.0'
+    case 'IPv6':
+      return '::'
+    case 'Bool':
+      return false
+    case 'Array':
+      return []
+    case 'Tuple':
+      return tupleElements(b).map((e) => defaultValue(e.type))
+    case 'Map':
+      return new Map()
+    case 'Enum8':
+    case 'Enum16': {
+      const first = (b.args[0] as { lit: string } | undefined)?.lit ?? "''"
+      return /^'((?:[^'\\]|\\.)*)'/.exec(first)?.[1] ?? ''
+    }
+    default:
+      return 0
+  }
+}
+
+/** Smallest integer type holding a literal, as ClickHouse types number literals. */
+export function literalIntType(v: number | bigint): CHType {
+  const n = typeof v === 'bigint' ? v : BigInt(v)
+  if (n >= 0n) {
+    if (n < 256n) return T('UInt8')
+    if (n < 65536n) return T('UInt16')
+    if (n < 4294967296n) return T('UInt32')
+    if (n < 18446744073709551616n) return T('UInt64')
+    return T('UInt128')
+  }
+  if (n >= -128n) return T('Int8')
+  if (n >= -32768n) return T('Int16')
+  if (n >= -2147483648n) return T('Int32')
+  return T('Int64')
+}
+
+function numericSupertype(types: CHType[]): CHType | null {
+  if (!types.every((t) => isInt(t) || isFloat(t) || isDecimal(t) || bare(t).base === 'Bool')) return null
+  const ts = types.map((t) => (bare(t).base === 'Bool' ? T('UInt8') : bare(t)))
+  if (ts.some(isDecimal)) {
+    const scale = Math.max(...ts.filter(isDecimal).map(decimalScale))
+    return T(`Decimal(${ts.some((t) => /128|256/.test(t.base)) ? 38 : 18}, ${scale})`)
+  }
+  if (ts.some(isFloat)) {
+    const allSmall = ts.every((t) => t.base === 'Float32' || (isInt(t) && (INT_BITS[t.base] as number) <= 16))
+    return T(allSmall ? 'Float32' : 'Float64')
+  }
+  const signed = ts.some((t) => !isUnsigned(t))
+  let bits = 0
+  for (const t of ts) {
+    const b = INT_BITS[t.base] as number
+    // An unsigned type mixed with signed needs the next signed size.
+    bits = Math.max(bits, signed && isUnsigned(t) ? b * 2 : b)
+  }
+  if (signed && bits > 64 && bits < 128) bits = 128
+  return intType(signed, bits)
+}
+
+/** Common supertype for if/multiIf/UNION/arrays; null when ClickHouse would reject the mix. */
+export function supertype(types: CHType[]): CHType | null {
+  const real = types.filter((t) => !isNothing(t))
+  const anyNull = types.some((t) => hasNullable(t) || bare(t).base === 'Nothing')
+  if (real.length === 0) return types[0] ?? T('Nothing')
+  const allLC = real.every(isLowCardinality)
+  const strip = real.map((t) => bare(t))
+  let out: CHType | null = null
+  const first = strip[0] as CHType
+  if (strip.every((t) => typeToString(t) === typeToString(first))) out = first
+  else if (strip.every((t) => isStringType(t))) out = T('String')
+  else if (strip.every((t) => isTimeLike(t))) {
+    if (strip.some(isDateTime64)) out = strip.find(isDateTime64) as CHType
+    else if (strip.some(isDateTime)) out = strip.find(isDateTime) as CHType
+    else out = T('Date')
+  } else if (strip.every((t) => t.base === 'Array')) {
+    const el = supertype(strip.map((t) => inner(t)))
+    out = el ? { base: 'Array', args: [el] } : null
+  } else if (strip.every((t) => t.base === 'Tuple') && new Set(strip.map((t) => t.args.length)).size === 1) {
+    const els = first.args.map((_, i) => supertype(strip.map((t) => tupleElements(t)[i]?.type as CHType)))
+    out = els.every(Boolean) ? { base: 'Tuple', args: els as CHType[] } : null
+  } else out = numericSupertype(strip)
+  if (!out) return null
+  if (anyNull) out = makeNullable(out)
+  if (allLC && (out.base === 'String' || (out.base === 'Nullable' && inner(out).base === 'String'))) return { base: 'LowCardinality', args: [out] }
+  return out
+}
+
+/** Remove LowCardinality at every level (aggregate functions see full columns). */
+export function removeLowCardinality(t: CHType): CHType {
+  if (t.base === 'LowCardinality') return removeLowCardinality(inner(t))
+  if (!t.args.length) return t
+  return {
+    base: t.base,
+    args: t.args.map((a) => ('base' in a ? removeLowCardinality(a) : 'field' in a ? { field: a.field, type: removeLowCardinality(a.type) } : a)),
+  }
+}
+
+/** Types a LowCardinality column can wrap. */
+export function canBeInsideLowCardinality(t: CHType): boolean {
+  const b = t.base === 'Nullable' ? inner(t) : t
+  return b.base in INT_BITS || /^(Float32|Float64|String|FixedString|Date|Date32|DateTime|UUID|IPv4|IPv6)$/.test(b.base)
+}
+
+/** Enum8('a' = 1, ...) → name → value. */
+export function enumValues(t: CHType): Map<string, number> {
+  const out = new Map<string, number>()
+  for (const a of bare(t).args) {
+    const m = /^'((?:[^'\\]|\\.)*)'\s*=\s*(-?\d+)$/.exec((a as { lit: string }).lit ?? '')
+    if (m) out.set((m[1] as string).replace(/\\(.)/g, '$1'), Number(m[2]))
+  }
+  return out
+}

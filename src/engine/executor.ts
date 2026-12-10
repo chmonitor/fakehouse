@@ -1,0 +1,696 @@
+/** Execute a parsed query over a catalog. */
+
+import { CHError } from '../errors'
+import type { Expr, Join, OrderItem, Query, Select, TableRef } from '../sql/ast'
+import { bare, type CHType, defaultValue, inner, isArray, isDate, isMap, isTimeLike, supertype, T, tupleElements } from '../types'
+import { runAggregate } from './aggregates'
+import { type Col, type Compiled, compile, type Ctx, evalConst, hasAggregate, type Relation, type Scope, type Session, type WindowSlot } from './compile'
+import { exprName } from './naming'
+import { compareValues, DAY, rowKey, toNumber, truthy } from './values'
+
+const ONE: Relation = { cols: [{ name: 'dummy', type: T('UInt8'), quals: ['one', 'system.one'] }], rows: [[0]] }
+
+export function executeQuery(q: Query, s: Session, ctes = new Map<string, Query>()): Relation {
+  // The first SELECT's WITH clause applies to every part of a UNION.
+  const head = q.selects[0] as Select
+  let shared = ctes
+  let session = s
+  if (q.selects.length > 1) {
+    shared = new Map(ctes)
+    for (const c of head.ctes) shared.set(c.name, c.q)
+    session = withAliasesOf(head, s)
+  }
+  const parts = q.selects.map((sel, i) => executeSelect(sel, i === 0 ? s : session, shared))
+  if (parts.length === 1) return parts[0] as Relation
+  const first = parts[0] as Relation
+  for (const p of parts) {
+    if (p.cols.length !== first.cols.length) {
+      throw new CHError(49, `Different number of columns in UNION elements: ${first.cols.length} and ${p.cols.length}`)
+    }
+  }
+  const cols = first.cols.map((c, i) => ({
+    name: c.name,
+    type: supertype(parts.map((p) => (p.cols[i] as Col).type)) ?? c.type,
+    quals: [],
+  }))
+  let rows: unknown[][] = []
+  parts.forEach((p, i) => {
+    rows = rows.concat(p.rows)
+    if (i > 0 && q.modes[i - 1] === 'DISTINCT') {
+      const seen = new Set<string>()
+      rows = rows.filter((r) => {
+        const k = rowKey(r)
+        if (seen.has(k)) return false
+        seen.add(k)
+        return true
+      })
+    }
+  })
+  return { cols, rows }
+}
+
+/** The session seen by queries nested in `sel`: its WITH aliases join the enclosing ones. */
+function withAliasesOf(sel: Select, s: Session): Session {
+  const own = sel.with.filter((e) => e.alias)
+  if (!own.length) return s
+  const merged = new Map(s.withAliases ?? [])
+  for (const e of own) merged.set(e.alias as string, { ...e, alias: undefined } as Expr)
+  return { ...s, withAliases: merged }
+}
+
+function collectAliases(exprs: (Expr | undefined)[], out: Map<string, Expr>): void {
+  const walk = (e: Expr | undefined, top: boolean) => {
+    if (!e) return
+    if (e.alias && !out.has(e.alias)) out.set(e.alias, { ...e, alias: undefined } as Expr)
+    void top
+    switch (e.k) {
+      case 'fn':
+        e.args.forEach((a) => walk(a, false))
+        break
+      case 'array':
+      case 'tuple':
+        e.items.forEach((a) => walk(a, false))
+        break
+      case 'cast':
+        walk(e.e, false)
+        break
+      case 'case':
+        walk(e.base, false)
+        e.whens.forEach(([a, b]) => {
+          walk(a, false)
+          walk(b, false)
+        })
+        walk(e.else, false)
+        break
+      default:
+        break
+    }
+  }
+  for (const e of exprs) walk(e, true)
+}
+
+/** Find arrayJoin() calls outside subqueries, lambdas and aggregates. */
+function findArrayJoins(e: Expr | undefined, out: Expr[], aliases: Map<string, Expr>, seen = new Set<string>()): void {
+  if (!e) return
+  if (e.k === 'fn') {
+    if (e.name.toLowerCase() === 'arrayjoin' && !out.includes(e)) out.push(e)
+    e.args.forEach((a) => findArrayJoins(a, out, aliases, seen))
+  } else if (e.k === 'id' && e.parts.length === 1 && aliases.has(e.parts[0] as string) && !seen.has(e.parts[0] as string)) {
+    seen.add(e.parts[0] as string)
+    findArrayJoins(aliases.get(e.parts[0] as string), out, aliases, seen)
+  } else if (e.k === 'array' || e.k === 'tuple') e.items.forEach((a) => findArrayJoins(a, out, aliases, seen))
+  else if (e.k === 'cast') findArrayJoins(e.e, out, aliases, seen)
+  else if (e.k === 'case') {
+    findArrayJoins(e.base, out, aliases, seen)
+    e.whens.forEach(([a, b]) => {
+      findArrayJoins(a, out, aliases, seen)
+      findArrayJoins(b, out, aliases, seen)
+    })
+    findArrayJoins(e.else, out, aliases, seen)
+  }
+}
+
+function scopeFor(s: Session, cols: Col[], aliases: Map<string, Expr>, ctes: Map<string, Query>, sel: Select | null): Scope {
+  return {
+    s,
+    cols,
+    aliases,
+    expanding: new Set(),
+    grouped: false,
+    ctes,
+    windows: sel?.windows ?? {},
+    slots: [],
+    arrayJoins: new Map(),
+    run: (q, c) => executeQuery(q, s, c),
+  }
+}
+
+function limitHint(sel: Select): number | undefined {
+  if (sel.where || sel.groupBy || sel.orderBy || sel.prewhere || !sel.limit || sel.limit.k !== 'lit') return undefined
+  const off = sel.offset?.k === 'lit' ? toNumber(sel.offset.v) : 0
+  return toNumber(sel.limit.v) + off
+}
+
+export function resolveTable(ref: TableRef, s: Session, ctes: Map<string, Query>, hint?: number): Relation {
+  const requal = (rel: Relation, quals: string[]): Relation => ({ rows: rel.rows, cols: rel.cols.map((c) => ({ ...c, quals })) })
+  switch (ref.k) {
+    case 'subq': {
+      const rel = executeQuery(ref.q, s, ctes)
+      return requal(rel, ref.alias ? [ref.alias] : [])
+    }
+    case 'table': {
+      if (!ref.db && ctes.has(ref.name)) {
+        const rel = executeQuery(ctes.get(ref.name) as Query, s, ctes)
+        return requal(rel, [ref.name, ...(ref.alias ? [ref.alias] : [])])
+      }
+      const db = ref.db ?? 'default'
+      const rel = s.catalog.table(db, ref.name, s, hint)
+      return requal(rel, [ref.name, `${db}.${ref.name}`, ...(ref.alias ? [ref.alias] : [])])
+    }
+    case 'func':
+      return requal(tableFunction(ref, s, ctes, hint), [ref.name, ...(ref.alias ? [ref.alias] : [])])
+  }
+}
+
+function constArg(e: Expr | undefined, s: Session): string {
+  if (!e) throw new CHError(42, 'Table function requires more arguments')
+  if (e.k === 'id') return e.parts.join('.')
+  const sc = scopeFor(s, [], new Map(), new Map(), null)
+  return String(evalConst(compile(e, sc)))
+}
+
+function tableFunction(ref: TableRef & { k: 'func' }, s: Session, ctes: Map<string, Query>, hint?: number): Relation {
+  const name = ref.name
+  const args = ref.args
+  switch (name.toLowerCase()) {
+    case 'numbers':
+    case 'numbers_mt': {
+      const a = args.map((x) => toNumber(constArg(x, s)))
+      const [start, count] = a.length > 1 ? [a[0] as number, a[1] as number] : [0, a[0] as number]
+      const n = Math.min(count, 1_000_000)
+      return { cols: [{ name: 'number', type: T('UInt64'), quals: [] }], rows: Array.from({ length: n }, (_, i) => [start + i]) }
+    }
+    case 'merge': {
+      const db = constArg(args[0], s)
+      const re = new RegExp(constArg(args[1], s))
+      const names = s.catalog.tableNames(db, s).filter((t) => re.test(t)).sort()
+      if (!names.length) {
+        throw new CHError(60, s.analyzer ? `Unknown table expression identifier 'merge(${db}, ${constArg(args[1], s)})'` : `Table ${db}.merge doesn't exist`)
+      }
+      const first = s.catalog.table(db, names[0] as string, s, hint)
+      const rows = names.flatMap((t) => {
+        const rel = t === names[0] ? first : s.catalog.table(db, t, s, hint)
+        return rel.rows.map((r) => {
+          const out = first.cols.map((c) => {
+            const j = rel.cols.findIndex((x) => x.name === c.name)
+            return j >= 0 ? r[j] : defaultValue(c.type)
+          })
+          out.push(t)
+          return out
+        })
+      })
+      return { cols: [...first.cols, { name: '_table', type: T('LowCardinality(String)'), quals: [] }], rows }
+    }
+    case 'clusterallreplicas':
+    case 'cluster':
+    case 'remote':
+    case 'remotesecure': {
+      const cluster = name.toLowerCase().startsWith('remote') ? '__remote__' : constArg(args[0], s)
+      const target = args[1]
+      const inner2 = (sx: Session): Relation => {
+        if (target?.k === 'fn' && target.name.toLowerCase() === 'view' && target.args[0]?.k === 'subq') return executeQuery(target.args[0].q, sx, ctes)
+        if (target?.k === 'fn') return tableFunction({ k: 'func', name: target.name, args: target.args }, sx, ctes, hint)
+        if (args.length >= 3) return sx.catalog.table(constArg(args[1], sx), constArg(args[2], sx), sx, hint)
+        const full = constArg(target, sx)
+        const [db, table] = full.includes('.') ? full.split('.') : ['default', full]
+        return sx.catalog.table(db as string, table as string, sx, hint)
+      }
+      return s.catalog.fanOut(cluster, s, inner2)
+    }
+    case 'view':
+      if (args[0]?.k === 'subq') return executeQuery(args[0].q, s, ctes)
+      throw new CHError(36, 'view requires a subquery')
+    case 'values':
+    case 'url':
+    case 'file':
+    case 's3':
+    case 'mysql':
+    case 'postgresql':
+    case 'generaterandom':
+      throw new CHError(48, `Table function ${name} is not supported by fakehouse (demo mock, no outbound calls)`)
+    default:
+      throw new CHError(46, `Unknown table function ${name}`)
+  }
+}
+
+function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): Relation {
+  const right = resolveTable(j.table, s, ctes)
+  const cols = [...left.cols, ...right.cols]
+  if (j.kind === 'COMMA' || j.kind === 'CROSS') {
+    return { cols, rows: left.rows.flatMap((l) => right.rows.map((r) => [...l, ...r])) }
+  }
+  let match: (l: unknown[], r: unknown[]) => boolean
+  let pairs: (readonly [number, number])[] = []
+  if (j.using) {
+    pairs = j.using.map((u) => [left.cols.findIndex((c) => c.name === u), right.cols.findIndex((c) => c.name === u)] as const)
+    for (const [a, b] of pairs) if (a < 0 || b < 0) throw new CHError(47, 'Unknown identifier in USING clause')
+    match = (l, r) => pairs.every(([a, b]) => compareValues(l[a], r[b]) === 0)
+  } else if (j.on) {
+    const sc = scopeFor(s, cols, new Map(), ctes, null)
+    const cond = compile(j.on, sc)
+    match = (l, r) => truthy(cond.ev({ row: [...l, ...r] }))
+  } else match = () => true
+  const leftDefaults = left.cols.map((c) => defaultValue(c.type))
+  const rightDefaults = right.cols.map((c) => defaultValue(c.type))
+  const rows: unknown[][] = []
+  const rightUsed = new Set<number>()
+  const strict = j.strictness
+  for (const l of left.rows) {
+    let hit = false
+    for (let ri = 0; ri < right.rows.length; ri++) {
+      const r = right.rows[ri] as unknown[]
+      if (!match(l, r)) continue
+      hit = true
+      rightUsed.add(ri)
+      if (strict === 'ANTI') break
+      if (strict === 'SEMI') {
+        rows.push([...l, ...r])
+        break
+      }
+      rows.push([...l, ...r])
+      if (strict === 'ANY') break
+    }
+    if (!hit && (j.kind === 'LEFT' || j.kind === 'FULL') && strict !== 'SEMI') rows.push([...l, ...rightDefaults])
+    if (!hit && strict === 'ANTI' && j.kind !== 'RIGHT') rows.push([...l, ...rightDefaults])
+  }
+  if (j.kind === 'RIGHT' || j.kind === 'FULL') {
+    right.rows.forEach((r, i) => {
+      if (!rightUsed.has(i)) {
+        const row = [...leftDefaults, ...r]
+        // A right-only row still has its USING key.
+        for (const [a, b] of pairs) row[a] = r[b]
+        rows.push(row)
+      }
+    })
+  }
+  if (j.using) {
+    // USING columns appear once, from the left side; the analyzer gives them the common type.
+    if (s.analyzer) {
+      for (const [a, b] of pairs) {
+        const lc = cols[a] as Col
+        cols[a] = { ...lc, type: supertype([lc.type, (right.cols[b] as Col).type]) ?? lc.type }
+      }
+    }
+    const drop = new Set(j.using.map((u) => left.cols.length + right.cols.findIndex((c) => c.name === u)))
+    const keep = cols.map((_, i) => i).filter((i) => !drop.has(i))
+    return { cols: keep.map((i) => cols[i] as Col), rows: rows.map((r) => keep.map((i) => r[i])) }
+  }
+  return { cols, rows }
+}
+
+function arrayJoin(rel: Relation, items: Expr[], left: boolean, s: Session, aliases: Map<string, Expr>, ctes: Map<string, Query>): Relation {
+  const sc = scopeFor(s, rel.cols, aliases, ctes, null)
+  const comp = items.map((e) => compile(e, sc))
+  const cols = [...rel.cols]
+  const targets: number[] = []
+  comp.forEach((c, i) => {
+    const e = items[i] as Expr
+    const t = bare(c.type)
+    const elType = isArray(t) ? inner(t) : isMap(t) ? ({ base: 'Tuple', args: [inner(t, 0), inner(t, 1)] } as CHType) : c.type
+    const name = e.alias ?? (e.k === 'id' ? e.parts.join('.') : exprName(e))
+    const existing = e.alias ? -1 : cols.findIndex((x) => x.name === name)
+    if (existing >= 0) {
+      cols[existing] = { ...(cols[existing] as Col), type: elType }
+      targets.push(existing)
+    } else {
+      cols.push({ name, type: elType, quals: [] })
+      targets.push(cols.length - 1)
+    }
+  })
+  const rows: unknown[][] = []
+  for (const r of rel.rows) {
+    const arrays = comp.map((c) => {
+      const v = c.ev({ row: r })
+      return v instanceof Map ? [...v] : ((v as unknown[]) ?? [])
+    })
+    const n = Math.max(0, ...arrays.map((a) => a.length))
+    if (n === 0) {
+      if (left) {
+        const out = [...r, ...Array(cols.length - r.length).fill(null)]
+        targets.forEach((t) => {
+          out[t] = defaultValue((cols[t] as Col).type)
+        })
+        rows.push(out)
+      }
+      continue
+    }
+    for (let i = 0; i < n; i++) {
+      const out = [...r, ...Array(cols.length - r.length).fill(null)]
+      targets.forEach((t, k) => {
+        out[t] = (arrays[k] as unknown[])[i] ?? defaultValue((cols[t] as Col).type)
+      })
+      rows.push(out)
+    }
+  }
+  return { cols, rows }
+}
+
+function expandStar(e: Expr, cols: Col[]): Expr[] {
+  const visible = cols.map((c, i) => ({ c, i })).filter(({ c }) => !c.hidden && !c.name.startsWith('__') && c.name !== '_table')
+  if (e.k === 'star') {
+    const qual = e.qual?.join('.')
+    let list = visible.filter(({ c }) => !qual || c.quals.includes(qual))
+    if (qual && !list.length) throw new CHError(47, `Unknown qualified identifier: ${qual}.*`)
+    // An unqualified * over a JOIN lists each name once (left side first).
+    if (!qual) {
+      const seen = new Set<string>()
+      list = list.filter(({ c }) => {
+        if (seen.has(c.name)) return true
+        seen.add(c.name)
+        return true
+      })
+    }
+    if (e.except) list = list.filter(({ c }) => !e.except?.includes(c.name))
+    return list.map(({ c, i }) => ({ k: 'id', parts: [`__col${i}`], alias: c.name }) as Expr)
+  }
+  if (e.k === 'columns') {
+    const re = new RegExp(e.re)
+    return visible.filter(({ c }) => re.test(c.name) && !e.except?.includes(c.name)).map(({ c, i }) => ({ k: 'id', parts: [`__col${i}`], alias: c.name }) as Expr)
+  }
+  return [e]
+}
+
+function computeWindows(slots: WindowSlot[], ctxs: Ctx[], s: Session): void {
+  for (const c of ctxs) c.win = new Array(slots.length)
+  slots.forEach((slot, id) => {
+    const parts = new Map<string, number[]>()
+    ctxs.forEach((c, i) => {
+      const k = rowKey(slot.partition.map((p) => p.ev(c)))
+      const list = parts.get(k)
+      if (list) list.push(i)
+      else parts.set(k, [i])
+    })
+    for (const idxs of parts.values()) {
+      const keys = idxs.map((i) => slot.order.map((o) => o.c.ev(ctxs[i] as Ctx)))
+      const order = idxs.map((_, j) => j)
+      order.sort((a, b) => {
+        for (let k = 0; k < slot.order.length; k++) {
+          const o = slot.order[k] as WindowSlot['order'][number]
+          const c = cmpOrder((keys[a] as unknown[])[k], (keys[b] as unknown[])[k], o.desc, o.nullsFirst)
+          if (c) return c
+        }
+        return a - b
+      })
+      const sorted = order.map((j) => idxs[j] as number)
+      const sortedKeys = order.map((j) => rowKey(keys[j] as unknown[]))
+      const argRows = sorted.map((i) => slot.args.map((a) => a.ev(ctxs[i] as Ctx)))
+      const n = sorted.length
+      const lname = slot.name.toLowerCase()
+      let rank = 0
+      let dense = 0
+      for (let p = 0; p < n; p++) {
+        const target = ctxs[sorted[p] as number] as Ctx
+        const peerStart = p > 0 && sortedKeys[p] === sortedKeys[p - 1]
+        if (!peerStart) {
+          rank = p + 1
+          dense++
+        }
+        let value: unknown
+        if (lname === 'row_number') value = p + 1
+        else if (lname === 'rank') value = rank
+        else if (lname === 'dense_rank') value = dense
+        else if (lname === 'percent_rank') value = n > 1 ? (rank - 1) / (n - 1) : 0
+        else {
+          const [lo, hi] = frameBounds(slot, p, n, sortedKeys)
+          if (lname === 'laginframe' || lname === 'leadinframe') {
+            const off = slot.args[1] ? toNumber((argRows[p] as unknown[])[1]) : 1
+            const q = lname === 'laginframe' ? p - off : p + off
+            value = q >= lo && q <= hi ? (argRows[q] as unknown[])[0] : slot.args[2] ? (argRows[p] as unknown[])[2] : defaultValue(slot.ret)
+          } else if (lname === 'first_value') value = (argRows[lo] as unknown[])?.[0]
+          else if (lname === 'last_value') value = (argRows[hi] as unknown[])?.[0]
+          else if (lname === 'nth_value') value = (argRows[lo + toNumber((argRows[p] as unknown[])[1]) - 1] as unknown[])?.[0] ?? defaultValue(slot.ret)
+          else if (slot.agg) value = runAggregate(slot.agg, argRows.slice(lo, hi + 1), slot.params, slot.argTypes, slot.ret, s.env)
+        }
+        ;(target.win as unknown[])[id] = value
+      }
+    }
+  })
+}
+
+function frameBounds(slot: WindowSlot, p: number, n: number, keys: string[]): [number, number] {
+  const f = slot.frame
+  if (!f) {
+    if (!slot.order.length) return [0, n - 1]
+    let hi = p
+    while (hi + 1 < n && keys[hi + 1] === keys[p]) hi++
+    return [0, hi]
+  }
+  const bound = (b: NonNullable<WindowSlot['frame']>['start'], isStart: boolean): number => {
+    switch (b.kind) {
+      case 'unbounded':
+        return isStart ? 0 : n - 1
+      case 'current':
+        if (f.unit === 'RANGE') {
+          let q = p
+          if (isStart) while (q > 0 && keys[q - 1] === keys[p]) q--
+          else while (q + 1 < n && keys[q + 1] === keys[p]) q++
+          return q
+        }
+        return p
+      case 'preceding':
+        return p - b.n
+      case 'following':
+        return p + b.n
+    }
+  }
+  return [Math.max(0, bound(f.start, true)), Math.min(n - 1, bound(f.end, false))]
+}
+
+function cmpOrder(a: unknown, b: unknown, desc: boolean, nullsFirst?: boolean): number {
+  const an = a === null || (typeof a === 'number' && Number.isNaN(a))
+  const bn = b === null || (typeof b === 'number' && Number.isNaN(b))
+  if (an || bn) {
+    if (an && bn) return 0
+    const first = nullsFirst ?? false
+    return an ? (first ? -1 : 1) : first ? 1 : -1
+  }
+  const c = compareValues(a, b)
+  return desc ? -c : c
+}
+
+export function executeSelect(sel: Select, outerSession: Session, outer: Map<string, Query>): Relation {
+  const ctes = new Map(outer)
+  for (const c of sel.ctes) ctes.set(c.name, c.q)
+  const s = withAliasesOf(sel, outerSession)
+  const aliases = new Map<string, Expr>()
+  collectAliases([...sel.with, ...sel.columns, sel.where, sel.prewhere, sel.having, ...(Array.isArray(sel.groupBy) ? sel.groupBy : [])], aliases)
+
+  // FROM and joins
+  let rel = sel.from ? resolveTable(sel.from, s, ctes, limitHint(sel)) : ONE
+  for (const j of sel.joins) {
+    if ('arrayJoin' in j) rel = arrayJoin(rel, j.arrayJoin.items, j.arrayJoin.left, s, aliases, ctes)
+    else rel = doJoin(rel, j, s, ctes)
+  }
+  // Hidden positional columns for star expansion.
+  const starCols = rel.cols.map((c, i) => ({ ...c, name: `__col${i}`, quals: [] }))
+
+  // arrayJoin() in SELECT / WHERE / GROUP BY multiplies rows before anything else.
+  const ajNodes: Expr[] = []
+  for (const e of [...sel.columns, sel.where, sel.prewhere, ...(Array.isArray(sel.groupBy) ? sel.groupBy : [])]) findArrayJoins(e, ajNodes, aliases)
+  const ajMap = new Map<Expr, number>()
+  for (const node of ajNodes) {
+    const sc = scopeFor(s, [...rel.cols, ...starCols], aliases, ctes, sel)
+    sc.arrayJoins = ajMap
+    const arg = compile((node as Expr & { k: 'fn' }).args[0] as Expr, sc)
+    const t = bare(arg.type)
+    const elType = isArray(t) ? inner(t) : arg.type
+    const idx = rel.cols.length
+    const rows: unknown[][] = []
+    for (const r of rel.rows) for (const v of (arg.ev({ row: [...r, ...r] }) as unknown[]) ?? []) rows.push([...r, v])
+    rel = { cols: [...rel.cols, { name: `__arrayJoin${idx}`, type: elType, quals: [] }], rows }
+    ajMap.set(node, idx)
+  }
+  // Rows carry their values twice: as named columns and as __colN for *.
+  const allCols = [...rel.cols, ...rel.cols.map((c, i) => ({ ...c, name: `__col${i}`, quals: [] }))]
+  const base = scopeFor(s, allCols, aliases, ctes, sel)
+  base.arrayJoins = ajMap
+  let rows = rel.rows.map((r) => [...r, ...r])
+
+  for (const cond of [sel.prewhere, sel.where]) {
+    if (!cond) continue
+    const c = compile(cond, base)
+    rows = rows.filter((r) => truthy(c.ev({ row: r })))
+  }
+
+  const selectItems = sel.columns.flatMap((e) => expandStar(e, rel.cols))
+  const groupExprs = sel.groupBy === 'ALL' ? selectItems.filter((e) => !hasAggregate(e, base)) : sel.groupBy
+  const grouped = Boolean(groupExprs) || [...selectItems, sel.having, ...(sel.orderBy ?? []).map((o) => o.e)].some((e) => e && hasAggregate(e, base))
+
+  let ctxs: Ctx[]
+  const final: Scope = { ...base, grouped, slots: [] }
+  if (grouped) {
+    const keys = (groupExprs ?? []).map((g) => {
+      if (g.k === 'lit' && typeof g.v === 'number' && Number.isInteger(g.v) && g.v >= 1 && g.v <= selectItems.length) return compile(selectItems[g.v - 1] as Expr, base)
+      return compile(g, base)
+    })
+    const groups = new Map<string, unknown[][]>()
+    for (const r of rows) {
+      const k = rowKey(keys.map((c) => c.ev({ row: r })))
+      const g = groups.get(k)
+      if (g) g.push(r)
+      else groups.set(k, [r])
+    }
+    if (!groupExprs?.length && groups.size === 0) groups.set('', [])
+    const emptyRow = allCols.map((c) => defaultValue(c.type))
+    ctxs = [...groups.values()].map((g) => ({ row: g[0] ?? emptyRow, group: g }))
+  } else ctxs = rows.map((r) => ({ row: r }))
+
+  // Compile everything (this registers window slots).
+  const outputName = (e: Expr): string => {
+    if (e.alias) return e.alias
+    // `t.col` is named `col` when `t` qualifies a table (not for Nested `a.b` columns).
+    if (e.k === 'id' && e.parts.length > 1 && !rel.cols.some((c) => c.name === e.parts.join('.'))) {
+      const qual = e.parts.slice(0, -1).join('.')
+      if (rel.cols.some((c) => c.quals.includes(qual))) return e.parts[e.parts.length - 1] as string
+    }
+    return exprName(e)
+  }
+  const outputs = selectItems.map((e) => ({ name: outputName(e), c: compile(e, final) }))
+  const having = sel.having ? compile(sel.having, final) : null
+  const qualify = sel.qualify ? compile(sel.qualify, final) : null
+  const outputIndex = (e: Expr): number => {
+    if (e.k === 'id' && e.parts.length === 1) {
+      const i = outputs.findIndex((o) => o.name === e.parts[0])
+      if (i >= 0) return i
+    }
+    if (e.k === 'lit' && typeof e.v === 'number' && Number.isInteger(e.v) && e.v >= 1 && e.v <= outputs.length && !e.alias) return e.v - 1
+    return outputs.findIndex((o) => o.name === exprName(e))
+  }
+  const orderSpec = (sel.orderBy ?? []).map((o) => {
+    const oi = outputIndex(o.e)
+    return { o, oi, c: oi >= 0 ? null : compile(o.e, final) }
+  })
+
+  if (having) ctxs = ctxs.filter((c) => truthy(having.ev(c)))
+  if (final.slots.length) computeWindows(final.slots, ctxs, s)
+  if (qualify) ctxs = ctxs.filter((c) => truthy(qualify.ev(c)))
+
+  let out = ctxs.map((c) => ({
+    vals: outputs.map((o) => o.c.ev(c)),
+    keys: orderSpec.map((x) => (x.c ? x.c.ev(c) : undefined)),
+  }))
+  for (const r of out) orderSpec.forEach((x, k) => {
+    if (x.oi >= 0) r.keys[k] = r.vals[x.oi]
+  })
+
+  if (sel.distinct) {
+    const seen = new Set<string>()
+    out = out.filter((r) => {
+      const k = rowKey(r.vals)
+      if (seen.has(k)) return false
+      seen.add(k)
+      return true
+    })
+  }
+  if (orderSpec.length) {
+    const idx = out.map((_, i) => i)
+    idx.sort((a, b) => {
+      for (let k = 0; k < orderSpec.length; k++) {
+        const { o } = orderSpec[k] as (typeof orderSpec)[number]
+        const c = cmpOrder((out[a] as (typeof out)[number]).keys[k], (out[b] as (typeof out)[number]).keys[k], o.desc, o.nullsFirst)
+        if (c) return c
+      }
+      return a - b
+    })
+    out = idx.map((i) => out[i] as (typeof out)[number])
+  }
+  const cols: Col[] = outputs.map((o) => ({ name: o.name, type: o.c.type, quals: [] }))
+  let resultRows = out.map((r) => r.vals)
+  const fillIdx = orderSpec.findIndex((x) => x.o.fill)
+  if (fillIdx >= 0) resultRows = withFill(resultRows, out.map((r) => r.keys), orderSpec, fillIdx, cols, final)
+
+  if (sel.limitBy) {
+    const by = sel.limitBy.by.map((e) => {
+      const oi = outputIndex(e)
+      if (oi < 0) throw new CHError(47, `LIMIT BY expression ${exprName(e)} must be in the SELECT list`)
+      return oi
+    })
+    const counts = new Map<string, number>()
+    const { n, offset } = sel.limitBy
+    resultRows = resultRows.filter((r) => {
+      const k = rowKey(by.map((i) => r[i]))
+      const c = (counts.get(k) ?? 0) + 1
+      counts.set(k, c)
+      return c > offset && c <= offset + n
+    })
+  }
+  if (sel.limit || sel.offset) {
+    const sc = scopeFor(s, [], new Map(), ctes, null)
+    const off = sel.offset ? toNumber(evalConst(compile(sel.offset, sc))) : 0
+    const lim = sel.limit ? toNumber(evalConst(compile(sel.limit, sc))) : Number.POSITIVE_INFINITY
+    resultRows = resultRows.slice(off, off + lim)
+  }
+  return { cols, rows: resultRows }
+}
+
+function withFill(
+  rows: unknown[][],
+  keys: unknown[][],
+  orderSpec: { o: OrderItem; oi: number }[],
+  fillIdx: number,
+  cols: Col[],
+  sc: Scope
+): unknown[][] {
+  const spec = orderSpec[fillIdx] as { o: OrderItem; oi: number }
+  const col = spec.oi
+  if (col < 0) return rows
+  const type = (cols[col] as Col).type
+  const fill = spec.o.fill as NonNullable<OrderItem['fill']>
+  const desc = spec.o.desc
+  const ev = (e: Expr | undefined) => (e ? compile(e, sc) : null)
+  const fromC = ev(fill.from)
+  const toC = ev(fill.to)
+  const stepC = ev(fill.step)
+  const toKeyNum = (v: unknown, t: CHType) => (isDate(t) && !isDate(type) ? toNumber(v) * DAY : !isDate(t) && isDate(type) ? Math.floor(toNumber(v) / DAY) : toNumber(v))
+  let step = 1
+  let monthStep = 0
+  if (stepC) {
+    const sv = toNumber(stepC.ev({ row: [] }))
+    const sb = bare(stepC.type).base
+    const unitSecs: Record<string, number> = { IntervalSecond: 1, IntervalMinute: 60, IntervalHour: 3600, IntervalDay: DAY, IntervalWeek: 7 * DAY }
+    if (sb === 'IntervalMonth' || sb === 'IntervalQuarter' || sb === 'IntervalYear') monthStep = sv * (sb === 'IntervalYear' ? 12 : sb === 'IntervalQuarter' ? 3 : 1)
+    else if (unitSecs[sb]) step = (sv * (unitSecs[sb] as number)) / (isDate(type) ? DAY : 1)
+    else step = sv
+  } else if (isTimeLike(type) && !isDate(type)) step = 1
+  void monthStep
+  const dir = desc ? -1 : 1
+  step = Math.abs(step) * dir
+  // Fill inside groups of the preceding sort keys.
+  const prefix = (i: number) => rowKey((keys[i] as unknown[]).slice(0, fillIdx))
+  const out: unknown[][] = []
+  const groupsOrder: string[] = []
+  const groups = new Map<string, unknown[][]>()
+  rows.forEach((r, i) => {
+    const k = prefix(i)
+    if (!groups.has(k)) {
+      groups.set(k, [])
+      groupsOrder.push(k)
+    }
+    ;(groups.get(k) as unknown[][]).push(r)
+  })
+  if (!rows.length) groupsOrder.push('')
+  for (const k of groupsOrder) {
+    const g = groups.get(k) ?? []
+    const template = g[0] ?? cols.map((c) => defaultValue(c.type))
+    const blank = (v: number) => {
+      const r = cols.map((c) => defaultValue(c.type))
+      orderSpec.slice(0, fillIdx).forEach((x) => {
+        if (x.oi >= 0) r[x.oi] = template[x.oi]
+      })
+      r[col] = v
+      return r
+    }
+    let cur = fromC ? toKeyNum(fromC.ev({ row: [] }), fromC.type) : g.length ? toNumber((g[0] as unknown[])[col]) : Number.NaN
+    const end = toC ? toKeyNum(toC.ev({ row: [] }), toC.type) : null
+    if (Number.isNaN(cur)) continue
+    const before = (a: number, b: number) => (dir > 0 ? a < b : a > b)
+    for (const r of g) {
+      const v = toNumber(r[col])
+      while (before(cur, v)) {
+        out.push(blank(cur))
+        cur += step
+      }
+      out.push(r)
+      if (!before(v, cur)) cur = v + step
+    }
+    if (end !== null) {
+      while (before(cur, end)) {
+        out.push(blank(cur))
+        cur += step
+      }
+    }
+  }
+  return out
+}
+
+export { tupleElements }

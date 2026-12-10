@@ -1,0 +1,28 @@
+{
+  "name": "fakehouse",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A fake ClickHouse HTTP server for demos: system tables, formats, version matrix and a simulated cluster, running on Cloudflare Workers.",
+  "license": "GPL-3.0-only",
+  "packageManager": "pnpm@10.18.0",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "bun test test/unit --isolate",
+    "test:differential": "bun test test/differential --isolate",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "build:schemas": "bun scripts/build-schemas.ts",
+    "extract:corpus": "bun scripts/extract-corpus.ts",
+    "record:oracle": "bun scripts/record-oracle.ts",
+    "diff:report": "bun scripts/diff-report.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.3.14",
+    "@cloudflare/workers-types": "^4.20260603.1",
+    "@types/bun": "latest",
+    "typescript": "^6.0.0",
+    "wrangler": "^4.143.1"
+  }
+}

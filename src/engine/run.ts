@@ -1,0 +1,154 @@
+/** Entry point: run one SQL statement against the simulated cluster. */
+
+import { CLUSTER_NAME, type ClusterConfig, clusterInstances } from '../cluster'
+import { CHError } from '../errors'
+import { type FixtureCtx, type InstanceInfo, systemTable, userTable } from '../data/fixtures'
+import { DATABASES, USER_TABLES } from '../data/model'
+import { profileFor } from '../data/schema'
+import { parse } from '../sql/parser'
+import type { Statement } from '../sql/ast'
+import { parseType } from '../types'
+import { parseVersion, type ClickHouseVersion } from '../versions'
+import type { Catalog, Col, Relation, Session } from './compile'
+import { executeQuery } from './executor'
+import { unknownDatabase, unknownTable } from './messages'
+
+export interface RunOptions {
+  cluster: ClusterConfig
+  instance: number
+  /** Version override for this request (X-ClickHouse-Version). */
+  version?: string
+  params?: Record<string, string>
+  settings?: Record<string, string>
+  /** Epoch seconds; defaults to Date.now(). */
+  now?: number
+}
+
+export interface RunResult {
+  cols: Col[]
+  rows: unknown[][]
+  statement: Statement
+  instance: InstanceInfo
+}
+
+const NUMBERS_CAP = 100_000
+
+/** The analyzer is on by default from 24.3 and can be switched off per query. */
+function analyzerOn(v: ClickHouseVersion, settings: Record<string, string>): boolean {
+  const off = settings.enable_analyzer ?? settings.allow_experimental_analyzer
+  if (off === '0' || off === 'false') return false
+  return v.major > 24 || (v.major === 24 && v.minor >= 3)
+}
+
+function relation(cols: [string, string][], rows: unknown[][], hidden: string[] = []): Relation {
+  return { cols: cols.map(([name, type]) => ({ name, type: parseType(type), quals: [], hidden: hidden.includes(name) || undefined })), rows }
+}
+
+class FixtureCatalog implements Catalog {
+  constructor(
+    private readonly instances: InstanceInfo[],
+    private readonly cfg: ClusterConfig,
+    private readonly now: number,
+    private readonly settings: Record<string, string>
+  ) {}
+
+  private ctx(s: Session): FixtureCtx {
+    const inst = this.instances[s.instance] as InstanceInfo
+    return { inst, cluster: { name: CLUSTER_NAME, instances: this.instances }, now: this.now, profile: profileFor(inst.version) }
+  }
+
+  table(db: string, name: string, s: Session, limitHint?: number): Relation {
+    const ctx = this.ctx(s)
+    if (db === 'system') {
+      if (name === 'numbers' || name === 'numbers_mt' || name === 'zeros') {
+        const n = Math.min(limitHint ?? NUMBERS_CAP, NUMBERS_CAP)
+        const col = name === 'zeros' ? 'zero' : 'number'
+        return relation([[col, name === 'zeros' ? 'UInt8' : 'UInt64']], Array.from({ length: n }, (_, i) => [name === 'zeros' ? 0 : i]))
+      }
+      if (!ctx.profile.columns[`system.${name}`]) throw unknownTable(s, db, name)
+      const t = systemTable(name, ctx)
+      return relation(t.cols, t.rows, ctx.profile.aliasColumns?.[`system.${name}`])
+    }
+    if (!DATABASES.some((d) => d.name === db)) throw unknownDatabase(s, db)
+    const t = userTable(db, name, ctx)
+    if (!t) throw unknownTable(s, db, name)
+    return relation(t.cols, t.rows)
+  }
+
+  tableNames(db: string, s: Session): string[] {
+    if (db === 'system') return Object.keys(this.ctx(s).profile.columns).map((k) => k.slice('system.'.length))
+    return USER_TABLES.filter((t) => t.database === db).map((t) => t.name)
+  }
+
+  fanOut(cluster: string, s: Session, fn: (s: Session) => Relation): Relation {
+    if (cluster !== CLUSTER_NAME && cluster !== '__remote__') throw new CHError(701, `Requested cluster '${cluster}' not found`)
+    const targets = cluster === '__remote__' ? [s.instance] : this.instances.map((i) => i.index)
+    const skip = this.settings.skip_unavailable_shards === '1'
+    const parts: Relation[] = []
+    for (const index of targets) {
+      if (this.cfg.down.has(index)) {
+        if (skip) continue
+        const host = (this.instances[index] as InstanceInfo).hostName
+        throw new CHError(279, `All connection tries failed. Log: \n\nCode: 210. DB::NetException: Connection refused (${host}:9000). (NETWORK_ERROR)\n`)
+      }
+      const inst = this.instances[index] as InstanceInfo
+      parts.push(fn({ ...s, instance: index, env: { ...s.env, hostName: inst.hostName, uptime: inst.uptime, version: inst.version, zkSessionUptime: inst.uptime - 5 } }))
+    }
+    const first = parts[0]
+    if (!first) return { cols: [], rows: [] }
+    return { cols: first.cols, rows: parts.flatMap((p) => p.rows) }
+  }
+}
+
+/** Rewrite the few non-SELECT read statements dashboards send into SELECTs. */
+function rewriteShow(sql: string): string | null {
+  const body = sql.replace(/^\s*(\/\*[\s\S]*?\*\/\s*)*/, '').trim().replace(/;\s*$/, '')
+  let m = /^SHOW\s+DATABASES\b(.*)$/is.exec(body)
+  if (m) return `SELECT name FROM system.databases${m[1]}`
+  m = /^SHOW\s+TABLES(?:\s+(?:FROM|IN)\s+(\w+))?\b(.*)$/is.exec(body)
+  if (m) return `SELECT name FROM system.tables WHERE database = '${m[1] ?? 'default'}'${m[2]}`
+  m = /^(?:DESCRIBE|DESC)\s+(?:TABLE\s+)?(?:(\w+)\.)?(\w+)\b(.*)$/is.exec(body)
+  if (m) return `SELECT name, type, '' AS default_type, '' AS default_expression, comment, '' AS codec_expression, '' AS ttl_expression FROM system.columns WHERE database = '${m[1] ?? 'default'}' AND table = '${m[2]}'${m[3]}`
+  m = /^EXISTS\s+(?:TABLE\s+)?(?:(\w+)\.)?(\w+)\b(.*)$/is.exec(body)
+  if (m) return `SELECT toUInt8(count() > 0) AS result FROM system.tables WHERE database = '${m[1] ?? 'default'}' AND name = '${m[2]}'${m[3]}`
+  return null
+}
+
+export function isWrite(sql: string): 'insert' | 'ddl' | null {
+  const body = sql.replace(/^\s*(\/\*[\s\S]*?\*\/\s*|--[^\n]*\n\s*)*/, '').trimStart()
+  if (/^INSERT\b/i.test(body)) return 'insert'
+  if (/^(CREATE|DROP|ALTER|TRUNCATE|RENAME|OPTIMIZE|KILL|SYSTEM|GRANT|REVOKE|ATTACH|DETACH|DELETE|UPDATE|SET\s+ROLE)\b/i.test(body)) return 'ddl'
+  return null
+}
+
+export function runSql(sql: string, opts: RunOptions): RunResult {
+  const now = opts.now ?? Date.now() / 1000
+  const instances = clusterInstances(opts.cluster, now, opts.version)
+  const inst = instances[opts.instance]
+  if (!inst) throw new CHError(36, `Instance ${opts.instance} does not exist`)
+  const settings = opts.settings ?? {}
+  const profile = profileFor(inst.version)
+  const statement = parse(rewriteShow(sql) ?? sql)
+  const merged = { ...settings, ...Object.fromEntries(Object.entries(statement.settings).map(([k, v]) => [k, String(v)])) }
+  const version = parseVersion(inst.version)
+  const session: Session = {
+    env: {
+      tz: merged.session_timezone || 'UTC',
+      now,
+      hostName: inst.hostName,
+      version: inst.version,
+      uptime: inst.uptime,
+      errorName: (code) => profile.errorNames[String(code)] ?? '',
+      zkSessionUptime: inst.uptime - 5,
+    },
+    catalog: new FixtureCatalog(instances, opts.cluster, now, merged),
+    params: opts.params ?? {},
+    version,
+    analyzer: analyzerOn(version, merged),
+    sql,
+    scalarCache: new Map(),
+    instance: inst.index,
+  }
+  const rel = executeQuery(statement.query, session)
+  return { cols: rel.cols, rows: rel.rows, statement, instance: inst }
+}
