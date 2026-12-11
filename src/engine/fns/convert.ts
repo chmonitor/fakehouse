@@ -1,10 +1,34 @@
-// Type conversions: toFixedString, toDecimal*, toInt128/256, toUInt128/256, *OrDefault, reinterpretAs*, makeDate*, bin, unhex.
+// Type conversions: toFixedString, toDecimal*, toInt128/256, toUInt128/256, *OrDefault, accurateCast*, reinterpret*, toBFloat16, toInterval, bin, unhex.
 // Import values only from ../../types and ../values; import types from ../functions with `import type` (it imports this file).
 import { CHError } from '../../errors'
-import { bare, type CHType, decimalScale, INT_BITS, isFloat, isUnsigned, makeNullable, T, typeToString } from '../../types'
-import type { Arg, ScalarDef } from '../functions'
+import {
+  bare,
+  type CHType,
+  decimalScale,
+  defaultValue,
+  dt64Precision,
+  hasNullable,
+  INT_BITS,
+  inner,
+  isDate,
+  isDateTime,
+  isDateTime64,
+  isDecimal,
+  isFloat,
+  isInt,
+  isNumber,
+  isStringType,
+  isUnsigned,
+  makeNullable,
+  parseType,
+  T,
+  typeTimezone,
+  typeToString,
+} from '../../types'
+import type { Arg, Env, ScalarDef } from '../functions'
+import { valueText } from '../text'
 import { DAY, parseDate, parseDateTime, toNumber, tzOffset } from '../values'
-import { narrow, S } from './util'
+import { enc, narrow, S } from './util'
 
 const need = (a: Arg[], n = 1) => {
   if (a.length < n) throw new CHError(42, `Number of arguments doesn't match: passed ${a.length}, should be at least ${n}`)
@@ -163,6 +187,63 @@ export const CONVERT_FUNCTIONS: Record<string, ScalarDef> = {
   },
 }
 
+/** Bytes of a value as the server would hold them, decoded the way fakehouse keeps binary strings. */
+// The server's JSON writer turns a run of invalid UTF-8 bytes into one replacement character.
+const bytesText = (b: number[]) => new TextDecoder().decode(new Uint8Array(b)).replace(/\ufffd+/g, '\ufffd')
+
+CONVERT_FUNCTIONS.unbin = {
+  ret: (a) => {
+    need(a)
+    return S
+  },
+  run: (v) => {
+    // Any character but '0' counts as a 1 bit; the digits are right-aligned to whole bytes.
+    const bits = [...String(v[0])].map((c) => (c === '0' ? '0' : '1')).join('')
+    const padded = bits.padStart(Math.ceil(bits.length / 8) * 8, '0')
+    return bytesText([...padded.matchAll(/.{8}/g)].map((m) => Number.parseInt(m[0], 2)))
+  },
+}
+CONVERT_FUNCTIONS.bitSlice = {
+  ret: (a) => {
+    need(a, 2)
+    if (a.length > 3) throw new CHError(42, `Number of arguments for function bitSlice doesn't match: passed ${a.length}`)
+    if (!/String$/.test(bare((a[0] as Arg).type).base)) throw bad('bitSlice', (a[0] as Arg).type)
+    return S
+  },
+  run: (v) => {
+    const bits = [...new TextEncoder().encode(String(v[0]))].map((b) => b.toString(2).padStart(8, '0')).join('')
+    const off = Number(v[1])
+    const from = off > 0 ? off - 1 : bits.length + off
+    const to = v.length > 2 ? (Number(v[2]) >= 0 ? from + Number(v[2]) : bits.length + Number(v[2])) : bits.length
+    const part = bits.slice(Math.max(from, 0), Math.max(to, 0))
+    return bytesText([...part.padEnd(Math.ceil(part.length / 8) * 8, '0').matchAll(/.{8}/g)].map((m) => Number.parseInt(m[0], 2)))
+  },
+}
+CONVERT_FUNCTIONS.toDecimalString = {
+  ret: (a) => {
+    need(a, 2)
+    if (!isNumber((a[0] as Arg).type)) throw bad('toDecimalString', (a[0] as Arg).type)
+    return S
+  },
+  run: (v) => {
+    const s = Number(v[1])
+    if (s > 77) throw new CHError(69, `Scale ${s} is out of bounds`)
+    return typeof v[0] === 'bigint' ? `${v[0]}${s ? `.${'0'.repeat(s)}` : ''}` : toNumber(v[0]).toFixed(s)
+  },
+}
+CONVERT_FUNCTIONS.isDecimalOverflow = {
+  ret: (a) => {
+    need(a)
+    if (!isDecimal((a[0] as Arg).type)) throw bad('isDecimalOverflow', (a[0] as Arg).type)
+    return T('UInt8')
+  },
+  run: (v, a) => {
+    const t = typeToString(bare((a[0] as Arg).type))
+    const precision = v.length > 1 ? Number(v[1]) : Number(/\((\d+)/.exec(t)?.[1])
+    return Number(Math.abs(toNumber(v[0])) * 10 ** decimalScale(bare((a[0] as Arg).type)) >= 10 ** precision)
+  },
+}
+
 for (const name of ['Int8', 'Int16', 'Int32', 'Int64', 'UInt8', 'UInt16', 'UInt32', 'UInt64'])
   family(name, T(name), intParser(T(name), true), CONVERT_FUNCTIONS, ['default'])
 for (const name of ['Int128', 'Int256', 'UInt128', 'UInt256']) {
@@ -222,4 +303,249 @@ for (const [bits, p] of [
       return Math.trunc(x * f) / f
     },
   }
+}
+
+// ---- reinterpret: the little-endian bytes a value occupies in memory, read back as another type ----
+
+/** Bytes a value of this type occupies (Decimals by precision). */
+function widthOf(t: CHType): number {
+  const b = bare(t)
+  const bits = INT_BITS[b.base]
+  if (bits) return bits / 8
+  if (b.base.startsWith('Decimal')) {
+    const p = Number((b.args[0] as { lit: string }).lit)
+    return p <= 9 ? 4 : p <= 18 ? 8 : p <= 38 ? 16 : 32
+  }
+  if (b.base === 'FixedString') return Number((b.args[0] as { lit: string }).lit)
+  return { Bool: 1, Date: 2, BFloat16: 2, Float32: 4, Date32: 4, DateTime: 4, IPv4: 4, Float64: 8, DateTime64: 8, UUID: 16 }[b.base] ?? 0
+}
+
+/** A type from text, with DecimalN(S) spelled the way ClickHouse prints it. */
+const parseTarget = (s: string) =>
+  parseType(s.replace(/Decimal(32|64|128|256)\((\d+)\)/g, (_, w, sc) => `Decimal(${{ 32: 9, 64: 18, 128: 38, 256: 76 }[w as '32']}, ${sc})`))
+
+const leBytes = (n: bigint, w: number) => Array.from({ length: w }, (_, i) => Number((n >> BigInt(8 * i)) & 0xffn))
+const fromLe = (b: number[], w: number) => b.slice(0, w).reduceRight((n, x) => (n << 8n) | BigInt(x), 0n)
+/** UUIDs are two little-endian 64-bit words. */
+const swapHalves = (b: number[]) => [...b.slice(0, 8).reverse(), ...b.slice(8).reverse()]
+
+function bytesOf(v: unknown, t: CHType): number[] {
+  const b = bare(t)
+  const w = widthOf(b)
+  if (typeof v === 'string' && isStringType(b)) return [...enc.encode(v)]
+  if (Array.isArray(v)) return v.flatMap((x) => bytesOf(x, inner(b)))
+  if (b.base === 'UUID') return swapHalves([...String(v).replace(/-/g, '').matchAll(/../g)].map((m) => Number.parseInt(m[0], 16)))
+  let n: bigint
+  if (b.base === 'IPv4') n = (v as string).split('.').reduce((s, p) => s * 256n + BigInt(p), 0n)
+  else if (b.base === 'BFloat16') n = floatBits(v as number, 4) >> 16n
+  else if (isFloat(b)) n = floatBits(v as number, w)
+  else if (isDecimal(b)) n = BigInt(Math.round(toNumber(v) * 10 ** decimalScale(b)))
+  else if (b.base === 'DateTime64') n = BigInt(Math.round(toNumber(v) * 10 ** dt64Precision(b)))
+  else n = toBig(v) ?? 0n
+  return leBytes(BigInt.asUintN(w * 8, n), w)
+}
+
+function fromBytes(bytes: number[], t: CHType): unknown {
+  const b = bare(t)
+  const w = widthOf(b)
+  if (b.base === 'String') return bytesText(bytes).replace(/\0+$/, '')
+  if (b.base === 'FixedString') return bytesText(Array.from({ length: w }, (_, i) => bytes[i] ?? 0))
+  if (b.base === 'UUID') {
+    const hex = swapHalves(Array.from({ length: 16 }, (_, i) => bytes[i] ?? 0))
+      .map((x) => x.toString(16).padStart(2, '0'))
+      .join('')
+    return hex.replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-')
+  }
+  const n = fromLe(bytes, w)
+  if (isFloat(b)) {
+    const view = new DataView(new ArrayBuffer(8))
+    if (w === 8) view.setBigUint64(0, n)
+    else view.setUint32(0, Number(n) * (w === 2 ? 65536 : 1))
+    return w === 8 ? view.getFloat64(0) : view.getFloat32(0)
+  }
+  if (b.base === 'Date' || b.base === 'DateTime') return Number(n)
+  if (b.base === 'Date32') return Number(BigInt.asIntN(32, n))
+  if (b.base === 'DateTime64') return Number(BigInt.asIntN(64, n)) / 10 ** dt64Precision(b)
+  if (isDecimal(b)) return Number(BigInt.asIntN(w * 8, n)) / 10 ** decimalScale(b)
+  return narrow(isUnsigned(b) ? n : BigInt.asIntN(w * 8, n))
+}
+
+/** reinterpret needs a fixed-size source (text counts too) and refuses text for FixedString, whose size could not be checked. */
+function reinterpretRet(fn: string, to: CHType, src: Arg) {
+  const s = bare(src.type)
+  if (!(widthOf(s) || isStringType(s) || s.base === 'Array') || (to.base === 'FixedString' && s.base === 'String')) throw bad(fn, src.type)
+  return to
+}
+
+const reinterpretDef = (fn: string, target: (a: Arg[]) => CHType): ScalarDef => ({
+  ret: (a) => {
+    if (a.length !== 1) throw new CHError(42, `Number of arguments for function ${fn} doesn't match: passed ${a.length}, should be 1`)
+    return reinterpretRet(fn, target(a), a[0] as Arg)
+  },
+  run: (v, a, ret) => fromBytes(bytesOf(v[0], (a[0] as Arg).type), ret),
+})
+for (const name of [...Object.keys(INT_BITS), 'Float32', 'Float64', 'BFloat16', 'Date', 'DateTime', 'String', 'UUID'])
+  CONVERT_FUNCTIONS[`reinterpretAs${name}`] = reinterpretDef(`reinterpretAs${name}`, () => T(name))
+CONVERT_FUNCTIONS.reinterpretAsFixedString = reinterpretDef('reinterpretAsFixedString', (a) => T(`FixedString(${widthOf((a[0] as Arg).type)})`))
+CONVERT_FUNCTIONS.reinterpret = {
+  ret: (a) => {
+    need(a, 2)
+    if (a.length !== 2 || !a[1]?.konst || typeof a[1].value !== 'string') throw bad('reinterpret', (a[1] as Arg).type, 2)
+    return reinterpretRet('reinterpret', parseTarget(a[1].value), a[0] as Arg)
+  },
+  run: (v, a, ret) => fromBytes(bytesOf(v[0], (a[0] as Arg).type), ret),
+}
+
+// ---- accurateCast: CAST that fails instead of wrapping or truncating ----
+
+/** Error code per target when the value does not fit: text that does not parse differs from a number out of range. */
+function exact(v: unknown, from: CHType, to: CHType, env: Env): unknown {
+  const t = bare(to)
+  const f = bare(from)
+  const text = typeof v === 'string' && isStringType(f)
+  const major = Number.parseInt(env.version, 10)
+  const refuse = (code: number) => new CHError(code, `Value ${String(v)} cannot be accurately converted into type ${typeToString(t)}`)
+  if (isStringType(t)) {
+    const s = typeof v === 'string' ? v : valueText(v, from, env.tz)
+    if (t.base === 'FixedString' && enc.encode(s).length > widthOf(t)) throw new CHError(131, `String too long for type ${typeToString(t)}`)
+    return s
+  }
+  if (t.base === 'Bool') {
+    if (!text) return truthyNumber(v)
+    if (!/^(true|false|1|0)$/i.test(v as string)) throw refuse(467)
+    return /^(true|1)$/i.test(v as string)
+  }
+  // A Nullable target takes the default before 24, NULL until 26, and fails from 26 on.
+  const badIp = (code: number) => {
+    if (!hasNullable(to) || major >= 26) throw refuse(code)
+    return major < 24 ? defaultValue(t) : null
+  }
+  if (t.base === 'IPv4') {
+    if (typeof v === 'number') return [24, 16, 8, 0].map((s) => Math.floor(v / 2 ** s) % 256).join('.')
+    if (!/^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)$/.test(v as string)) return badIp(675)
+    return v
+  }
+  if (t.base === 'IPv6') {
+    const s = String(v)
+    if (/^\d+(\.\d+){3}$/.test(s)) return `::ffff:${s}`
+    if (
+      !/^[\da-f:]+$/i.test(s) ||
+      !s.includes(':') ||
+      /:::|^:[^:]|[^:]:$/.test(s) ||
+      (s.match(/::/g) ?? []).length > 1 ||
+      s.split(':').some((g) => g.length > 4)
+    )
+      return badIp(676)
+    return s.toLowerCase()
+  }
+  if (t.base === 'UUID') {
+    if (!/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(String(v))) throw refuse(6)
+    return v
+  }
+  if (isDate(t) || isDateTime(t) || isDateTime64(t)) {
+    if (text) {
+      const r = isDate(t) ? parseDate(v as string) : parseDateTime(v as string, typeTimezone(t) ?? env.tz)
+      if (r === null) throw refuse(isDate(t) ? 38 : 41)
+      return t.base === 'Date' ? Math.min(r, 65535) : r
+    }
+    let n = toNumber(v)
+    if (major < 24 && !isDate(f) && !isDateTime(f) && !isDateTime64(f)) throw refuse(70)
+    if (isDate(t) && isDateTime(f)) n = Math.floor(n / DAY)
+    else if (!isDate(t) && isDate(f)) n = n * DAY - tzOffset(n * DAY, typeTimezone(t) ?? env.tz)
+    const [lo, hi] = isDateTime64(t) ? [-Infinity, Infinity] : isDateTime(t) ? [0, 2 ** 32 - 1] : t.base === 'Date' ? [0, 65535] : [-25567, 120529]
+    if (!(n >= lo && n <= hi)) throw refuse(70)
+    return isDateTime64(t) ? n : Math.floor(n)
+  }
+  if (isDecimal(t)) {
+    const x = text ? Number(v) : toNumber(v)
+    const f = 10 ** decimalScale(t)
+    if (Number.isNaN(x) || (text && !v)) throw refuse(6)
+    // The limit is the storage integer, not the precision.
+    if (Math.abs(x) * f >= 2 ** (8 * widthOf(t) - 1)) throw refuse(407)
+    return Math.trunc(Number((x * f).toPrecision(15))) / f
+  }
+  if (isFloat(t)) {
+    const x = text ? (/^\s*[+-]?(\d|inf|nan|\.\d)/i.test(v as string) ? Number(v) : Number.NaN) : toNumber(v)
+    if (text && Number.isNaN(x) && !/nan/i.test(v as string)) throw refuse(6)
+    return t.base === 'Float64' ? x : t.base === 'Float32' ? Math.fround(x) : bf16(x)
+  }
+  if (isInt(t)) {
+    const bits = INT_BITS[t.base] as number
+    const lo = isUnsigned(t) ? 0n : -(2n ** BigInt(bits - 1))
+    const hi = isUnsigned(t) ? 2n ** BigInt(bits) - 1n : 2n ** BigInt(bits - 1) - 1n
+    const n = f.base === 'UUID' ? BigInt(`0x${String(v).replace(/-/g, '')}`) : text ? (/^[+-]?\d+$/.test(v as string) ? BigInt(v as string) : null) : toBig(v)
+    // Before 24 text wraps like a plain cast, and a minus sign on an unsigned type is a number parse error.
+    if (text && major < 24 && n !== null) {
+      if (n < 0n && isUnsigned(t)) throw refuse(72)
+      return narrow(isUnsigned(t) ? BigInt.asUintN(bits, n) : BigInt.asIntN(bits, n))
+    }
+    if (f.base === 'UUID' && (major < 24 || t.base !== 'UInt128')) throw new CHError(48, 'Conversion from UUID is not supported')
+    // From a float, the 128 and 256 bit types only take what fits 64 bits.
+    if (n === null || n < lo || n > hi || (isFloat(f) && bits > 64 && (n >= 2n ** 64n || n <= -(2n ** 64n)))) throw refuse(text ? 6 : 70)
+    return narrow(n)
+  }
+  throw new CHError(48, `accurateCast to ${typeToString(t)} is not supported`)
+}
+const truthyNumber = (v: unknown) => toNumber(v) !== 0
+
+type CastMode = 'throw' | 'null' | 'default'
+for (const [fn, mode] of [
+  ['accurateCast', 'throw'],
+  ['accurateCastOrNull', 'null'],
+  ['accurateCastOrDefault', 'default'],
+] as [string, CastMode][]) {
+  CONVERT_FUNCTIONS[fn] = {
+    ret: (a) => {
+      if (a.length < 2 || a.length > (mode === 'default' ? 3 : 2))
+        throw new CHError(42, `Number of arguments for function ${fn} doesn't match: passed ${a.length}`)
+      if (!a[1]?.konst || typeof a[1].value !== 'string') throw bad(fn, (a[1] as Arg).type, 2)
+      const t = parseTarget(a[1].value)
+      return mode === 'null' ? makeNullable(t) : t
+    },
+    run: (v, a, ret, env) => {
+      try {
+        return exact(v[0], (a[0] as Arg).type, ret, env)
+      } catch (e) {
+        if (!(e instanceof CHError) || mode === 'throw' || (e.code === 467 && Number.parseInt(env.version, 10) < 24)) throw e
+        if (mode === 'null') return null
+        const d = v.length > 2 ? v[2] : defaultValue(ret)
+        return d === '' && bare(ret).base === 'FixedString' ? '\0'.repeat(widthOf(ret)) : d
+      }
+    },
+  }
+}
+
+// ---- BFloat16: Float32 with the low 16 mantissa bits rounded away (to nearest even) ----
+
+const f32 = new Float32Array(1)
+const u32 = new Uint32Array(f32.buffer)
+// ClickHouse drops the low mantissa bits instead of rounding.
+function bf16(x: number): number {
+  f32[0] = x
+  u32[0] = (u32[0] as number) & 0xffff0000
+  return f32[0] as number
+}
+family(
+  'BFloat16',
+  T('BFloat16'),
+  (x) => {
+    const n = typeof x === 'string' ? (x.trim() === '' ? Number.NaN : Number(x)) : toNumber(x)
+    return Number.isNaN(n) && typeof x === 'string' ? undefined : bf16(n)
+  },
+  CONVERT_FUNCTIONS,
+  ['throw', 'zero', 'null']
+)
+
+// ---- toInterval(x, 'unit') ----
+
+const UNITS = ['nanosecond', 'microsecond', 'millisecond', 'second', 'minute', 'hour', 'day', 'week', 'month', 'quarter', 'year']
+CONVERT_FUNCTIONS.toInterval = {
+  ret: (a) => {
+    if (a.length !== 2) throw new CHError(42, `Number of arguments for function toInterval doesn't match: passed ${a.length}, should be 2`)
+    const unit = a[1]?.konst && typeof a[1].value === 'string' ? a[1].value.toLowerCase() : null
+    if (unit === null) throw bad('toInterval', (a[1] as Arg).type, 2)
+    if (!UNITS.includes(unit)) throw new CHError(36, `Unexpected interval kind: ${a[1]?.value}`)
+    return T(`Interval${unit[0]?.toUpperCase()}${unit.slice(1)}`)
+  },
+  run: (v) => Math.trunc(Number(v[0])),
 }

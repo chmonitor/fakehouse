@@ -42,8 +42,8 @@ import {
   typeToString,
 } from '../types'
 import { type ClickHouseVersion, meetsMinVersion } from '../versions'
-import { aggregateType, type ResolvedAgg, resolveAggregate, runAggregate } from './aggregates'
-import { type Arg, CASE_INSENSITIVE, type Env, lookupFunction } from './functions'
+import { AggState, aggregateType, type ResolvedAgg, resolveAggregate, runAggregate, stateOf, stateRows } from './aggregates'
+import { type Arg, CASE_INSENSITIVE, defaultFor, type Env, lookupFunction } from './functions'
 import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError, unknownSetting } from './messages'
 import { exprName } from './naming'
 import { valueText } from './text'
@@ -78,6 +78,8 @@ export interface Ctx {
   group?: unknown[][]
   win?: unknown[]
   lam?: Record<string, unknown>
+  /** GROUP BY keys a ROLLUP/CUBE subtotal row leaves out (they read as default values). */
+  masked?: Set<number>
 }
 
 export interface Compiled {
@@ -181,10 +183,19 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
   if (isStringType(t)) return typeof v === 'string' ? v : valueText(v, from, env.tz)
   if (t.base === 'Array') {
     const el = inner(t)
-    const src = typeof v === 'string' ? parseLiteralText(v, to) : (v as unknown[])
+    const src = typeof v === 'string' ? parseLiteralText(v, to) : v instanceof Map ? [...v] : (v as unknown[])
     return (src as unknown[]).map((x) => castValue(x, isArray(f) ? inner(f) : T('String'), el, env))
   }
   if (t.base === 'Tuple') return v
+  if (t.base === 'Map' && !(v instanceof Map)) {
+    if (isArray(f)) return new Map(v as [unknown, unknown][])
+    if (isTuple(f)) {
+      const [ks, vs] = v as unknown[][]
+      if (!tupleElements(f).every((e) => isArray(e.type)) || !ks || !vs || tupleElements(f).length !== 2)
+        throw new CHError(53, 'CAST AS Map can only be performed from tuple of arrays or array of tuples')
+      return new Map(ks.map((k, i) => [k, vs[i]]))
+    }
+  }
   if (t.base === 'Bool') return typeof v === 'string' ? v === 'true' || v === '1' : truthy(v)
   if (isDate(t)) {
     if (typeof v === 'string') return parseDate(v) ?? cannotParse(v, to)
@@ -364,6 +375,21 @@ function guarded<R>(name: string, nargs: number, f: () => R): R {
   }
 }
 
+const zones = new Map<string, boolean>()
+function validZone(tz: string): boolean {
+  let ok = zones.get(tz)
+  if (ok === undefined) {
+    try {
+      new Intl.DateTimeFormat('en', { timeZone: tz })
+      ok = true
+    } catch {
+      ok = false
+    }
+    zones.set(tz, ok)
+  }
+  return ok
+}
+
 /** Default NULL / LowCardinality handling around a scalar function. */
 function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string): Compiled {
   const def = lookupFunction(name)
@@ -373,6 +399,22 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     // The real server has it: a call without arguments fails its argument check, anything else is a gap in fakehouse.
     if (args.length === 0) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
     throw new CHError(48, `fakehouse does not implement function ${name}`)
+  }
+  // state + state merges two states; state * k repeats one.
+  if ((name === 'plus' || name === 'multiply') && args.some((a) => stateOf(a.type))) {
+    const [x, y] = args as [Compiled, Compiled]
+    const type = stateOf(x.type) ? x.type : y.type
+    if (name === 'plus' ? typeToString(bare(x.type)) !== typeToString(bare(y.type)) : stateOf(x.type) && stateOf(y.type))
+      throw new CHError(43, `Illegal types ${typeToString(x.type)} and ${typeToString(y.type)} of arguments of function ${name}`)
+    return {
+      type,
+      ev: (c) => {
+        const [a, b] = [x.ev(c), y.ev(c)]
+        if (name === 'plus') return new AggState([...stateRows(a), ...stateRows(b)])
+        const [st, k] = stateOf(x.type) ? [a, b] : [b, a]
+        return new AggState(Array.from({ length: toNumber(k) }, () => stateRows(st)).flat())
+      },
+    }
   }
   const skip = def.nulls === 'skip'
   const onlyNull = args.some((a) => bare(a.type).base === 'Nothing')
@@ -384,7 +426,9 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     value: a.konst ? evalConst(a) : undefined,
   }))
   if (!skip && onlyNull) return konst(T('Nullable(Nothing)'), null)
-  let ret = guarded(name, args.length, () => def.ret(plain))
+  let ret = guarded(name, args.length, () => def.ret(plain, sc.s.env))
+  const tz = typeTimezone(ret)
+  if (tz && !validZone(tz)) throw new CHError(36, `Invalid time zone: ${tz}`)
   if (!skip && nullableArg) ret = makeNullable(ret)
   // ClickHouse's default LowCardinality implementation: LowCardinality (or constant) arguments give a LowCardinality result.
   if (def.lc !== false && lcAll && !isLowCardinality(ret) && canBeInsideLowCardinality(ret)) ret = { base: 'LowCardinality', args: [ret] }
@@ -422,132 +466,156 @@ function lambdaTypes(fnName: string, lam: Expr & { k: 'lambda' }, arrays: Compil
   })
 }
 
-const HIGHER_ORDER = new Set([
-  'arrayMap',
-  'arrayFilter',
-  'arrayExists',
-  'arrayAll',
-  'arrayCount',
-  'arrayFirst',
-  'arrayFirstIndex',
-  'arraySort',
-  'arrayReverseSort',
-  'arraySum',
-  'arrayMax',
-  'arrayMin',
-  'arrayLast',
-])
+type Keyed = (arrT: CHType, el: CHType, body: CHType) => [CHType, (a: unknown[], k: unknown[]) => unknown]
+
+const lastTruthy = (k: unknown[]) => {
+  let i = k.length - 1
+  while (i >= 0 && !truthy(k[i])) i--
+  return i
+}
+/** arrayFirst/arrayLast and their OrNull/Index forms. */
+const find =
+  (last: boolean, mode: 'el' | 'null' | 'index'): Keyed =>
+  (_t, el) => {
+    const pos = (k: unknown[]) => (last ? lastTruthy(k) : k.findIndex(truthy))
+    if (mode === 'index') return [T('UInt32'), (_a, k) => pos(k) + 1]
+    const miss = mode === 'null' ? null : defaultFor(el)
+    return [mode === 'null' ? makeNullable(el) : el, (a, k) => (pos(k) < 0 ? miss : a[pos(k)])]
+  }
+const sortBy =
+  (sign: number): Keyed =>
+  (t) => [
+    t,
+    (a, k) =>
+      a
+        .map((_, i) => i)
+        .sort((x, y) => cmpForSort(k[x], k[y]) * sign)
+        .map((i) => a[i]),
+  ]
+/** arraySplit cuts before each element whose key is true, arrayReverseSplit after it. */
+const split =
+  (after: boolean): Keyed =>
+  (t) => [
+    { base: 'Array', args: [t] },
+    (a, k) => {
+      const out: unknown[][] = []
+      a.forEach((x, i) => {
+        if (!out.length || (!after && i > 0 && truthy(k[i]))) out.push([])
+        ;(out[out.length - 1] as unknown[]).push(x)
+        if (after && truthy(k[i]) && i < a.length - 1) out.push([])
+      })
+      return out
+    },
+  ]
+/** arrayFill keeps elements whose key is true and repeats the last kept one; arrayReverseFill fills from the right. */
+const fill =
+  (rev: boolean): Keyed =>
+  (t) => [
+    t,
+    (a, k) => {
+      const out = [...a]
+      const n = a.length
+      for (let j = 1; j < n; j++) {
+        const i = rev ? n - 1 - j : j
+        if (!truthy(k[i])) out[i] = out[rev ? i + 1 : i - 1]
+      }
+      return out
+    },
+  ]
+
+/** Higher-order functions: the lambda gives one key per element, the function combines elements and keys. */
+const KEYED: Record<string, Keyed> = {
+  arrayMap: (_t, _e, b) => [{ base: 'Array', args: [b] }, (_a, k) => k],
+  arrayFilter: (t) => [t, (a, k) => a.filter((_, i) => truthy(k[i]))],
+  arrayExists: () => [U8, (_a, k) => (k.some(truthy) ? 1 : 0)],
+  arrayAll: () => [U8, (_a, k) => (k.every(truthy) ? 1 : 0)],
+  arrayCount: () => [T('UInt32'), (_a, k) => k.filter(truthy).length],
+  arrayFirst: find(false, 'el'),
+  arrayLast: find(true, 'el'),
+  arrayFirstOrNull: find(false, 'null'),
+  arrayLastOrNull: find(true, 'null'),
+  arrayFirstIndex: find(false, 'index'),
+  arrayLastIndex: find(true, 'index'),
+  arraySort: sortBy(1),
+  arrayReverseSort: sortBy(-1),
+  arrayPartialSort: sortBy(1),
+  arrayPartialReverseSort: sortBy(-1),
+  arraySplit: split(false),
+  arrayReverseSplit: split(true),
+  arrayFill: fill(false),
+  arrayReverseFill: fill(true),
+  arrayCompact: (t) => [t, (a, k) => a.filter((_, i) => i === 0 || cmpForSort(k[i], k[i - 1]) !== 0)],
+}
+/** f(lambda, arrays) is f(arrayMap(lambda, arrays)). */
+const MAPPED = new Set(['arraySum', 'arrayAvg', 'arrayProduct', 'arrayMax', 'arrayMin', 'arrayCumSum', 'arrayCumSumNonNegative', 'arrayDifference'])
 
 function compileHigherOrder(e: Expr & { k: 'fn' }, sc: Scope): Compiled | null {
   const lam = e.args[0]
-  if (!HIGHER_ORDER.has(e.name) || lam?.k !== 'lambda') return null
-  const arrays = e.args.slice(1).map((a) => compile(a, sc))
-  const types = lambdaTypes(e.name, lam, arrays)
+  const name = e.name
+  const fold = name === 'arrayFold'
+  if (lam?.k !== 'lambda' || !(fold || KEYED[name] || MAPPED.has(name))) return null
+  if (!serverHasFunction(sc.s.env.version, name)) throw unknownFunction(sc.s, name, exprName(e))
+  // arrayPartialSort(f, limit, arr): the limit only bounds which elements must be sorted.
+  const rest = e.args.slice(/^arrayPartial/.test(name) ? 2 : 1).map((a) => compile(a, sc))
+  const init = fold ? rest.pop() : undefined
+  const arrays = rest
+  const types = init ? [init.type, ...lambdaTypes(name, { ...lam, params: lam.params.slice(1) }, arrays)] : lambdaTypes(name, lam, arrays)
+  if (lam.params.length !== types.length || arrays.length === 0) throw new CHError(43, `Illegal type of argument of function ${name}`)
   const inner2: Scope = { ...sc, lambda: new Map([...(sc.lambda ?? []), ...lam.params.map((p, i) => [p, types[i] as CHType] as const)]) }
   const body = compile(lam.body, inner2)
-  const apply = (c: Ctx, arrs: unknown[][], i: number) =>
-    body.ev({ ...c, lam: { ...c.lam, ...Object.fromEntries(lam.params.map((p, j) => [p, arrs[j]?.[i]])) } })
-  const run = (c: Ctx): { arrs: unknown[][]; n: number } => {
-    const arrs = arrays.map((a) => (a.ev(c) as unknown[]) ?? [])
-    return { arrs, n: arrs[0]?.length ?? 0 }
+  const params = lam.params
+  const call = (c: Ctx, vals: unknown[]) => {
+    const l: Record<string, unknown> = { ...c.lam }
+    params.forEach((p, j) => {
+      l[p] = vals[j]
+    })
+    return body.ev({ ...c, lam: l })
   }
-  const idx = (n: number) => Array.from({ length: n }, (_, i) => i)
-  const arrT = arrays[0]?.type as CHType
-  switch (e.name) {
-    case 'arrayMap':
-      return {
-        type: { base: 'Array', args: [body.type] },
-        ev: (c) => {
-          const { arrs, n } = run(c)
-          return idx(n).map((i) => apply(c, arrs, i))
-        },
-      }
-    case 'arrayFilter':
-      return {
-        type: bare(arrT),
-        ev: (c) => {
-          const { arrs, n } = run(c)
-          return idx(n)
-            .filter((i) => truthy(apply(c, arrs, i)))
-            .map((i) => arrs[0]?.[i])
-        },
-      }
-    case 'arrayExists':
-      return {
-        type: U8,
-        ev: (c) => {
-          const { arrs, n } = run(c)
-          return idx(n).some((i) => truthy(apply(c, arrs, i))) ? 1 : 0
-        },
-      }
-    case 'arrayAll':
-      return {
-        type: U8,
-        ev: (c) => {
-          const { arrs, n } = run(c)
-          return idx(n).every((i) => truthy(apply(c, arrs, i))) ? 1 : 0
-        },
-      }
-    case 'arrayCount':
-      return {
-        type: T('UInt32'),
-        ev: (c) => {
-          const { arrs, n } = run(c)
-          return idx(n).filter((i) => truthy(apply(c, arrs, i))).length
-        },
-      }
-    case 'arrayFirst':
-      return {
-        type: types[0] as CHType,
-        ev: (c) => {
-          const { arrs, n } = run(c)
-          const i = idx(n).find((j) => truthy(apply(c, arrs, j)))
-          return i === undefined ? '' : arrs[0]?.[i]
-        },
-      }
-    case 'arrayFirstIndex':
-      return {
-        type: T('UInt32'),
-        ev: (c) => {
-          const { arrs, n } = run(c)
-          return idx(n).findIndex((j) => truthy(apply(c, arrs, j))) + 1
-        },
-      }
-    case 'arraySort':
-    case 'arrayReverseSort':
-      return {
-        type: bare(arrT),
-        ev: (c) => {
-          const { arrs, n } = run(c)
-          const keys = idx(n).map((i) => apply(c, arrs, i))
-          const order = idx(n).sort((a, b) => cmpForSort(keys[a], keys[b]) * (e.name === 'arrayReverseSort' ? -1 : 1))
-          return order.map((i) => arrs[0]?.[i])
-        },
-      }
-    case 'arraySum':
-      return {
-        type: isFloat(body.type) ? T('Float64') : T('UInt64'),
-        ev: (c) => {
-          const { arrs, n } = run(c)
-          return idx(n).reduce((s, i) => s + toNumber(apply(c, arrs, i)), 0)
-        },
-      }
-    case 'arrayMax':
-    case 'arrayMin':
-      return {
-        type: body.type,
-        ev: (c) => {
-          const { arrs, n } = run(c)
-          const vals = idx(n).map((i) => apply(c, arrs, i))
-          return vals.reduce((m: unknown, x) => (m === undefined || cmpForSort(x, m) * (e.name === 'arrayMax' ? 1 : -1) > 0 ? x : m), undefined) ?? 0
-        },
-      }
-    default:
-      return null
+  const read = (c: Ctx): unknown[][] => {
+    const arrs = arrays.map((a) => (a.ev(c) as unknown[] | null) ?? [])
+    if (arrs.some((x) => x.length !== (arrs[0] as unknown[]).length)) throw new CHError(190, `Arrays passed to ${name} must have equal size`)
+    return arrs
+  }
+  if (init) {
+    if (typeToString(body.type) !== typeToString(init.type)) throw new CHError(43, `Illegal type of argument of function ${name}`)
+    return {
+      type: init.type,
+      ev: (c) => {
+        const arrs = read(c)
+        let acc = init.ev(c)
+        for (let i = 0; i < (arrs[0] as unknown[]).length; i++) acc = call(c, [acc, ...arrs.map((x) => x[i])])
+        return acc
+      },
+    }
+  }
+  const keys = (c: Ctx, arrs: unknown[][]) =>
+    (arrs[0] as unknown[]).map((_, i) =>
+      call(
+        c,
+        arrs.map((x) => x[i])
+      )
+    )
+  const mapped: Compiled = { type: { base: 'Array', args: [body.type] }, ev: (c) => keys(c, read(c)) }
+  if (MAPPED.has(name)) return compileScalar(name, [mapped], sc, exprName(e))
+  const kt = bare(body.type)
+  if (/^array(Filter|Exists|All|Count|First|Last)/.test(name)) {
+    // A predicate must be an integer; before 25.x arrayFirst/arrayLast also reject NULL, with error 44.
+    const old = /First|Last/.test(name) && !meetsMinVersion(sc.s.version, 25)
+    if (!(isInt(kt) || kt.base === 'Bool' || (isNothing(kt) && !old))) throw new CHError(old ? 44 : 43, `Unexpected type of filter column of function ${name}`)
+  }
+  const arrT = bare((arrays[0] as Compiled).type)
+  const [type, run] = (KEYED[name] as Keyed)(arrT, inner(arrT), body.type)
+  return {
+    type,
+    ev: (c) => {
+      const arrs = read(c)
+      return run(arrs[0] as unknown[], keys(c, arrs))
+    },
   }
 }
 
 function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean): Compiled {
+  if (e.args.length !== 2) throw new CHError(42, `Number of arguments for function ${e.name} doesn't match: passed ${e.args.length}, should be 2`)
   const left = compile(e.args[0] as Expr, sc)
   const rhs = e.args[1] as Expr
   let keys: Set<string> | null = null
@@ -644,6 +712,15 @@ function sameKind(a: CHType, b: CHType): boolean {
   return true
 }
 
+/** The aggregate a name resolves to, when this version's server has its base function. */
+function serverAggregate(sc: Scope, name: string): ResolvedAgg | null {
+  const agg = resolveAggregate(name)
+  const v = sc.s.env.version
+  // sumMap, minMap and maxMap come from the -Map combinator, which system.functions does not list.
+  const has = (n: string): boolean => serverHasFunction(v, n) || serverHasFunction(v, n.toLowerCase()) || (/.Map$/.test(n) && has(n.slice(0, -3)))
+  return agg && has(agg.base) ? agg : null
+}
+
 function compileWindow(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   let spec = e.over as WindowSpec
   if (spec.ref) {
@@ -659,31 +736,31 @@ function compileWindow(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   const args = e.args.map((a) => compile(a, sc))
   const params = (e.params ?? []).map((p) => evalConst(compile(p, sc)))
   const name = e.name
-  const agg = resolveAggregate(name)
+  const agg = serverAggregate(sc, name)
+  const argTypes = args.map((a) => removeLowCardinality(a.type))
   let ret: CHType
   const lower = name.toLowerCase()
   if (['row_number', 'rank', 'dense_rank', 'ntile'].includes(lower)) ret = T('UInt64')
   else if (['percent_rank', 'cume_dist'].includes(lower)) ret = T('Float64')
   else if (['laginframe', 'leadinframe', 'first_value', 'last_value', 'nth_value', 'any', 'anylast'].includes(lower) && !agg?.combinators.length)
     ret = removeLowCardinality((args[0] as Compiled).type)
-  else if (agg)
-    ret = aggregateType(
-      agg,
-      args.map((a) => removeLowCardinality(a.type)),
-      params
-    )
+  else if (agg) ret = guarded(name, args.length, () => aggregateType(agg, argTypes, params))
   else throw new CHError(63, `Unknown aggregate function ${name}`)
   const slot: WindowSlot = {
     name,
     agg,
     args,
-    argTypes: args.map((a) => removeLowCardinality(a.type)),
+    argTypes,
     params,
     ret,
     partition: spec.partitionBy.map((p) => compile(p, sc)),
     order: spec.orderBy.map((o: OrderItem) => ({ c: compile(o.e, sc), desc: o.desc, nullsFirst: o.nullsFirst })),
     frame: spec.frame,
   }
+  const f = slot.frame
+  // 23.x has no RANGE offsets over a Nullable ORDER BY key.
+  if (f?.unit === 'RANGE' && [f.start, f.end].some((b) => 'n' in b) && slot.order.some((o) => hasNullable(o.c.type)) && !meetsMinVersion(sc.s.version, 24))
+    throw new CHError(48, 'The RANGE OFFSET frame for a Nullable ORDER BY column is not implemented')
   const id = sc.slots.length
   sc.slots.push(slot)
   return { type: ret, ev: (c) => c.win?.[id] }
@@ -699,7 +776,7 @@ function compileAggregate(e: Expr & { k: 'fn' }, sc: Scope, agg: ResolvedAgg): C
   let r = agg
   if (e.distinct) r = { ...r, combinators: [...r.combinators, 'Distinct'] }
   const types = args.map((a) => removeLowCardinality(a.type))
-  const ret = aggregateType(r, types, params)
+  const ret = guarded(e.name, args.length, () => aggregateType(r, types, params))
   const env = sc.s.env
   return {
     type: ret,
@@ -830,12 +907,22 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     return compileIf([compile(e.args[0] as Expr, sc)], [compile(e.args[1] as Expr, sc), compile(e.args[2] as Expr, sc)], sc)
   }
   if (lower === 'multiif') {
+    if (e.args.length < 3 || e.args.length % 2 === 0) throw new CHError(42, `Invalid number of arguments for function ${name}`)
     const a = e.args.map((x) => compile(x, sc))
     const conds = a.filter((_, i) => i % 2 === 0 && i < a.length - 1)
     const branches = a.filter((_, i) => i % 2 === 1 || i === a.length - 1)
     return compileIf(conds, branches, sc)
   }
   if (name === 'getSetting') return compileGetSetting(e, sc)
+  if (name === 'finalizeAggregation' && serverHasFunction(sc.s.env.version, name)) {
+    const [a, extra] = e.args.map((x) => compile(x, sc))
+    const st = a && !extra ? stateOf(a.type) : null
+    if (!a || extra) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${e.args.length}, should be 1`)
+    if (!st) throw new CHError(43, `Argument for function ${name} must have type AggregateFunction - state of aggregate function.`)
+    const type = aggregateType(st.r, st.args, st.params)
+    const env = sc.s.env
+    return { type, ev: (c) => runAggregate(st.r, stateRows(a.ev(c)), st.params, st.args, type, env) }
+  }
   if (name === 'and' || name === 'or') return compileLogical(e, sc, name)
   if (name === 'in' || name === 'globalIn') return compileIn(e, sc, false)
   if (name === 'notIn' || name === 'globalNotIn') return compileIn(e, sc, true)
@@ -845,9 +932,10 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   }
   const ho = compileHigherOrder(e, sc)
   if (ho) return ho
-  if (!lookupFunction(name)) {
-    const agg = resolveAggregate(name)
-    if (agg) return compileAggregate(e, sc, agg)
+  if (!lookupFunction(name) && resolveAggregate(name)) {
+    const agg = serverAggregate(sc, name)
+    if (!agg) throw unknownFunction(sc.s, name, exprName(e))
+    return compileAggregate(e, sc, agg)
   }
   return compileScalar(
     name,

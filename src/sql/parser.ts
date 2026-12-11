@@ -202,9 +202,14 @@ export class Parser {
     if (this.acceptKw('GROUP', 'BY')) {
       if (this.acceptKw('ALL')) s.groupBy = 'ALL'
       else s.groupBy = this.exprList()
+      const only = s.groupBy[0] as Expr | undefined
+      if (s.groupBy.length === 1 && only?.k === 'fn' && /^(rollup|cube)$/i.test(only.name)) {
+        s.groupMod = only.name.toUpperCase() as 'ROLLUP'
+        s.groupBy = only.args
+      }
+      if (this.acceptKw('WITH', 'ROLLUP')) s.groupMod = 'ROLLUP'
+      else if (this.acceptKw('WITH', 'CUBE')) s.groupMod = 'CUBE'
       if (this.acceptKw('WITH', 'TOTALS')) s.totals = true
-      else if (this.acceptKw('WITH', 'ROLLUP') || this.acceptKw('WITH', 'CUBE'))
-        throw new CHError(48, 'GROUP BY WITH ROLLUP/CUBE is not supported by fakehouse')
     }
     if (this.acceptKw('HAVING')) s.having = this.expr()
     if (this.acceptKw('WINDOW')) {
@@ -844,12 +849,17 @@ export class Parser {
       return { k: 'fn', name: mode === 'BOTH' ? 'trimBoth' : mode === 'LEADING' ? 'trimLeft' : 'trimRight', args: [e, chars] }
     }
     const fn: Expr & { k: 'fn' } = { k: 'fn', name, args: [] }
-    if (this.acceptKw('DISTINCT')) fn.distinct = true
-    else if (this.isKw('ALL') && !this.isOp(')', this.peek()) && !this.isOp(',', this.peek())) this.i++
+    // f(DISTINCT) alone reads a column named DISTINCT.
+    if (this.isKw('DISTINCT') && !this.isOp(')', this.peek())) {
+      this.i++
+      fn.distinct = true
+    } else if (this.isKw('ALL') && !this.isOp(')', this.peek()) && !this.isOp(',', this.peek())) this.i++
     if (!this.isOp(')')) {
       do {
         if (this.isOp('*') && (this.isOp(')', this.peek()) || this.isOp(',', this.peek()))) {
           this.i++
+          // count(*) is count(); in any other function * stands for every column.
+          if (name.toLowerCase() !== 'count') fn.args.push({ k: 'star' })
           continue
         }
         const bare = this.isKw('SELECT') || this.isKw('WITH')

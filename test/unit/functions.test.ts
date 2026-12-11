@@ -9,8 +9,8 @@ const code = async (sql: string, version = '25.8') => {
 }
 
 test('a function fakehouse lacks but ClickHouse has is error 48, not 46', async () => {
-  // pointInPolygon exists on every recorded version; fakehouse does not implement it.
-  expect(await code('SELECT pointInPolygon((0, 0), [(0, 0), (1, 0), (1, 1)])')).toBe(48)
+  // h3IsValid exists on every recorded version; fakehouse does not implement the h3 functions.
+  expect(await code('SELECT h3IsValid(1)')).toBe(48)
 })
 
 test('calling an existing function without its arguments is error 42', async () => {

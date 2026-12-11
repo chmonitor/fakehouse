@@ -2,13 +2,31 @@
 
 import { CHError } from '../errors'
 import type { Expr, Join, OrderItem, Query, Select, TableRef } from '../sql/ast'
-import { bare, type CHType, defaultValue, inner, isArray, isDate, isMap, isTimeLike, supertype, T, tupleElements, typeToString } from '../types'
+import { parse } from '../sql/parser'
+import {
+  bare,
+  type CHType,
+  decimalScale,
+  defaultValue,
+  inner,
+  isArray,
+  isDate,
+  isMap,
+  isTimeLike,
+  isTuple,
+  parseType,
+  supertype,
+  T,
+  tupleElements,
+  typeToString,
+} from '../types'
 import { meetsMinVersion } from '../versions'
 import { runAggregate } from './aggregates'
 import {
   type Col,
   type Compiled,
   type Ctx,
+  castValue,
   compile,
   evalConst,
   hasAggregate,
@@ -250,6 +268,7 @@ function tableFunction(ref: TableRef & { k: 'func' }, s: Session, ctes: Map<stri
       if (args[0]?.k === 'subq') return executeQuery(args[0].q, s, ctes)
       throw new CHError(36, 'view requires a subquery')
     case 'values':
+      return valuesTable(args, s)
     case 'url':
     case 'file':
     case 's3':
@@ -260,6 +279,82 @@ function tableFunction(ref: TableRef & { k: 'func' }, s: Session, ctes: Map<stri
     default:
       throw new CHError(46, `Unknown table function ${name}`)
   }
+}
+
+/** `name Type` and `name ALIAS expr` items of a values() structure; null when the text is not one. */
+function parseStructure(text: string): { name: string; type?: CHType; alias?: Expr }[] | null {
+  const parts: string[] = []
+  let depth = 0
+  let from = 0
+  for (let i = 0; i <= text.length; i++) {
+    const c = text[i]
+    if (c === '(') depth++
+    else if (c === ')') depth--
+    else if ((c === ',' && depth === 0) || i === text.length) {
+      parts.push(text.slice(from, i))
+      from = i + 1
+    }
+  }
+  const out = []
+  for (const p of parts) {
+    const m = /^\s*(`[^`]+`|"[^"]+"|\w+)\s+(.+?)\s*$/s.exec(p)
+    if (!m) return null
+    const name = (m[1] as string).replace(/^[`"]|[`"]$/g, '')
+    const alias = /^ALIAS\s+(.+)$/is.exec(m[2] as string)
+    if (alias) out.push({ name, alias: (parse(`SELECT ${alias[1]}`).query.selects[0] as Select).columns[0] as Expr })
+    else {
+      try {
+        out.push({ name, type: parseType(m[2] as string) })
+      } catch {
+        return null
+      }
+    }
+  }
+  return out
+}
+
+/** values('a UInt8, b String', (1, 'x'), ...), or values((1, 'x'), ...) with columns c1, c2... typed from the literals. */
+function valuesTable(args: Expr[], s: Session): Relation {
+  const sc = scopeFor(s, [], new Map(), new Map(), null)
+  const head = args[0]
+  const struct = head?.k === 'lit' && typeof head.v === 'string' && args.length > 1 ? parseStructure(head.v) : null
+  const items = (struct ? args.slice(1) : args).map((a) => compile(a, sc))
+  if (!items.length) throw new CHError(42, 'Table function values requires at least 1 argument')
+  const stored = struct?.filter((c) => c.type) ?? []
+  // Each argument is one row: a tuple when there are several columns.
+  const tupled = struct ? stored.length > 1 : items.every((x) => isTuple(x.type))
+  const width = struct ? stored.length : tupled ? tupleElements(bare(items[0]?.type as CHType)).length : 1
+  const fields = items.map((x) => {
+    if (!tupled) return { types: [x.type], vals: [evalConst(x)] }
+    if (!isTuple(x.type) || tupleElements(bare(x.type)).length !== width)
+      throw new CHError(36, `Expected ${width} columns in a row of table function values, got ${typeToString(x.type)}`)
+    return { types: tupleElements(bare(x.type)).map((e) => e.type), vals: evalConst(x) as unknown[] }
+  })
+  const types = struct
+    ? stored.map((c) => c.type as CHType)
+    : Array.from({ length: width }, (_, j) => {
+        const t = supertype(fields.map((f) => f.types[j] as CHType))
+        if (!t) throw new CHError(386, 'There is no supertype for the values of table function values')
+        return t
+      })
+  const rows = fields.map((f) =>
+    f.vals.map((v, j) => {
+      const to = types[j] as CHType
+      const b = bare(to)
+      // Like the server's field conversion, a decimal that does not fit is an error rather than a wrapped value.
+      if (v !== null && b.base === 'Decimal' && Math.abs(toNumber(v)) >= 10 ** (Number((b.args[0] as { lit: string }).lit) - decimalScale(b)))
+        throw new CHError(69, `Decimal value ${String(v)} is out of range for ${typeToString(to)}`)
+      return castValue(v, f.types[j] as CHType, to, s.env)
+    })
+  )
+  const cols: Col[] = types.map((type, j) => ({ name: struct ? (stored[j]?.name as string) : `c${j + 1}`, type, quals: [] }))
+  for (const c of struct ?? []) {
+    if (!c.alias) continue
+    const e = compile(c.alias, scopeFor(s, cols.slice(0, types.length), new Map(), new Map(), null))
+    cols.push({ name: c.name, type: e.type, quals: [], hidden: true })
+    for (const r of rows) r.push(e.ev({ row: r }))
+  }
+  return { cols, rows }
 }
 
 function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): Relation {
@@ -491,6 +586,8 @@ function expandStar(e: Expr, cols: Col[]): Expr[] {
       .filter(({ c }) => re.test(c.name) && !e.except?.includes(c.name))
       .map(({ c, i }) => ({ k: 'id', parts: [`__col${i}`], alias: c.name }) as Expr)
   }
+  if (e.k === 'fn' && e.args.some((a) => a.k === 'star'))
+    return [{ ...e, args: e.args.flatMap((a) => (a.k === 'star' ? visible.map(({ c }) => ({ k: 'id', parts: [c.name] }) as Expr) : [a])) }]
   return [e]
 }
 
@@ -625,7 +722,9 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   for (const node of ajNodes) {
     const sc = scopeFor(s, [...rel.cols, ...starCols], aliases, ctes, sel)
     sc.arrayJoins = ajMap
-    const arg = compile((node as Expr & { k: 'fn' }).args[0] as Expr, sc)
+    const ajArgs = (node as Expr & { k: 'fn' }).args
+    if (ajArgs.length !== 1) throw new CHError(42, `Number of arguments for function arrayJoin doesn't match: passed ${ajArgs.length}, should be 1`)
+    const arg = compile(ajArgs[0] as Expr, sc)
     const t = bare(arg.type)
     const elType = isArray(t) ? inner(t) : arg.type
     const idx = rel.cols.length
@@ -663,16 +762,30 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
         return compile(selectItems[g.v - 1] as Expr, base)
       return compile(g, base)
     })
-    const groups = new Map<string, unknown[][]>()
-    for (const r of rows) {
-      const k = rowKey(keys.map((c) => c.ev({ row: r })))
-      const g = groups.get(k)
-      if (g) g.push(r)
-      else groups.set(k, [r])
-    }
-    if (!groupExprs?.length && groups.size === 0) groups.set('', [])
+    // Key sets as bit masks, the first key in the highest bit: ROLLUP drops keys from the right, CUBE walks every subset.
+    const n = keys.length
+    const full = 2 ** n - 1
+    const sets =
+      sel.groupMod === 'ROLLUP'
+        ? keys.map((_, i) => full - (2 ** i - 1)).concat(n ? [0] : [])
+        : sel.groupMod === 'CUBE'
+          ? Array.from({ length: full + 1 }, (_, i) => full - i)
+          : [full]
     const emptyRow = allCols.map((c) => defaultValue(c.type))
-    ctxs = [...groups.values()].map((g) => ({ row: g[0] ?? emptyRow, group: g }))
+    ctxs = []
+    for (const m of sets) {
+      const kept = keys.filter((_, i) => (m >> (n - 1 - i)) & 1)
+      const groups = new Map<string, unknown[][]>()
+      for (const r of rows) {
+        const k = rowKey(kept.map((c) => c.ev({ row: r })))
+        const g = groups.get(k)
+        if (g) g.push(r)
+        else groups.set(k, [r])
+      }
+      if (!groupExprs?.length && groups.size === 0) groups.set('', [])
+      const masked = m === full ? undefined : new Set(keys.map((_, i) => i).filter((i) => !((m >> (n - 1 - i)) & 1)))
+      for (const g of groups.values()) ctxs.push({ row: g[0] ?? emptyRow, group: g, masked })
+    }
   } else ctxs = rows.map((r) => ({ row: r }))
 
   // Compile everything (this registers window slots).
@@ -690,6 +803,17 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     return exprName(e)
   }
   const outputs = selectItems.map((e) => ({ name: outputName(e), c: compile(e, final) }))
+  if (sel.groupMod && Array.isArray(groupExprs))
+    outputs.forEach((o, j) => {
+      const e = selectItems[j] as Expr
+      const ki = groupExprs.findIndex(
+        (g) => (g.k === 'id' && g.parts.length === 1 && g.parts[0] === e.alias) || exprName(g) === exprName(e) || (g.k === 'lit' && g.v === j + 1)
+      )
+      if (ki < 0) return
+      const { ev } = o.c
+      const d = defaultValue(o.c.type)
+      o.c = { ...o.c, ev: (c) => (c.masked?.has(ki) ? d : ev(c)) }
+    })
   const having = sel.having ? compile(sel.having, final) : null
   const qualify = sel.qualify ? compile(sel.qualify, final) : null
   const outputIndex = (e: Expr): number => {

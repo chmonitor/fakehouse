@@ -5,13 +5,14 @@ import { type FixtureCtx, type InstanceInfo, systemTable, userTable } from '../d
 import { DATABASES, USER_TABLES } from '../data/model'
 import { profileFor } from '../data/schema'
 import { CHError } from '../errors'
-import type { Query, Select, Statement, TableRef } from '../sql/ast'
+import type { Expr, Query, Select, Statement, TableRef } from '../sql/ast'
 import { SyntaxFailure } from '../sql/lexer'
 import { parse } from '../sql/parser'
 import { parseType } from '../types'
 import { type ClickHouseVersion, meetsMinVersion, parseVersion } from '../versions'
 import { type Catalog, type Col, type Relation, ROW_ENV, type Session, type TaggedRow } from './compile'
 import { executeQuery } from './executor'
+import { FUNCTIONS, lookupFunction, type ScalarDef } from './functions'
 import { missingParam, syntaxError, unknownDatabase, unknownTable } from './messages'
 import { setAliasNames } from './naming'
 
@@ -236,6 +237,23 @@ function parseFor(sql: string, v: ClickHouseVersion): Statement {
   }
 }
 
+let canon: Map<ScalarDef, string> | undefined
+/** The old planner names a call by the function's own name, not the alias or letter case it was written with (date_trunc is dateTrunc). */
+function canonicalNames(node: unknown): void {
+  if (!node || typeof node !== 'object') return
+  const f = node as Expr
+  if (f.k === 'fn') {
+    canon ??= new Map(
+      Object.entries(FUNCTIONS)
+        .reverse()
+        .map(([k, d]) => [d, k])
+    )
+    const def = lookupFunction(f.name)
+    f.name = (def && canon.get(def)) ?? f.name
+  }
+  for (const v of Object.values(node)) canonicalNames(v)
+}
+
 export function runSql(sql: string, opts: RunOptions): RunResult {
   const now = opts.now ?? Date.now() / 1000
   const instances = clusterInstances(opts.cluster, now, opts.version)
@@ -248,6 +266,7 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
   const version = parseVersion(inst.version)
   const analyzer = analyzerOn(version, merged)
   setAliasNames(analyzer)
+  if (!analyzer) canonicalNames(statement.query)
   const session: Session = {
     env: {
       tz: merged.session_timezone || 'UTC',

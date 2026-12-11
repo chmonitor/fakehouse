@@ -61,7 +61,18 @@ export function jsonValue(v: unknown, t: CHType, o: JsonOpts): string {
   }
   if (isDecimal(b)) return decimalText(Number(v), decimalScale(b))
   if (b.base === 'Array' || b.base === 'Tuple' || b.base === 'Map') return jsonComposite(v, b, o)
-  return jsonString(valueText(v, b, typeTimezone(b) ?? o.tz))
+  return jsonString(fixedPad(b)(valueText(v, b, typeTimezone(b) ?? o.tz)))
+}
+
+/** FixedString(N) holds N bytes: the server pads shorter values with zero bytes. */
+function fixedPad(b: CHType): (s: string) => string {
+  if (b.base !== 'FixedString') return (s) => s
+  const n = Number((b.args[0] as { lit: string }).lit)
+  const enc = new TextEncoder()
+  return (s) => {
+    const k = n - enc.encode(s).length
+    return k > 0 ? s + '\0'.repeat(k) : s
+  }
 }
 
 /**
@@ -93,7 +104,8 @@ export function jsonWriter(t: CHType, o: JsonOpts): (v: unknown) => string {
   }
   if (b.base === 'Array' || b.base === 'Tuple' || b.base === 'Map') return (v) => (v === null || v === undefined ? 'null' : jsonComposite(v, b, o))
   const tz = typeTimezone(b) ?? o.tz
-  return (v) => (v === null || v === undefined ? 'null' : jsonString(valueText(v, b, tz)))
+  const pad = fixedPad(b)
+  return (v) => (v === null || v === undefined ? 'null' : jsonString(pad(valueText(v, b, tz))))
 }
 
 function jsonComposite(v: unknown, b: CHType, o: JsonOpts): string {

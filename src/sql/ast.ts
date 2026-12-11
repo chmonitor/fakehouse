@@ -70,6 +70,8 @@ export interface Select {
   where?: Expr
   groupBy?: Expr[] | 'ALL'
   totals?: boolean
+  /** GROUP BY ... WITH ROLLUP / WITH CUBE: extra rows for subtotals. */
+  groupMod?: 'ROLLUP' | 'CUBE'
   having?: Expr
   windows: Record<string, WindowSpec>
   qualify?: Expr

@@ -1,7 +1,22 @@
-// Math, bit and number functions: trigonometry, logarithms, bit operations, roundBankers, min2/max2, ...
+// Math, bit and number functions: trigonometry, logarithms, erf/tgamma, bit operations and masks, roundBankers, min2/max2, ...
 // Import values only from ../../types, ../values and ../text; import types from ../functions with `import type` (it imports this file).
 import { CHError } from '../../errors'
-import { bare, type CHType, INT_BITS, intType, isFloat, isInt, isNumber, isUnsigned, T, typeToString } from '../../types'
+import {
+  bare,
+  type CHType,
+  defaultValue,
+  INT_BITS,
+  intType,
+  isFloat,
+  isInt,
+  isNumber,
+  isTuple,
+  isUnsigned,
+  makeNullable,
+  supertype,
+  T,
+  typeToString,
+} from '../../types'
 import type { Arg, ScalarDef } from '../functions'
 import { toNumber } from '../values'
 import { F64, narrow } from './util'
@@ -22,6 +37,47 @@ const big = (x: unknown): bigint => (typeof x === 'bigint' ? x : Number.isFinite
 const wrap = (t: CHType, bits: number, n: bigint) => narrow(signed(t) ? BigInt.asIntN(bits, n) : BigInt.asUintN(bits, n))
 
 // Float64 in, Float64 out. tanh and sigmoid keep Float32 like exp and log.
+const rad = Math.PI * 2
+// exp(-x*x) with x*x split in an exact part and a remainder, so large x keep their last digits.
+const expSq = (x: number) => {
+  const h = Math.round(x * 1048576) / 1048576
+  const l = x - h
+  return Math.exp(-h * h) * Math.exp(-(2 * h * l + l * l))
+}
+const erf = (x: number): number => {
+  if (x < 0) return -erf(-x)
+  if (x >= 2.5) return 1 - erfc(x)
+  // Non-alternating series, stable for small x.
+  let term = x
+  let sum = x
+  for (let n = 1; n < 100 && term > sum * 1e-17; n++) sum += term *= (2 * x * x) / (2 * n + 1)
+  return (2 / Math.sqrt(Math.PI)) * expSq(x) * sum
+}
+const erfc = (x: number): number => {
+  if (x < 0) return 2 - erfc(-x)
+  if (x < 2.5) return 1 - erf(x)
+  let f = x
+  for (let k = 80; k > 0; k--) f = x + k / 2 / f
+  return expSq(x) / Math.sqrt(Math.PI) / f
+}
+const LANCZOS = [
+  0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012,
+  9.9843695780195716e-6, 1.5056327351493116e-7,
+]
+const tgamma = (x: number): number => {
+  if (Number.isInteger(x)) {
+    if (x <= 0) return Number.NaN
+    let r = 1
+    for (let i = 2; i < x && r < Number.POSITIVE_INFINITY; i++) r *= i
+    return r
+  }
+  if (x < 0.5) return Math.PI / (Math.sin(Math.PI * x) * tgamma(1 - x))
+  x -= 1
+  const t = x + 7.5
+  let s = LANCZOS[0] as number
+  for (let i = 1; i < 9; i++) s += (LANCZOS[i] as number) / (x + i)
+  return Math.sqrt(rad) * t ** (x + 0.5) * Math.exp(-t) * s
+}
 const UNARY: Record<string, (x: number) => number> = {
   sin: Math.sin,
   cos: Math.cos,
@@ -44,6 +100,9 @@ const UNARY: Record<string, (x: number) => number> = {
   log1p: Math.log1p,
   exp10: (x) => 10 ** x,
   cbrt: Math.cbrt,
+  erf,
+  erfc,
+  tgamma,
   sigmoid: (x) => 1 / (1 + Math.exp(-x)),
 }
 const KEEP32 = /^(tanh|sigmoid)$/
@@ -104,6 +163,16 @@ MATH_FUNCTIONS.bitNot = {
 const SHIFT: Record<string, (x: bigint, n: bigint, bits: number) => bigint> = {
   bitShiftLeft: (x, n, bits) => (n < bits ? x << n : 0n),
   bitShiftRight: (x, n, bits) => (n < bits ? x >> n : 0n),
+  bitRotateLeft: (x, n, bits) => {
+    const u = BigInt.asUintN(bits, x)
+    const k = n % BigInt(bits)
+    return (u << k) | (u >> (BigInt(bits) - k))
+  },
+  bitRotateRight: (x, n, bits) => {
+    const u = BigInt.asUintN(bits, x)
+    const k = n % BigInt(bits)
+    return (u >> k) | (u << (BigInt(bits) - k))
+  },
 }
 for (const [name, f] of Object.entries(SHIFT)) {
   MATH_FUNCTIONS[name] = {
@@ -114,7 +183,34 @@ for (const [name, f] of Object.entries(SHIFT)) {
     run: (v, _a, ret) => wrap(ret, bitsOf(ret), f(big(v[0]), big(v[1]), bitsOf(ret))),
   }
 }
+MATH_FUNCTIONS.bitTest = {
+  ret: (a) => {
+    check('bitTest', a, 2)
+    return T('UInt8')
+  },
+  run: (v) => Number((big(v[0]) >> big(v[1])) & 1n),
+}
 
+/** Powers of two or ten as UInt64, 0 below zero and saturated at the top. */
+for (const [name, base] of [
+  ['intExp2', 2n],
+  ['intExp10', 10n],
+] as const) {
+  MATH_FUNCTIONS[name] = {
+    ret: (a) => {
+      check(name, a, 1)
+      return T('UInt64')
+    },
+    run: (v, _a, _r, env) => {
+      const n = big(v[0])
+      const major = Number.parseInt(env.version, 10)
+      const max = 2n ** 64n - 1n
+      // 2^n: before 25 the shift count wraps modulo 64, 25 gives 0 from 64 up and 26 saturates. 10^n has no entry past 19.
+      if (base === 2n) return narrow(major < 25 ? 1n << BigInt.asUintN(6, n) : n < 0n ? 0n : n >= 64n ? (major < 26 ? 0n : max) : 1n << n)
+      return narrow(n < 0n || n > 19n ? 0n : 10n ** n)
+    },
+  }
+}
 MATH_FUNCTIONS.roundToExp2 = {
   ret: (a) => {
     check('roundToExp2', a, 1)
@@ -146,4 +242,151 @@ MATH_FUNCTIONS.roundBankers = {
     const out = d < 0 ? e * f : e / f
     return ret.base === 'Float32' ? Math.fround(out) : whole ? narrow(BigInt(out)) : out
   },
+}
+
+/** bitTestAll / bitTestAny: do all (or any) of the listed bit positions hold a 1. */
+for (const [name, all] of [
+  ['bitTestAll', true],
+  ['bitTestAny', false],
+] as const) {
+  MATH_FUNCTIONS[name] = {
+    ret: (a) => {
+      if (a.length < 2) throw new CHError(35, `Number of arguments for function ${name} doesn't match: passed ${a.length}, should be at least 2`)
+      check(name, a, a.length)
+      return T('UInt8')
+    },
+    run: (v) => {
+      const hit = v.slice(1).map((p) => ((big(v[0]) >> big(p)) & 1n) === 1n)
+      return Number(all ? hit.every(Boolean) : hit.some(Boolean))
+    },
+  }
+}
+MATH_FUNCTIONS.bitHammingDistance = {
+  ret: (a) => {
+    check('bitHammingDistance', a, 2)
+    return T('UInt8')
+  },
+  run: (v) => (big(v[0]) ^ big(v[1])).toString(2).replace(/0/g, '').length,
+}
+
+const wholeType = (fn: string, a: Arg[]) => {
+  if (a.length !== 1) throw new CHError(42, `Number of arguments for function ${fn} doesn't match: passed ${a.length}, should be 1`)
+  const t = bare((a[0] as Arg).type)
+  if (isFloat(t)) throw new CHError(48, `Argument of type ${typeToString(t)} is not supported by function ${fn}`)
+  if (!(isInt(t) || t.base === 'Bool')) throw new CHError(43, `Illegal type ${typeToString(t)} of argument of function ${fn}`)
+  return t
+}
+MATH_FUNCTIONS.byteSwap = {
+  ret: (a) => intOf(wholeType('byteSwap', a)),
+  run: (v, _a, ret) => {
+    const bits = bitsOf(ret)
+    let n = BigInt.asUintN(bits, big(v[0]))
+    let r = 0n
+    for (let i = 0; i < bits; i += 8, n >>= 8n) r = (r << 8n) | (n & 0xffn)
+    return wrap(ret, bits, r)
+  },
+}
+/** The set bits of an integer as values (the top bit of a signed type is negative). */
+const bitmask = (v: unknown, t: CHType) => {
+  const bits = bitsOf(t)
+  const n = BigInt.asUintN(bits, big(v))
+  return Array.from({ length: bits }, (_, i) => ((n >> BigInt(i)) & 1n ? (signed(t) && i === bits - 1 ? -(1n << BigInt(i)) : 1n << BigInt(i)) : null))
+    .filter((x) => x !== null)
+    .map(narrow)
+}
+MATH_FUNCTIONS.bitmaskToArray = {
+  ret: (a) => ({ base: 'Array', args: [wholeType('bitmaskToArray', a)] }),
+  run: (v, a) => (bare((a[0] as Arg).type).base === 'Bool' ? (big(v[0]) ? [true] : []) : bitmask(v[0], bare((a[0] as Arg).type))),
+}
+MATH_FUNCTIONS.bitmaskToList = {
+  ret: (a) => {
+    wholeType('bitmaskToList', a)
+    return T('String')
+  },
+  run: (v, a) => bitmask(v[0], intOf(bare((a[0] as Arg).type))).join(','),
+}
+
+// One argument returns itself, two the mean (rounded down for integers); a NULL side yields the other.
+MATH_FUNCTIONS.midpoint = {
+  ret: (a) => {
+    if (a.length === 0) throw new CHError(42, "Number of arguments for function midpoint doesn't match: passed 0")
+    const t = a.length === 1 ? (a[0] as Arg).type : (supertype(a.map((x) => x.type)) ?? (a[0] as Arg).type)
+    if (a.length > 1 && !isNumber(t) && !isNumber(bare(t))) throw new CHError(43, `Illegal type ${typeToString(t)} of argument of function midpoint`)
+    return a.length > 1 && a.some((x) => x.type.base === 'Nullable') ? makeNullable(t) : t
+  },
+  run: (v, _a, ret) => {
+    if (v.length === 1 || v[0] === null || v[1] === null) return v[0] ?? v[1] ?? null
+    if (isFloat(ret) || ret.base.startsWith('Decimal') || ret.base === 'Nullable') return (toNumber(v[0]) + toNumber(v[1])) / 2
+    return narrow((big(v[0]) + big(v[1])) >> 1n)
+  },
+  nulls: 'skip',
+}
+
+/** divide, intDiv, modulo and positiveModulo that answer NULL for a zero divisor instead of failing. */
+const abs = (n: bigint) => (n < 0n ? -n : n)
+const DIV: Record<string, (x: bigint, y: bigint) => bigint> = {
+  intDivOrNull: (x, y) => x / y,
+  moduloOrNull: (x, y) => x % y,
+  positiveModuloOrNull: (x, y) => ((x % y) + abs(y)) % abs(y),
+}
+for (const name of ['divideOrNull', ...Object.keys(DIV)]) {
+  MATH_FUNCTIONS[name] = {
+    ret: (a) => {
+      check(name, a, 2)
+      const [x, y] = a.map((p) => p.type) as [CHType, CHType]
+      if (name === 'divideOrNull' || !(isInt(x) && isInt(y))) return makeNullable(name === 'intDivOrNull' ? T('Int64') : F64)
+      // Integer results follow the operands; modulo takes the divisor's width.
+      return makeNullable(intType(signed(x) || signed(y), name === 'intDivOrNull' ? Math.max(bitsOf(x), bitsOf(y)) : bitsOf(y)))
+    },
+    run: (v, a, ret) => {
+      const [x, y] = v as [number, number]
+      if (Number(y) === 0) return null
+      const whole = isInt((a[0] as Arg).type) && isInt((a[1] as Arg).type)
+      const f = DIV[name]
+      if (f && whole) return wrap(bare(ret), bitsOf(ret), f(big(x), big(y)))
+      const [p, q] = [Number(x), Number(y)]
+      return name === 'divideOrNull'
+        ? p / q
+        : name === 'intDivOrNull'
+          ? narrow(BigInt(Math.trunc(p / q)))
+          : name === 'moduloOrNull'
+            ? p % q
+            : ((p % q) + Math.abs(q)) % Math.abs(q)
+    },
+  }
+}
+
+/** Logical xor of any number of arguments (non-zero is true). */
+MATH_FUNCTIONS.xor = {
+  ret: (a) => {
+    if (a.length === 0) throw new CHError(35, "Number of arguments for function xor doesn't match: passed 0, should be at least 1")
+    a.forEach((x, i) => {
+      if (!isNumber(x.type)) throw new CHError(43, `Illegal type ${typeToString(x.type)} of argument #${i + 1} of function xor`)
+    })
+    return T('UInt8')
+  },
+  run: (v) => v.reduce((n: number, x) => n ^ Number(toNumber(x) !== 0), 0),
+}
+
+MATH_FUNCTIONS.tupleHammingDistance = {
+  ret: (a) => {
+    if (a.length !== 2) throw new CHError(42, `Number of arguments for function tupleHammingDistance doesn't match: passed ${a.length}, should be 2`)
+    a.forEach((x, i) => {
+      if (!isTuple(x.type)) throw new CHError(43, `Illegal type ${typeToString(x.type)} of argument #${i + 1} of function tupleHammingDistance`)
+    })
+    return T('UInt8')
+  },
+  run: (v) => (v[0] as unknown[]).filter((x, i) => x !== (v[1] as unknown[])[i]).length,
+}
+
+/** The first argument that is not its type's default; the default when all are. */
+MATH_FUNCTIONS.firstNonDefault = {
+  ret: (a) => {
+    if (a.length === 0) throw new CHError(42, "Number of arguments for function firstNonDefault doesn't match: passed 0, should be at least 1")
+    const t = supertype(a.map((x) => x.type)) ?? (a[0] as Arg).type
+    return a.some((x) => x.type.base === 'Nullable') ? makeNullable(t) : t
+  },
+  run: (v, _a, ret) =>
+    v.find((x) => !(x === null || x === 0 || x === 0n || x === '' || x === false || (Array.isArray(x) && x.length === 0))) ?? defaultValue(ret),
+  nulls: 'skip',
 }

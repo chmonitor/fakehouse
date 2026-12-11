@@ -81,11 +81,39 @@ export function parseType(text: string): CHType {
       }
       i++
     }
-    return { base, args }
+    return canonType(base, args)
   }
   const t = parse()
   cache.set(text, t)
   return t
+}
+
+/** SQL-style type names, and DecimalNN(S), as ClickHouse resolves them. */
+const TYPE_ALIASES: Record<string, string> = {
+  INT: 'Int32',
+  INTEGER: 'Int32',
+  TINYINT: 'Int8',
+  SMALLINT: 'Int16',
+  BIGINT: 'Int64',
+  FLOAT: 'Float32',
+  REAL: 'Float32',
+  DOUBLE: 'Float64',
+  TEXT: 'String',
+  VARCHAR: 'String',
+  CHAR: 'String',
+  BOOLEAN: 'Bool',
+}
+const DECIMAL_PRECISION: Record<string, string> = { Decimal32: '9', Decimal64: '18', Decimal128: '38', Decimal256: '76' }
+
+function canonType(base: string, args: TypeArg[]): CHType {
+  const alias = TYPE_ALIASES[base.toUpperCase()]
+  if (alias) return { base: alias, args: [] }
+  const p = DECIMAL_PRECISION[base]
+  if (p) return { base: 'Decimal', args: [{ lit: p }, args[0] ?? { lit: '0' }] }
+  // Enum values print as 'a' = 1.
+  if (/^Enum(8|16)$/.test(base)) return { base, args: args.map((a) => ('lit' in a ? { lit: a.lit.replace(/^('(?:[^'\\]|\\.)*')\s*=\s*/, '$1 = ') } : a)) }
+  if (base.toUpperCase() === 'DECIMAL') return { base: 'Decimal', args: [args[0] ?? { lit: '10' }, args[1] ?? { lit: '0' }] }
+  return { base, args }
 }
 
 export const T = (text: string): CHType => parseType(text)
@@ -102,10 +130,10 @@ export const tupleElements = (t: CHType): { name?: string; type: CHType }[] =>
 export const isNullable = (t: CHType) => t.base === 'Nullable'
 export const isLowCardinality = (t: CHType) => t.base === 'LowCardinality'
 
-/** Strip LowCardinality and Nullable wrappers. */
+/** Strip LowCardinality and Nullable wrappers, and SimpleAggregateFunction, whose values are those of its type. */
 export function bare(t: CHType): CHType {
   let x = t
-  while (x.base === 'LowCardinality' || x.base === 'Nullable') x = inner(x)
+  while (x.base === 'LowCardinality' || x.base === 'Nullable' || x.base === 'SimpleAggregateFunction') x = inner(x, x.base[0] === 'S' ? 1 : 0)
   return x
 }
 

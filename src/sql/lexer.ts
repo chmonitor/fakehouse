@@ -60,8 +60,29 @@ function syntaxError(sql: string, pos: number): CHError {
   return new SyntaxFailure(pos + 1, near.split(/\s/)[0] || 'end of query', near)
 }
 
+/** Text with \\xNN escapes at the given offsets: the server reads the bytes as UTF-8, so a valid sequence is one character. */
+function utf8Escapes(out: string, at: Set<number>): string {
+  const enc = new TextEncoder()
+  const bytes: number[] = []
+  for (let j = 0; j < out.length; j++) {
+    if (at.has(j)) bytes.push(out.charCodeAt(j))
+    else {
+      const cp = out.codePointAt(j) as number
+      const ch = String.fromCodePoint(cp)
+      bytes.push(...enc.encode(ch))
+      j += ch.length - 1
+    }
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(new Uint8Array(bytes))
+  } catch {
+    return out
+  }
+}
+
 function decodeString(sql: string, start: number, quote: string): { value: string; end: number } {
   let out = ''
+  let esc: Set<number> | undefined
   let i = start + 1
   while (i < sql.length) {
     const c = sql[i] as string
@@ -69,6 +90,8 @@ function decodeString(sql: string, start: number, quote: string): { value: strin
       const n = sql[i + 1] as string
       const map: Record<string, string> = { n: '\n', t: '\t', r: '\r', '0': '\0', b: '\b', f: '\f', a: '\x07', v: '\v', e: '\x1b' }
       if (n === 'x' && /^[0-9a-fA-F]{2}/.test(sql.slice(i + 2, i + 4))) {
+        esc ??= new Set()
+        esc.add(out.length)
         out += String.fromCharCode(Number.parseInt(sql.slice(i + 2, i + 4), 16))
         i += 4
         continue
@@ -85,7 +108,7 @@ function decodeString(sql: string, start: number, quote: string): { value: strin
         i += 2
         continue
       }
-      return { value: out, end: i + 1 }
+      return { value: esc ? utf8Escapes(out, esc) : out, end: i + 1 }
     }
     out += c
     i++

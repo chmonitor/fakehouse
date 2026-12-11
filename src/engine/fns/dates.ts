@@ -224,20 +224,23 @@ const age: ScalarDef = {
 
 /** dateTrunc(unit, value[, tz]). */
 const dateTrunc: ScalarDef = {
-  ret: (a) => {
+  ret: (a, env) => {
     sig('dateTrunc', a, 2, 3)
     const u = unitName('dateTrunc', a)
     const zn = check('dateTrunc', a, 2, 'zone')
     check('dateTrunc', a, 1, 'time')
     const t = (a[1] as Arg).type
     const base = bare(t).base
-    if (START[u[0]?.toUpperCase() + u.slice(1)]) return T(wide(t) ? 'Date32' : 'Date')
+    // Before 25.x a DateTime64 truncates to Date or DateTime; from 25.x to Date32 or DateTime64(0).
+    const old = env && major(env) < 25
+    if (START[u[0]?.toUpperCase() + u.slice(1)]) return T(wide(t) && !(old && base === 'DateTime64') ? 'Date32' : 'Date')
     if (!UNIT_SECONDS[u]) throw new CHError(36, `Unknown value '${u}' of first argument of function dateTrunc`)
     if (isDate(t) && (UNIT_SECONDS[u] as number) < DAY) throw wrong('dateTrunc', 1)
     const tzName = zn ?? typeTimezone(t)
     if (UNIT_SECONDS[u] < 1) return T(`DateTime64(${u[0] === 'n' ? 9 : u.startsWith('mic') ? 6 : 3}${tzName ? `, '${tzName}'` : ''})`)
+    if (base === 'DateTime64' && old) return dtType(tzName)
     if (u === 'day' && base === 'DateTime64') return T(`DateTime64(0${tzName ? `, '${tzName}'` : ''})`)
-    if (base === 'DateTime64') return zn ? T(`DateTime64(${dt64Precision(t)}, '${zn}')`) : t
+    if (base === 'DateTime64') return zn ? T(`DateTime64(0, '${zn}')`) : t
     return base === 'Date32' ? T('DateTime64(0)') : dtType(zn ?? typeTimezone(t))
   },
   run: (v, a, _r, env) => {
@@ -245,7 +248,7 @@ const dateTrunc: ScalarDef = {
     if (major(env) < 24 && String((a[0] as Arg).value) !== u)
       throw new CHError(36, `Unknown value '${(a[0] as Arg).value}' of first argument of function dateTrunc`)
     const t = (a[1] as Arg).type
-    const tz = isDate(t) ? env.tz : ((a[2]?.value as string) ?? typeTimezone(t) ?? env.tz)
+    const tz = (a[2]?.value as string) ?? (isDate(t) ? env.tz : (typeTimezone(t) ?? env.tz))
     const start = START[u[0]?.toUpperCase() + u.slice(1)]
     if (start) return start(dayNum(v[1], t, tz), u === 'week' ? 1 : 0)
     // A DateTime64 value is a float: round it to its own precision first, or .012 becomes .0119999.

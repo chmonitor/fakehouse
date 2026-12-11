@@ -68,7 +68,8 @@ export interface Env {
 }
 
 export interface ScalarDef {
-  ret: (a: Arg[]) => CHType
+  /** The result type; env gives the server version for types that changed between releases. */
+  ret: (a: Arg[], env?: Env) => CHType
   run: (v: unknown[], a: Arg[], ret: CHType, env: Env) => unknown
   /** 'skip': the function handles NULL arguments itself. */
   nulls?: 'skip'
@@ -456,6 +457,22 @@ function toInt(name: string, mode: 'throw' | 'zero' | 'null'): ScalarDef {
   }
 }
 
+const toDT64 = () => FUNCTIONS.toDateTime64 as ScalarDef
+
+function cumSum(nonNeg: boolean): ScalarDef {
+  return {
+    ret: (a) => ({ base: 'Array', args: [sumType(inner(bare((a[0] as Arg).type)))] }),
+    run: (v) => {
+      let s = 0
+      return (v[0] as unknown[]).map((x) => {
+        s += toNumber(x)
+        if (nonNeg && s < 0) s = 0
+        return s
+      })
+    },
+  }
+}
+
 function lcString(fn: (v: unknown[], a: Arg[], env: Env) => unknown): ScalarDef {
   return { ret: fixed(S), run: (v, a, _r, env) => fn(v, a, env), lc: true }
 }
@@ -662,8 +679,10 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   toDateTime: {
-    ret: (a) => (a[1]?.value ? T(`DateTime('${a[1].value}')`) : T('DateTime')),
-    run: (v, a, _r, env) => {
+    // toDateTime(x, scale[, tz]) is toDateTime64.
+    ret: (a) => (a[1] && !isStringType(a[1].type) ? toDT64().ret(a) : a[1]?.value ? T(`DateTime('${a[1].value}')`) : T('DateTime')),
+    run: (v, a, r, env) => {
+      if (a[1] && !isStringType(a[1].type)) return toDT64().run(v, a, r, env)
       const t = bare((a[0] as Arg).type)
       const tz = v[1] ? str(v[1]) : env.tz
       if (typeof v[0] === 'string') return parseDateTime(v[0], tz) ?? 0
@@ -868,8 +887,6 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         .trim(),
   },
   normalizedQueryHash: { ret: fixed(U64), run: (v) => hash64(str(v[0])) },
-  cityHash64: { ret: fixed(U64), run: (v) => hash64(v.map(String).join('\u0000')) },
-  sipHash64: { ret: fixed(U64), run: (v) => hash64(v.map(String).join('\u0000')) },
   demangle: { ret: fixed(S), run: (v) => str(v[0]) },
   addressToSymbol: { ret: fixed(S), run: (v) => `fakehouse::symbol_${toNumber(v[0]).toString(16)}` },
   addressToLine: { ret: fixed(S), run: (v) => `/src/fakehouse.cpp:${toNumber(v[0]) % 1000}` },
@@ -1002,6 +1019,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v) => (v[0] as unknown[]).reduce((m: unknown, x) => (m === undefined || compareValues(x, m) < 0 ? x : m), undefined) ?? 0,
   },
   arraySum: { ret: (a) => sumType(inner(bare((a[0] as Arg).type))), run: (v) => (v[0] as unknown[]).reduce((s: number, x) => s + toNumber(x), 0) },
+  arrayCumSum: cumSum(false),
+  arrayCumSumNonNegative: cumSum(true),
   arraySort: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].sort(compareValues) },
   arrayReverseSort: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].sort((x, y) => compareValues(y, x)) },
   arrayReverse: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].reverse() },
