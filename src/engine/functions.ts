@@ -282,6 +282,21 @@ function cmp(pred: (c: number) => boolean): ScalarDef {
 
 const str = (v: unknown) => (v === null || v === undefined ? '' : String(v))
 
+/** Non-empty regular expression matches in a string. */
+function countMatches(flags: string): ScalarDef {
+  return {
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function countMatches doesn't match: passed ${a.length}, should be 2`)
+      return U64
+    },
+    run: (v: unknown[]) => {
+      const re = likeCache.get(`re${flags}:${str(v[1])}`) ?? new RegExp(str(v[1]), `g${flags}`)
+      likeCache.set(`re${flags}:${str(v[1])}`, re)
+      return [...str(v[0]).matchAll(re)].filter((m) => m[0]).length
+    },
+  }
+}
+
 const likeCache = new Map<string, RegExp>()
 function likeToRegex(pattern: string, flags = ''): RegExp {
   const key = `${flags}:${pattern}`
@@ -1002,6 +1017,9 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   hasAny: { ret: fixed(U8), run: (v) => ((v[0] as unknown[]).some((x) => (v[1] as unknown[]).some((y) => compareValues(x, y) === 0)) ? 1 : 0) },
   indexOf: { ret: fixed(U64), run: (v) => (v[0] as unknown[]).findIndex((x) => compareValues(x, v[1]) === 0) + 1 },
+  countEqual: { ret: fixed(U64), run: (v) => (v[0] as unknown[]).filter((x) => compareValues(x, v[1]) === 0).length },
+  countMatches: countMatches(''),
+  countMatchesCaseInsensitive: countMatches('i'),
   arrayFlatten: {
     ret: (a) => {
       let t = bare((a[0] as Arg).type)

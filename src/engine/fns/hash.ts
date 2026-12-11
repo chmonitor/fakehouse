@@ -215,43 +215,368 @@ const murmur3_128: Impl = (b) => {
   return h1 | (((h2 + h1) & M) << 64n)
 }
 
-/** MD5, only for halfMD5: the first 8 digest bytes, big-endian. */
-const md5Half: Impl = (b) => {
-  const n = b.length
-  const p = new Uint8Array((((n + 8) >> 6) << 6) + 64)
+/** Merkle-Damgard padding: 0x80, zeros, then the bit length in the last 8 bytes. */
+function padMD(b: Bytes, blk: number, little: boolean): Bytes {
+  const p = new Uint8Array(Math.ceil((b.length + 9 + (blk - 64) / 8) / blk) * blk)
   p.set(b)
-  p[n] = 0x80
-  const d = view(p)
-  d.setUint32(p.length - 8, n << 3, true)
-  d.setUint32(p.length - 4, n >>> 29, true)
-  const s = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
+  p[b.length] = 0x80
+  view(p).setBigUint64(p.length - 8, BigInt(b.length) * 8n, little)
+  return p
+}
+
+/** Words as bytes, little-endian (MD4, MD5) or big-endian (SHA family). */
+function words(w: ArrayLike<number | bigint>, size: number, little: boolean): Bytes {
+  const o = new Uint8Array(w.length * size)
+  for (let i = 0; i < w.length; i++)
+    for (let j = 0; j < size; j++) o[i * size + (little ? j : size - 1 - j)] = Number((BigInt(w[i] as number) >> BigInt(8 * j)) & 255n)
+  return o
+}
+
+/** MD4 and MD5 share their frame: four 32-bit words, 16-word blocks, a step function per round group. */
+function md(version: 4 | 5): (b: Bytes) => Bytes {
+  const s5 = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
+  const s4 = [3, 7, 11, 19, 3, 5, 9, 13, 3, 9, 11, 15]
   const K = Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 2 ** 32) | 0)
-  let a0 = 0x67452301
-  let b0 = 0xefcdab89 | 0
-  let c0 = 0x98badcfe | 0
-  let d0 = 0x10325476
-  for (let o = 0; o < p.length; o += 64) {
-    let [A, B, C, D] = [a0, b0, c0, d0] as [number, number, number, number]
-    for (let i = 0; i < 64; i++) {
-      const q = i >> 4
-      const F = q === 0 ? (B & C) | (~B & D) : q === 1 ? (D & B) | (~D & C) : q === 2 ? B ^ C ^ D : C ^ (B | ~D)
-      const g = q === 0 ? i : q === 1 ? (5 * i + 1) & 15 : q === 2 ? (3 * i + 5) & 15 : (7 * i) & 15
-      const t = (A + F + (K[i] as number) + d.getUint32(o + 4 * g, true)) | 0
-      A = D
-      D = C
-      C = B
-      B = (B + rotl32(t, s[(q << 2) | (i & 3)] as number)) | 0
+  return (b) => {
+    const p = padMD(b, 64, true)
+    const d = view(p)
+    const h = [0x67452301, 0xefcdab89 | 0, 0x98badcfe | 0, 0x10325476]
+    for (let o = 0; o < p.length; o += 64) {
+      let [A, B, C, D] = h as [number, number, number, number]
+      for (let i = 0; i < (version === 5 ? 64 : 48); i++) {
+        const q = i >> 4
+        let F: number
+        let g: number
+        let k: number
+        let s: number
+        if (version === 5) {
+          F = q === 0 ? (B & C) | (~B & D) : q === 1 ? (D & B) | (~D & C) : q === 2 ? B ^ C ^ D : C ^ (B | ~D)
+          g = q === 0 ? i : q === 1 ? (5 * i + 1) & 15 : q === 2 ? (3 * i + 5) & 15 : (7 * i) & 15
+          k = K[i] as number
+          s = s5[(q << 2) | (i & 3)] as number
+        } else {
+          F = q === 0 ? (B & C) | (~B & D) : q === 1 ? (B & C) | (B & D) | (C & D) : B ^ C ^ D
+          g = q === 0 ? i : q === 1 ? ((i & 3) << 2) | ((i >> 2) & 3) : ([0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15][i & 15] as number)
+          k = q === 0 ? 0 : q === 1 ? 0x5a827999 : 0x6ed9eba1
+          s = s4[q * 4 + (i & 3)] as number
+        }
+        const t = (A + F + k + d.getUint32(o + 4 * g, true)) | 0
+        ;[A, D, C] = [D, C, B]
+        B = version === 5 ? (B + rotl32(t, s)) | 0 : rotl32(t, s)
+      }
+      ;[A, B, C, D].forEach((x, i) => {
+        h[i] = (h[i] as number) + x
+      })
     }
-    a0 = (a0 + A) | 0
-    b0 = (b0 + B) | 0
-    c0 = (c0 + C) | 0
-    d0 = (d0 + D) | 0
+    return words(h, 4, true)
   }
-  const o = new Uint8Array(8)
-  const ov = view(o)
-  ov.setInt32(0, a0, true)
-  ov.setInt32(4, b0, true)
-  return ov.getBigUint64(0, false)
+}
+
+const md5 = md(5)
+/** halfMD5: the first 8 digest bytes, big-endian. */
+const md5Half: Impl = (b) => view(md5(b)).getBigUint64(0, false)
+
+function sha1(b: Bytes): Bytes {
+  const p = padMD(b, 64, false)
+  const d = view(p)
+  const h = [0x67452301, 0xefcdab89 | 0, 0x98badcfe | 0, 0x10325476, 0xc3d2e1f0 | 0]
+  const w = new Array<number>(80)
+  for (let o = 0; o < p.length; o += 64) {
+    for (let i = 0; i < 80; i++)
+      w[i] = i < 16 ? d.getInt32(o + 4 * i) : rotl32((w[i - 3] as number) ^ (w[i - 8] as number) ^ (w[i - 14] as number) ^ (w[i - 16] as number), 1)
+    let [A, B, C, D, E] = h as [number, number, number, number, number]
+    for (let i = 0; i < 80; i++) {
+      const q = (i / 20) | 0
+      const F = q === 0 ? (B & C) | (~B & D) : q === 2 ? (B & C) | (B & D) | (C & D) : B ^ C ^ D
+      const t = (rotl32(A, 5) + F + E + ([0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6][q] as number) + (w[i] as number)) | 0
+      ;[A, B, C, D, E] = [t, A, rotl32(B, 30), C, D]
+    }
+    ;[A, B, C, D, E].forEach((x, i) => {
+      h[i] = ((h[i] as number) + x) | 0
+    })
+  }
+  return words(h, 4, false)
+}
+
+/** Integer k-th root by Newton's method from above, to derive the SHA-2 constants from the primes instead of storing 80 words. */
+function iroot(n: bigint, k: bigint): bigint {
+  let x = 1n << BigInt(Math.ceil(n.toString(2).length / Number(k)))
+  for (;;) {
+    const y = ((k - 1n) * x + n / x ** (k - 1n)) / k
+    if (y >= x) return x
+    x = y
+  }
+}
+
+/** SHA-256/224 (32-bit words, 64 rounds) and SHA-512/384/512-256 (64-bit words, 80 rounds): one loop, the rotation counts differ. */
+const sha2 = (wide: boolean, iv: 'H' | 'H2' | 'trunc', out: number) => {
+  let init: bigint[] | undefined
+  let K: bigint[]
+  const W = wide ? 64n : 32n
+  const m = (1n << W) - 1n
+  const ro = (x: bigint, r: number) => ((x >> BigInt(r)) | (x << (W - BigInt(r)))) & m
+  const [S0, S1, s0, s1] = wide
+    ? [
+        [28, 34, 39],
+        [14, 18, 41],
+        [1, 8, 7],
+        [19, 61, 6],
+      ]
+    : [
+        [2, 13, 22],
+        [6, 11, 25],
+        [7, 18, 3],
+        [17, 19, 10],
+      ]
+  const core = (b: Bytes, h: bigint[]) => {
+    const blk = wide ? 128 : 64
+    const p = padMD(b, blk, false)
+    const d = view(p)
+    const sz = blk / 16
+    h = [...h]
+    for (let o = 0; o < p.length; o += blk) {
+      const w: bigint[] = []
+      for (let i = 0; i < K.length; i++) {
+        const x = w[i - 15] as bigint
+        const y = w[i - 2] as bigint
+        w[i] =
+          i < 16
+            ? wide
+              ? d.getBigUint64(o + sz * i)
+              : BigInt(d.getUint32(o + sz * i))
+            : ((ro(y, s1[0] as number) ^ ro(y, s1[1] as number) ^ (y >> BigInt(s1[2] as number))) +
+                (w[i - 7] as bigint) +
+                (ro(x, s0[0] as number) ^ ro(x, s0[1] as number) ^ (x >> BigInt(s0[2] as number))) +
+                (w[i - 16] as bigint)) &
+              m
+      }
+      let [a, b2, c, dd, e, f, g, hh] = h as [bigint, bigint, bigint, bigint, bigint, bigint, bigint, bigint]
+      for (let i = 0; i < K.length; i++) {
+        const t1 =
+          (hh + (ro(e, S1[0] as number) ^ ro(e, S1[1] as number) ^ ro(e, S1[2] as number)) + ((e & f) ^ (~e & g & m)) + (K[i] as bigint) + (w[i] as bigint)) & m
+        const t2 = ((ro(a, S0[0] as number) ^ ro(a, S0[1] as number) ^ ro(a, S0[2] as number)) + ((a & b2) ^ (a & c) ^ (b2 & c))) & m
+        ;[hh, g, f, e, dd, c, b2, a] = [g, f, e, (dd + t1) & m, c, b2, a, (t1 + t2) & m]
+      }
+      ;[a, b2, c, dd, e, f, g, hh].forEach((x, i) => {
+        h[i] = ((h[i] as bigint) + x) & m
+      })
+    }
+    return h
+  }
+  return (b: Bytes) => {
+    if (!init) {
+      const primes: bigint[] = []
+      for (let n = 2n; primes.length < 80; n++) if (primes.every((q) => n % q)) primes.push(n)
+      const root = (i: number, k: bigint, bits: bigint) => iroot(((primes[i] as bigint) << (bits * k)) as bigint, k) & ((1n << bits) - 1n)
+      K = primes.slice(0, wide ? 80 : 64).map((_, i) => (wide ? root(i, 3n, 64n) : root(i, 3n, 64n) >> 32n))
+      const H = (from: number) => primes.slice(from, from + 8).map((_, i) => root(from + i, 2n, 64n))
+      init = iv === 'H' ? H(0).map((x) => (wide ? x : x >> 32n)) : iv === 'H2' ? H(8).map((x) => (wide ? x : x & 0xffffffffn)) : []
+      if (iv === 'trunc')
+        init = core(
+          enc.encode('SHA-512/256'),
+          H(0).map((x) => x ^ 0xa5a5a5a5a5a5a5a5n)
+        )
+    }
+    return words(core(b, init), Number(W) / 8, false).slice(0, out)
+  }
+}
+
+const KECCAK_ROT = Array.from({ length: 24 }, (_, t) => (((t + 1) * (t + 2)) / 2) % 64)
+/** Keccak-256 (the pre-NIST padding byte 0x01, as ClickHouse and Ethereum use it). */
+function keccak256(b: Bytes): Bytes {
+  const rate = 136
+  const p = new Uint8Array(Math.ceil((b.length + 1) / rate) * rate)
+  p.set(b)
+  p[b.length] = 1
+  p[p.length - 1] = (p[p.length - 1] as number) | 0x80
+  const d = view(p)
+  const s = new Array<bigint>(25).fill(0n)
+  let R = 1
+  for (let o = 0; o < p.length; o += rate) {
+    for (let i = 0; i < rate / 8; i++) s[i] = (s[i] as bigint) ^ d.getBigUint64(o + 8 * i, true)
+    for (let round = 0; round < 24; round++) {
+      const C = [0, 1, 2, 3, 4].map((x) => (s[x] as bigint) ^ (s[x + 5] as bigint) ^ (s[x + 10] as bigint) ^ (s[x + 15] as bigint) ^ (s[x + 20] as bigint))
+      for (let i = 0; i < 25; i++) s[i] = (s[i] as bigint) ^ (C[(i + 4) % 5] as bigint) ^ rotl(C[(i + 1) % 5] as bigint, 1n)
+      let [x, y] = [1, 0]
+      let cur = s[1] as bigint
+      for (let t = 0; t < 24; t++) {
+        ;[x, y] = [y, (2 * x + 3 * y) % 5]
+        const next = s[x + 5 * y] as bigint
+        s[x + 5 * y] = rotl(cur, BigInt(KECCAK_ROT[t] as number))
+        cur = next
+      }
+      for (let r = 0; r < 25; r += 5) {
+        const row = s.slice(r, r + 5) as bigint[]
+        for (let i = 0; i < 5; i++) s[r + i] = (row[i] as bigint) ^ (~(row[(i + 1) % 5] as bigint) & (row[(i + 2) % 5] as bigint) & M)
+      }
+      for (let j = 0; j < 7; j++) {
+        R = ((R << 1) ^ ((R >> 7) * 0x71)) & 0xff
+        if (R & 2) s[0] = (s[0] as bigint) ^ (1n << BigInt((1 << j) - 1))
+      }
+    }
+  }
+  return words(s.slice(0, 4), 8, true)
+}
+
+/** Reflected CRC with the given polynomial; CRC32 is zlib's (init and final xor all ones), CRC32IEEE and CRC64 start and end at zero. */
+const crc = (bits: 32n | 64n, poly: bigint, ones: boolean) => (b: Bytes) => {
+  const m = (1n << bits) - 1n
+  let c = ones ? m : 0n
+  for (const x of b) {
+    c ^= BigInt(x)
+    for (let i = 0; i < 8; i++) c = c & 1n ? (c >> 1n) ^ poly : c >> 1n
+  }
+  return ones ? c ^ m : c
+}
+
+/** RIPEMD-160: two parallel lines of 80 steps. Message order and shifts follow from rho, pi and one table of shift digits (hex). */
+function ripemd160(b: Bytes): Bytes {
+  const rho = [7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9, 5, 2, 14, 11, 8]
+  const shifts = [
+    'befc5879bdef6798768db97f7cf9b7dcbd67e9dfe8d65c75bcefef989e56865c9f5b68dc5cdeb856',
+    '899bdff5778beec69df7c89b77c76fdb97fb866ecd5edd75f58bee6e69c9c5f885c9c5e68d65fdbb',
+  ]
+  const ks = [
+    [0, 0x5a827999, 0x6ed9eba1, 0x8f1bbcdc | 0, 0xa953fd4e | 0],
+    [0x50a28be6, 0x5c4dd124, 0x6d703ef3, 0x7a6d76e9, 0],
+  ]
+  const fn = (j: number, x: number, y: number, z: number) =>
+    j === 0 ? x ^ y ^ z : j === 1 ? (x & y) | (~x & z) : j === 2 ? (x | ~y) ^ z : j === 3 ? (x & z) | (y & ~z) : x ^ (y | ~z)
+  const p = padMD(b, 64, true)
+  const d = view(p)
+  const h = [0x67452301, 0xefcdab89 | 0, 0x98badcfe | 0, 0x10325476, 0xc3d2e1f0 | 0]
+  for (let o = 0; o < p.length; o += 64) {
+    const line = (right: number) => {
+      let [a, bb, c, dd, e] = h as [number, number, number, number, number]
+      for (let i = 0; i < 80; i++) {
+        const j = i >> 4
+        let k = right ? (9 * (i & 15) + 5) % 16 : i & 15
+        for (let t = 0; t < j; t++) k = rho[k] as number
+        const t =
+          (rotl32(
+            (a + fn(right ? 4 - j : j, bb, c, dd) + d.getInt32(o + 4 * k, true) + (ks[right]?.[j] as number)) | 0,
+            Number.parseInt((shifts[right] as string)[i] as string, 16)
+          ) +
+            e) |
+          0
+        ;[a, e, dd, c, bb] = [e, dd, rotl32(c, 10), bb, t]
+      }
+      return [a, bb, c, dd, e] as const
+    }
+    const [l, r] = [line(0), line(1)]
+    const t = (h[1] as number) + l[2] + r[3]
+    ;[h[1], h[2], h[3], h[4], h[0]] = [
+      (h[2] as number) + l[3] + r[4],
+      (h[3] as number) + l[4] + r[0],
+      (h[4] as number) + l[0] + r[1],
+      (h[0] as number) + l[1] + r[2],
+      t,
+    ]
+    h.forEach((x, i) => {
+      h[i] = x | 0
+    })
+  }
+  return words(h, 4, true)
+}
+
+/** BLAKE3 with the default 32-byte output: chunks of 1024 bytes hashed in blocks of 64, joined in a binary tree. */
+function blake3(b: Bytes): Bytes {
+  const IV = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+  const perm = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+  const ror32 = (x: number, n: number) => (x >>> n) | (x << (32 - n))
+  const compress = (cv: number[], m: number[], counter: number, len: number, flags: number) => {
+    const s = [...cv, ...IV.slice(0, 4), counter, 0, len, flags]
+    const g = (a: number, b: number, c: number, d: number, x: number, y: number) => {
+      s[a] = ((s[a] as number) + (s[b] as number) + x) | 0
+      s[d] = ror32((s[d] as number) ^ (s[a] as number), 16)
+      s[c] = ((s[c] as number) + (s[d] as number)) | 0
+      s[b] = ror32((s[b] as number) ^ (s[c] as number), 12)
+      s[a] = ((s[a] as number) + (s[b] as number) + y) | 0
+      s[d] = ror32((s[d] as number) ^ (s[a] as number), 8)
+      s[c] = ((s[c] as number) + (s[d] as number)) | 0
+      s[b] = ror32((s[b] as number) ^ (s[c] as number), 7)
+    }
+    for (let r = 0; r < 7; r++) {
+      const w = m as number[]
+      g(0, 4, 8, 12, w[0] as number, w[1] as number)
+      g(1, 5, 9, 13, w[2] as number, w[3] as number)
+      g(2, 6, 10, 14, w[4] as number, w[5] as number)
+      g(3, 7, 11, 15, w[6] as number, w[7] as number)
+      g(0, 5, 10, 15, w[8] as number, w[9] as number)
+      g(1, 6, 11, 12, w[10] as number, w[11] as number)
+      g(2, 7, 8, 13, w[12] as number, w[13] as number)
+      g(3, 4, 9, 14, w[14] as number, w[15] as number)
+      m = perm.map((i) => w[i] as number)
+    }
+    return s.slice(0, 8).map((x, i) => x ^ (s[i + 8] as number))
+  }
+  const chunk = (ci: number, root: number) => {
+    const n = Math.min(1024, b.length - ci * 1024)
+    const blocks = Math.max(1, Math.ceil(n / 64))
+    let cv = IV
+    for (let k = 0; k < blocks; k++) {
+      const len = Math.min(64, n - 64 * k)
+      const blk = new Uint8Array(64)
+      blk.set(b.subarray(ci * 1024 + 64 * k, ci * 1024 + 64 * k + len))
+      const dv = view(blk)
+      const last = k === blocks - 1
+      cv = compress(
+        cv,
+        Array.from({ length: 16 }, (_, i) => dv.getInt32(4 * i, true)),
+        ci,
+        len,
+        (k ? 0 : 1) | (last ? 2 | root : 0)
+      )
+    }
+    return cv
+  }
+  const chunks = Math.max(1, Math.ceil(b.length / 1024))
+  const tree = (lo: number, hi: number, root: number): number[] => {
+    if (hi - lo === 1) return chunk(lo, root)
+    const mid = lo + (1 << (31 - Math.clz32(hi - lo - 1)))
+    return compress(IV, [...tree(lo, mid, 0), ...tree(mid, hi, 0)], 0, 64, 4 | root)
+  }
+  return words(tree(0, chunks, 8), 4, true)
+}
+
+/** One-String-argument digests; `since` is the first major version that has the function. */
+function digest<R>(name: string, ret: CHType, since: number, f: (b: Bytes) => R, show: (r: R) => unknown): ScalarDef {
+  return {
+    ret: (a, env) => {
+      if (env && Number.parseInt(env.version, 10) < since) throw new CHError(46, `Function with name \`${name}\` does not exist`)
+      args1(name, a.length === 1, a.length)
+      const t = (a[0] as Arg).type
+      if (bare(t).base !== 'Nothing' && !/^(Fixed)?String$/.test(bare(t).base))
+        throw new CHError(43, `Illegal type ${typeToString(t)} of argument of function ${name}`)
+      return ret
+    },
+    run: (v, a) => show(f(scalarBytes(v[0], (a[0] as Arg).type))),
+  }
+}
+// A FixedString prints without its trailing zero bytes.
+const asText = (b: Bytes) =>
+  new TextDecoder()
+    .decode(b)
+    .replace(/\uFFFD+/g, '\uFFFD')
+    .replace(/\0+$/, '')
+const DIGESTS: [string, number, (b: Bytes) => Bytes, number?][] = [
+  ['MD4', 16, md(4)],
+  ['MD5', 16, md5],
+  ['SHA1', 20, sha1],
+  ['SHA224', 28, sha2(false, 'H2', 28)],
+  ['SHA256', 32, sha2(false, 'H', 32)],
+  ['SHA384', 48, sha2(true, 'H2', 48)],
+  ['SHA512', 64, sha2(true, 'H', 64)],
+  ['SHA512_256', 32, sha2(true, 'trunc', 32), 24],
+  ['keccak256', 32, keccak256, 25],
+  ['RIPEMD160', 20, ripemd160, 25],
+  ['BLAKE3', 32, blake3],
+]
+const DIGEST_FUNCTIONS = {
+  ...Object.fromEntries(DIGESTS.map(([n, w, f, since]) => [n, digest(n, T(`FixedString(${w})`), since ?? 0, f, asText)])),
+  CRC32: digest('CRC32', U32, 0, (b) => crc(32n, 0xedb88320n, true)(b), Number),
+  CRC32IEEE: digest('CRC32IEEE', U32, 0, (b) => crc(32n, 0xedb88320n, false)(b), Number),
+  CRC64: digest('CRC64', U64, 0, (b) => crc(64n, 0xc96c5795d7870f42n, false)(b), narrow),
 }
 
 const ror = (x: bigint, r: number) => rotl(x, BigInt(64 - r))
@@ -954,6 +1279,7 @@ export const HASH_FUNCTIONS: Record<string, ScalarDef> = {
   sipHash64Keyed: sipKeyed(0),
   sipHash128Keyed: sipKeyed(1),
   sipHash128ReferenceKeyed: sipKeyed(2),
+  ...DIGEST_FUNCTIONS,
   ...ICEBERG,
 }
 for (const [name, impl, fold, pod] of FAMILIES)

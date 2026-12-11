@@ -8,16 +8,17 @@ import { CHError } from '../errors'
 import {
   bare,
   type CHType,
+  decimalScale,
   defaultValue,
   hasNullable,
   inner,
   isArray,
-  isDate,
-  isDateTime,
-  isDateTime64,
+  isDecimal,
   isFloat,
   isInt,
   isNothing,
+  isNumber,
+  isTimeLike,
   isTuple,
   makeNullable,
   parseType,
@@ -29,11 +30,19 @@ import {
 } from '../types'
 import type { Env } from './functions'
 import { sumType } from './functions'
+import { valueText } from './text'
 import { compareValues, rowKey, toNumber, truthy, valueKey } from './values'
 
 export interface AggDef {
   ret: (args: CHType[], params: unknown[]) => CHType
   run: (rows: unknown[][], params: unknown[], args: CHType[], env: Env) => unknown
+  /**
+   * The server's argument checks, in its order: argument count (42), kinds (43), parameter count.
+   * One letter per argument (see KINDS); `?` makes the rest optional, a letter before `*` repeats.
+   * A leading `!` checks kinds before the count; `#` means window only (36); `:N` needs N
+   * parameters (`;N` reports a missing one as 36). Default 'x'.
+   */
+  a?: string
   /** Keeps NULL argument rows and does not make the result Nullable. */
   nullAware?: boolean
   /** Result is never Nullable even with Nullable arguments. */
@@ -43,50 +52,122 @@ export interface AggDef {
 const U64 = T('UInt64')
 const F64 = T('Float64')
 
-function quantileValue(values: number[], level: number): number {
-  if (!values.length) return Number.NaN
-  const sorted = [...values].sort((a, b) => a - b)
-  // ClickHouse's `quantile` (reservoir) interpolates linearly.
-  const pos = level * (sorted.length - 1)
-  const lo = Math.floor(pos)
-  const hi = Math.ceil(pos)
-  return (sorted[lo] as number) + ((sorted[hi] as number) - (sorted[lo] as number)) * (pos - lo)
-}
+/** Sorted (value, weight) pairs, their total weight and a level to one value: the rule of one quantile family. */
+type Pick = (p: [number, number][], w: number, level: number) => number
 
-function quantileExactValue(values: number[], level: number): number {
-  if (!values.length) return 0
-  const sorted = [...values].sort((a, b) => a - b)
-  const idx = Math.min(sorted.length - 1, Math.floor(level * sorted.length))
-  return sorted[idx] as number
-}
-
-const quantileRet = (float32: boolean) => (args: CHType[]) => {
-  const t = bare(args[0] as CHType)
-  if (isDate(t) || isDateTime(t) || isDateTime64(t)) return t
-  return float32 ? T('Float32') : F64
-}
-
-function quantile(float32: boolean, exact = false): AggDef {
-  return {
-    ret: quantileRet(float32),
-    run: (rows, params, args) => {
-      const level = params.length ? toNumber(params[0]) : 0.5
-      const vals = rows.map((r) => toNumber(r[0]))
-      const t = bare(args[0] as CHType)
-      if (!vals.length) return isFloat(t) || !(isDate(t) || isDateTime(t)) ? Number.NaN : 0
-      const v = exact ? quantileExactValue(vals, level) : quantileValue(vals, level)
-      if (isDate(t) || isDateTime(t)) return Math.floor(v)
-      return float32 ? Math.fround(v) : v
-    },
+const at = (p: [number, number][], k: number) => (p[Math.max(0, Math.min(p.length - 1, k))] as [number, number])[0]
+// The first value whose running weight passes k (the k-th of the expanded values).
+const nth = (p: [number, number][], k: number) => {
+  let acc = 0
+  for (const [v, w] of p) {
+    acc += w
+    if (acc > k) return v
   }
+  return at(p, p.length - 1)
+}
+// Linear interpolation between the neighbours of level * (n - 1) in the expanded values.
+const lin: Pick = (p, w, l) => {
+  const pos = Math.max(0, Math.min(w - 1, l * (w - 1)))
+  const lo = nth(p, Math.floor(pos))
+  return lo + (nth(p, Math.floor(pos) + 1) - lo) * (pos - Math.floor(pos))
+}
+const idx: Pick = (p, w, l) => (w ? nth(p, l < 1 ? Math.floor(l * w) : w - 1) : Number.NaN)
+const PICKS: Record<string, Pick> = {
+  lin,
+  idx,
+  exc: (p, _w, l) => {
+    const h = l * (p.length + 1)
+    const k = Math.floor(h)
+    return k >= p.length ? at(p, k) : k < 1 ? at(p, 0) : at(p, k - 1) + (h - k) * (at(p, k) - at(p, k - 1))
+  },
+  low: (p, w, l) => (l === 0.5 ? at(p, Math.ceil(p.length / 2) - 1) : idx(p, w, l)),
+  high: (p, w, l) => (l === 0.5 ? at(p, Math.floor(p.length / 2)) : idx(p, w, l)),
+  // Points at the middle of each value's weight, interpolated (quantileInterpolatedWeighted).
+  iw: (p, w, l) => {
+    const m: [number, number][] = []
+    for (const [v, x] of p) {
+      const last = m[m.length - 1]
+      if (last && last[0] === v) last[1] += x
+      else m.push([v, x])
+    }
+    let acc = 0
+    const c = m.map(([v, x]): [number, number] => {
+      acc += x
+      return [v, w ? (acc - 0.5 * x) / w : x]
+    })
+    let i =
+      c.length < 2 || l >= (c[c.length - 2] as [number, number])[1] ? Math.max(0, c.length - 2) : c.findIndex((_, j) => l <= (c[j + 1] as [number, number])[1])
+    i = Math.max(0, i)
+    const [yl0, xl] = c[i] as [number, number]
+    const [yr0, xr] = c[Math.min(i + 1, c.length - 1)] as [number, number]
+    const yl = l > xr ? yr0 : yl0
+    const yr = l < xl ? yl0 : yr0
+    return yl + (yr - yl) * ((l - xl) / (xr - xl) || 0)
+  },
+  // Histogram rule: the first value whose running weight reaches ceil(level * total).
+  cum: (p, w, l) => nth(p, Math.ceil(w * l) - 1),
+  // t-digest with one centroid per value, as the server keeps them for small inputs.
+  td: (p, w, l) => {
+    const x = l * w
+    let [prev, prevN] = p[0] as [number, number]
+    let prevX = 0
+    let sum = 0
+    if (p.length === 1) return prev
+    for (const [m, c] of p) {
+      const cur = sum + c * 0.5
+      if (cur >= x) {
+        const left = prevX + (prevN === 1 ? 0.5 : 0)
+        const right = cur - (c === 1 ? 0.5 : 0)
+        return x <= left ? prev : x >= right ? m : prev + ((x - left) / (right - left)) * (m - prev)
+      }
+      sum += c
+      prev = m
+      prevN = c
+      prevX = cur
+    }
+    return at(p, p.length - 1)
+  },
 }
 
-function quantiles(float32: boolean): AggDef {
+const f32 = new Float32Array(1)
+const u32 = new Uint32Array(f32.buffer)
+const MAPS: Record<string, (x: number) => number> = {
+  // quantileTiming reads milliseconds as unsigned integers and caps them at 30 seconds.
+  t: (x) => (x >= 0 ? Math.min(30000, Math.trunc(x)) : Number.NaN),
+  // bfloat16: the upper half of a Float32.
+  b: (x) => {
+    f32[0] = x
+    u32[0] = (u32[0] as number) & 0xffff0000
+    return f32[0] as number
+  },
+}
+
+/**
+ * quantileX, quantilesX and medianX from one row: the pick rule, the result type (F64, F32 or the
+ * argument's own type), the second argument (w: an integer weight, d: an ignored determinator) and
+ * a value mapping.
+ */
+function quantileDef(pick: Pick, rt: string, second: string, map: ((x: number) => number) | undefined, plural: boolean): AggDef {
+  const type = (args: CHType[]) => {
+    const t = bare(args[0] as CHType)
+    return isTimeLike(t) || isDecimal(t) || rt === 'same' ? t : T(rt === 'f32' ? 'Float32' : 'Float64')
+  }
   return {
-    ret: (args) => ({ base: 'Array', args: [quantileRet(float32)(args)] }),
-    run: (rows, params) => {
-      const vals = rows.map((r) => toNumber(r[0]))
-      return params.map((p) => (vals.length ? quantileValue(vals, toNumber(p)) : Number.NaN))
+    a: `!q${second === 'w' ? 'i' : second ? 'x' : ''}${plural ? ':1' : ''}`,
+    ret: (args) => (plural ? { base: 'Array', args: [type(args)] } : type(args)),
+    run: (rows, params, args) => {
+      const t = type(args)
+      const p = rows
+        .map((r): [number, number] => [map ? map(toNumber(r[0])) : toNumber(r[0]), second === 'w' ? toNumber(r[1]) : 1])
+        .filter((x) => !Number.isNaN(x[0]))
+        .sort((a, b) => a[0] - b[0])
+      const w = p.reduce((s, x) => s + x[1], 0)
+      const one = (level: unknown) => {
+        if (!p.length) return isFloat(t) ? Number.NaN : 0
+        const v = pick(p, w, toNumber(level))
+        return isInt(t) || isTimeLike(t) ? Math.trunc(v) : rt === 'f32' ? Math.fround(v) : v
+      }
+      return plural ? params.map(one) : one(params.length ? params[0] : 0.5)
     },
   }
 }
@@ -101,6 +182,50 @@ const minmax = (dir: 1 | -1): AggDef => ({
   },
 })
 
+const KINDS: Record<string, (t: CHType, first: CHType) => boolean> = {
+  n: isNumber,
+  q: (t) => isNumber(t) || isTimeLike(t),
+  i: (t) => isInt(t) || t.base === 'Bool',
+  u: (t) => /^(UInt8|Bool)$/.test(t.base),
+  s: (t, f) => typeToString(t) === typeToString(f),
+  a: isArray,
+  m: (t) => isArray(t) || isTuple(t),
+  g: (t) => t.base === 'AggregateFunction',
+  d: (t) => /^(Dynamic|JSON|Object)/.test(t.base),
+  x: () => true,
+}
+
+function checkArgs(name: string, sig: string, args: CHType[], params: unknown[]) {
+  const [, early, body = '', win, pc, pn] = /^(!?)([a-z?*]*)(#?)(?:([:;])(\d))?/.exec(sig) as string[]
+  const ks: string[] = []
+  let min = 0
+  let max = 0
+  let opt = false
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i] as string
+    if (c === '?') opt = true
+    else {
+      ks.push(c)
+      if (body[i + 1] === '*') {
+        max = Number.POSITIVE_INFINITY
+        i++
+      } else {
+        max++
+        if (!opt) min++
+      }
+    }
+  }
+  const kinds = () => {
+    const j = args.findIndex((t, j) => j < max && !isNothing(t) && !KINDS[ks[Math.min(j, ks.length - 1)] as string]?.(bare(t), bare(args[0] as CHType)))
+    if (j >= 0) throw new CHError(43, `Illegal type ${typeToString(args[j] as CHType)} of argument #${j + 1} for aggregate function ${name}`)
+  }
+  if (early) kinds()
+  if (args.length < min || args.length > max) throw new CHError(42, `Number of arguments for aggregate function ${name} doesn't match: passed ${args.length}`)
+  kinds()
+  if (params.length < Number(pn ?? 0)) throw new CHError(pc === ';' ? 36 : 42, `Aggregate function ${name} requires ${pn} parameters`)
+  if (win) throw new CHError(36, `Window function ${name} can only be used with OVER`)
+}
+
 function defaultOf(t: CHType): unknown {
   const b = stripLC(t)
   if (b.base === 'Nullable') return null
@@ -110,8 +235,9 @@ function defaultOf(t: CHType): unknown {
 }
 
 export const AGGREGATES: Record<string, AggDef> = {
-  count: { ret: () => U64, run: (rows) => rows.length, notNullable: true },
+  count: { a: '?x', ret: () => U64, run: (rows) => rows.length, notNullable: true },
   sum: {
+    a: 'n',
     ret: (args) => sumType(args[0] as CHType),
     run: (rows, _p, args) => {
       let s = 0
@@ -119,8 +245,9 @@ export const AGGREGATES: Record<string, AggDef> = {
       return isFloat(sumType(args[0] as CHType)) ? s : Math.round(s * 1e9) / 1e9
     },
   },
-  sumWithOverflow: { ret: (args) => bare(args[0] as CHType), run: (rows) => rows.reduce((s, r) => s + toNumber(r[0]), 0) },
+  sumWithOverflow: { a: 'n', ret: (args) => bare(args[0] as CHType), run: (rows) => rows.reduce((s, r) => s + toNumber(r[0]), 0) },
   avg: {
+    a: 'n',
     ret: () => F64,
     run: (rows) => (rows.length ? rows.reduce((s, r) => s + toNumber(r[0]), 0) / rows.length : Number.NaN),
   },
@@ -130,6 +257,7 @@ export const AGGREGATES: Record<string, AggDef> = {
   anyLast: { ret: (args) => args[0] as CHType, run: (rows, _p, args) => (rows.length ? rows[rows.length - 1]?.[0] : defaultOf(args[0] as CHType)) },
   anyHeavy: { ret: (args) => args[0] as CHType, run: (rows, _p, args) => (rows.length ? rows[0]?.[0] : defaultOf(args[0] as CHType)) },
   argMax: {
+    a: 'xx',
     ret: (args) => args[0] as CHType,
     run: (rows, _p, args) => {
       let best: unknown[] | undefined
@@ -138,6 +266,7 @@ export const AGGREGATES: Record<string, AggDef> = {
     },
   },
   argMin: {
+    a: 'xx',
     ret: (args) => args[0] as CHType,
     run: (rows, _p, args) => {
       let best: unknown[] | undefined
@@ -145,10 +274,10 @@ export const AGGREGATES: Record<string, AggDef> = {
       return best ? best[0] : defaultOf(args[0] as CHType)
     },
   },
-  uniq: { ret: () => U64, run: (rows) => new Set(rows.map((r) => rowKey(r))).size, notNullable: true },
-  uniqExact: { ret: () => U64, run: (rows) => new Set(rows.map((r) => rowKey(r))).size, notNullable: true },
-  uniqCombined: { ret: () => U64, run: (rows) => new Set(rows.map((r) => rowKey(r))).size, notNullable: true },
-  uniqHLL12: { ret: () => U64, run: (rows) => new Set(rows.map((r) => rowKey(r))).size, notNullable: true },
+  uniq: { a: 'xx*', ret: () => U64, run: (rows) => new Set(rows.map((r) => rowKey(r))).size, notNullable: true },
+  uniqExact: { a: 'xx*', ret: () => U64, run: (rows) => new Set(rows.map((r) => rowKey(r))).size, notNullable: true },
+  uniqCombined: { a: 'xx*', ret: () => U64, run: (rows) => new Set(rows.map((r) => rowKey(r))).size, notNullable: true },
+  uniqHLL12: { a: 'xx*', ret: () => U64, run: (rows) => new Set(rows.map((r) => rowKey(r))).size, notNullable: true },
   groupArray: {
     ret: (args) => ({ base: 'Array', args: [stripNullable(args[0] as CHType)] }),
     run: (rows, params) => {
@@ -171,36 +300,31 @@ export const AGGREGATES: Record<string, AggDef> = {
     run: (rows) => [...new Map(rows.map((r) => [valueKey(r[0]), r[0]])).values()],
     notNullable: true,
   },
-  topK: {
-    ret: (args) => ({ base: 'Array', args: [stripNullable(args[0] as CHType)] }),
-    run: (rows, params) => {
-      const counts = new Map<string, [unknown, number]>()
-      for (const r of rows) {
-        const k = valueKey(r[0])
-        const c = counts.get(k)
-        if (c) c[1]++
-        else counts.set(k, [r[0], 1])
-      }
-      return [...counts.values()]
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, params.length ? toNumber(params[0]) : 10)
-        .map((x) => x[0])
-    },
-    notNullable: true,
-  },
-  quantile: quantile(false),
-  median: quantile(false),
-  quantileExact: quantile(false, true),
-  quantileTiming: quantile(true),
-  quantileTDigest: quantile(true),
-  medianTDigest: quantile(true),
-  quantiles: quantiles(false),
-  quantilesTDigest: quantiles(true),
-  stddevPop: { ret: () => F64, run: (rows) => stddev(rows, false) },
-  stddevSamp: { ret: () => F64, run: (rows) => stddev(rows, true) },
-  varPop: { ret: () => F64, run: (rows) => stddev(rows, false) ** 2 },
-  corr: { ret: () => F64, run: () => Number.NaN },
+  topK: topK(false),
+
+  varPop: moments((m) => variance(m, 0)),
+  varSamp: moments((m) => variance(m, 1)),
+  stddevPop: moments((m) => Math.sqrt(variance(m, 0))),
+  stddevSamp: moments((m) => Math.sqrt(variance(m, 1))),
+  skewPop: moments((m) => central(m, 3) / variance(m, 0) ** 1.5),
+  skewSamp: moments((m) => central(m, 3) / variance(m, 1) ** 1.5),
+  kurtPop: moments((m) => central(m, 4) / variance(m, 0) ** 2),
+  kurtSamp: moments((m) => central(m, 4) / variance(m, 1) ** 2),
+  varPopStable: welford(([n, c]) => c / n),
+  varSampStable: welford(([n, c]) => c / (n - 1)),
+  stddevPopStable: welford(([n, c]) => Math.sqrt(c / n)),
+  stddevSampStable: welford(([n, c]) => Math.sqrt(c / (n - 1))),
+  covarPopStable: welford(([n, c]) => c / n, 2),
+  covarSampStable: welford(([n, c]) => c / (n - 1), 2),
+  corrStable: welford(([, c, x, y]) => c / Math.sqrt(x * y), 2),
+  covarPop: pairs(cov(0)),
+  covarSamp: pairs(cov(1)),
+  corr: pairs(corr),
+  covarPopMatrix: pairs(cov(0), true),
+  covarSampMatrix: pairs(cov(1), true),
+  corrMatrix: pairs(corr, true),
   simpleLinearRegression: {
+    a: 'nn',
     ret: () => T('Tuple(k Float64, b Float64)'),
     run: (rows) => {
       // Least squares fit y = k * x + b.
@@ -225,6 +349,7 @@ export const AGGREGATES: Record<string, AggDef> = {
   minMap: mapAgg('min'),
   maxMap: mapAgg('max'),
   avgWeighted: {
+    a: 'nn',
     ret: () => F64,
     run: (rows) => {
       let s = 0
@@ -236,38 +361,379 @@ export const AGGREGATES: Record<string, AggDef> = {
       return s / w
     },
   },
-  first_value_respect_nulls: { ret: (args) => args[0] as CHType, run: (rows) => rows[0]?.[0] ?? null, nullAware: true },
-  last_value_respect_nulls: { ret: (args) => args[0] as CHType, run: (rows) => rows[rows.length - 1]?.[0] ?? null, nullAware: true },
+  first_value_respect_nulls: {
+    ret: (args) => args[0] as CHType,
+    run: (rows, _p, args) => (rows.length ? rows[0]?.[0] : defaultOf(args[0] as CHType)),
+    nullAware: true,
+  },
+  last_value_respect_nulls: {
+    ret: (args) => args[0] as CHType,
+    run: (rows, _p, args) => (rows.length ? rows[rows.length - 1]?.[0] : defaultOf(args[0] as CHType)),
+    nullAware: true,
+  },
   deltaSum: {
+    a: 'n',
     ret: (args) => bare(args[0] as CHType),
     run: (rows) => rows.reduce((s, r, i) => s + Math.max(0, i ? toNumber(r[0]) - toNumber((rows[i - 1] as unknown[])[0]) : 0), 0),
   },
-  groupArrayMovingSum: {
-    ret: (args, params) => {
-      const w = params[0]
-      if (params.length && !(Number.isInteger(w) && (w as number) > 0))
-        throw new CHError(36, 'Parameter for aggregate function groupArrayMovingSum should be a positive integer')
-      return { base: 'Array', args: [sumType(args[0] as CHType)] }
+  groupArrayMovingSum: moving(false),
+  groupArrayMovingAvg: moving(true),
+  groupArrayInsertAt: {
+    a: 'xi',
+    ret: (args) => ({ base: 'Array', args: [args[0] as CHType] }),
+    run: (rows, [dflt, size], args) => {
+      // The first value written at a position wins; gaps hold the default (the first parameter).
+      const out: unknown[] = []
+      for (const [x, pos] of rows) {
+        const p = toNumber(pos)
+        if ((size === undefined || p < toNumber(size)) && !(p in out)) out[p] = x
+      }
+      if (size !== undefined) out.length = Math.max(out.length, toNumber(size))
+      return Array.from(out, (x) => (x === undefined ? (dflt ?? defaultOf(args[0] as CHType)) : x))
     },
-    run: (rows, params) => {
+  },
+  groupArrayLast: {
+    a: 'x;1',
+    ret: (args, [n]) => ({ base: 'Array', args: [positive('groupArrayLast', n) && stripNullable(args[0] as CHType)] }),
+    run: (rows, [n]) => {
+      // A ring buffer: the last n values, by position modulo n.
+      const out: unknown[] = []
+      rows.forEach((r, i) => {
+        out[i % toNumber(n)] = r[0]
+      })
+      return out
+    },
+    notNullable: true,
+  },
+  groupArraySorted: {
+    a: 'x;1',
+    ret: (args, [n]) => ({ base: 'Array', args: [positive('groupArraySorted', n) && stripNullable(args[0] as CHType)] }),
+    run: (rows, [n]) =>
+      rows
+        .map((r) => r[0])
+        .sort(compareValues)
+        .slice(0, toNumber(n)),
+    notNullable: true,
+  },
+  groupConcat: {
+    ret: () => T('String'),
+    run: (rows, [sep = '', limit], args) => {
+      const t = args[0] as CHType
+      return rows
+        .slice(0, limit === undefined ? undefined : toNumber(limit))
+        .map((r) => valueText(r[0], t, 'UTC'))
+        .join(String(sep))
+    },
+  },
+  topKWeighted: topK(true),
+  rankCorr: {
+    a: 'nn',
+    ret: () => F64,
+    run: (rows) => {
+      // Spearman: 1 - 6 Σd² / (n (n² - 1)) over ranks, ties sharing their mean rank.
+      const rank = (j: number) => {
+        const order = rows.map((r, i) => [toNumber(r[j]), i] as [number, number]).sort((a, b) => a[0] - b[0])
+        const out: number[] = []
+        for (let i = 0; i < order.length; ) {
+          let k = i
+          while (k + 1 < order.length && (order[k + 1] as [number, number])[0] === (order[i] as [number, number])[0]) k++
+          for (let q = i; q <= k; q++) out[(order[q] as [number, number])[1]] = (i + k) / 2 + 1
+          i = k + 1
+        }
+        return out
+      }
+      if (rows.some((r) => Number.isNaN(toNumber(r[0]) + toNumber(r[1])))) return Number.NaN
+      const [x, y] = [rank(0), rank(1)]
+      const n = rows.length
+      const d = x.reduce((s, v, i) => s + (v - (y[i] as number)) ** 2, 0)
+      return 1 - (6 * d) / (n * (n * n - 1))
+    },
+  },
+  regr_count: { a: 'nn', ret: () => U64, run: (rows) => rows.length },
+  regr_avgx: regr(([n, x]) => x / n),
+  regr_avgy: regr(([n, , y]) => y / n),
+  regr_sxx: regr(([n, x, , , xx]) => xx - (x * x) / n),
+  regr_syy: regr(([n, , y, , , yy]) => yy - (y * y) / n),
+  regr_sxy: regr(([n, x, y, xy]) => xy - (x * y) / n),
+  regr_slope: regr(([n, x, y, xy, xx]) => (xy - (x * y) / n) / (xx - (x * x) / n)),
+  regr_intercept: regr(([n, x, y, xy, xx]) => y / n - ((xy - (x * y) / n) / (xx - (x * x) / n)) * (x / n)),
+  regr_r2: regr(([n, x, y, xy, xx, yy]) => (xy - (x * y) / n) ** 2 / ((xx - (x * x) / n) * (yy - (y * y) / n))),
+  groupBitmapAnd: bitmapOp('And'),
+  groupBitmapOr: bitmapOp('Or'),
+  groupBitmapXor: bitmapOp('Xor'),
+  argAndMax: argAnd(1),
+  argAndMin: argAnd(-1),
+  boundingRatio: {
+    a: 'nn',
+    ret: () => F64,
+    run: (rows) => {
+      // Slope between the points with the smallest and the largest x.
+      let lo: unknown[] | undefined
+      let hi: unknown[] | undefined
+      for (const r of rows) {
+        if (!lo || toNumber(r[0]) < toNumber(lo[0])) lo = r
+        if (!hi || toNumber(r[0]) > toNumber(hi[0])) hi = r
+      }
+      return lo && hi ? (toNumber(hi[1]) - toNumber(lo[1])) / (toNumber(hi[0]) - toNumber(lo[0])) : Number.NaN
+    },
+  },
+  groupBitOr: bits((a, b) => a | b),
+  groupBitAnd: bits((a, b) => a & b),
+  groupBitXor: bits((a, b) => a ^ b),
+  groupBitmap: { a: 'i', ret: (args) => bare(args[0] as CHType), run: (rows) => new Set(rows.map((r) => valueKey(r[0]))).size },
+  uniqUpTo: {
+    a: 'xx*',
+    ret: (_a, [n = 5]) => {
+      if (!Number.isInteger(n) || (n as number) < 0 || (n as number) >= 2 ** 64) throw new CHError(70, `Conversion of parameter ${n} of uniqUpTo overflows`)
+      if ((n as number) > 100) throw new CHError(69, 'Too large parameter for aggregate function uniqUpTo. Maximum: 100')
+      return U64
+    },
+    run: (rows, [n = 5]) => Math.min(new Set(rows.map((r) => rowKey(r))).size, (n as number) + 1),
+    notNullable: true,
+  },
+  sumKahan: {
+    a: 'n',
+    ret: () => F64,
+    run: (rows) => {
+      let s = 0
+      let c = 0
+      for (const r of rows) {
+        const y = toNumber(r[0]) - c
+        const t = s + y
+        c = t - s - y
+        s = t
+      }
+      return s
+    },
+  },
+  sumCount: {
+    a: 'n',
+    ret: (args) => ({ base: 'Tuple', args: [sumType(args[0] as CHType), U64] }),
+    run: (rows, p, args, env) => [(AGGREGATES.sum as AggDef).run(rows, p, args, env), rows.length],
+  },
+  entropy: {
+    a: 'xx*',
+    ret: () => F64,
+    run: (rows) => {
+      const freq = new Map<string, number>()
+      for (const r of rows) freq.set(rowKey(r), (freq.get(rowKey(r)) ?? 0) + 1)
+      let h = 0
+      for (const f of freq.values()) h -= (f / rows.length) * Math.log2(f / rows.length)
+      return h
+    },
+  },
+  singleValueOrNull: {
+    ret: (args) => makeNullable(args[0] as CHType),
+    run: (rows) => (rows.length && rows.every((r) => valueKey(r[0]) === valueKey(rows[0]?.[0])) ? rows[0]?.[0] : null),
+  },
+  nothing: { a: '?x*', ret: (args) => args[0] ?? T('Nothing'), run: (_r, _p, args) => (args[0] ? defaultOf(args[0]) : null) },
+  nothingNull: { a: '?x*', ret: () => T('Nullable(Nothing)'), run: () => null },
+  nothingUInt64: { a: '?x*', ret: () => U64, run: () => 0, notNullable: true },
+  categoricalInformationValue: {
+    a: 'uuu*',
+    ret: () => T('Array(Float64)'),
+    notNullable: true,
+    run: (rows, _p, args) => {
+      // Per category, rows with the category set split by the target (the last argument).
+      const k = args.length - 1
+      const c = Array.from({ length: k + 1 }, (): [number, number] => [0, 0])
+      for (const r of rows) {
+        const y = truthy(r[k]) ? 1 : 0
+        c.forEach((x, i) => {
+          if (i === k || truthy(r[i])) x[y]++
+        })
+      }
+      const [n0, n1] = c.pop() as [number, number]
+      return c.map(([x0, x1]) => (x0 / n0 - x1 / n1) * (Math.log(x0 / n0) - Math.log(x1 / n1)))
+    },
+  },
+}
+AGGREGATES.COUNT = AGGREGATES.count as AggDef
+AGGREGATES.uniqTheta = AGGREGATES.uniqCombined64 = AGGREGATES.uniq as AggDef
+for (const [k, v] of Object.entries({ any: 'first', anyLast: 'last' }))
+  for (const n of [`${k}_respect_nulls`, `${k}RespectNulls`, `${k === 'any' ? 'anyValue' : k}RespectNulls`, `${v}ValueRespectNulls`])
+    AGGREGATES[n] = AGGREGATES[`${v}_value_respect_nulls`] as AggDef
+
+for (const s of (
+  '/lin/f64 Deterministic/lin/f64/d Exact/idx/same ExactLow/low/same ExactHigh/high/same ExactInclusive/lin/f64 ExactExclusive/exc/f64 ExactWeighted/cum/same/w ' +
+  'Timing/idx/f32//t TimingWeighted/idx/f32/w/t TDigest/td/f32 TDigestWeighted/td/f32/w BFloat16/cum/f64//b BFloat16Weighted/cum/f64/w/b ' +
+  'InterpolatedWeighted/iw/same/w ExactWeightedInterpolated/lin/f64/w'
+).split(' ')) {
+  const [k, pick, rt, second = '', map = ''] = s.split('/') as string[]
+  AGGREGATES[`quantile${k}`] = AGGREGATES[`median${k}`] = quantileDef(PICKS[pick as string] as Pick, rt as string, second, MAPS[map], false)
+  AGGREGATES[`quantiles${k}`] = quantileDef(PICKS[pick as string] as Pick, rt as string, second, MAPS[map], true)
+}
+
+// Aggregates fakehouse does not compute: the server's argument checks, then error 48 (or the code after =).
+for (const s of (
+  'MVTEncode groupFormat hierarchicalKMeans exponentialMovingAverage groupArraySample histogram meanZTest sequenceCount sequenceMatch sequenceMatchEvents ' +
+  'sparkbar windowFunnel largestTriangleThreeBuckets exponentialTimeDecayedAvg exponentialTimeDecayedCount exponentialTimeDecayedMax exponentialTimeDecayedSum ' +
+  'timeSeriesAvgToGrid timeSeriesChangesToGrid timeSeriesCountToGrid timeSeriesFirstToGrid timeSeriesIncreaseToGrid timeSeriesLinearRegressionToGrid ' +
+  'timeSeriesMadToGrid timeSeriesMaxToGrid timeSeriesMinToGrid timeSeriesPresentToGrid timeSeriesQuantileToGrid timeSeriesResetsToGrid timeSeriesStddevToGrid ' +
+  'timeSeriesStdvarToGrid timeSeriesSumToGrid timeSeriesTimestampOfFirstToGrid timeSeriesTimestampOfLastToGrid timeSeriesTimestampOfMaxToGrid ' +
+  'timeSeriesTimestampOfMinToGrid timeSeriesDeltaToGrid timeSeriesDerivToGrid timeSeriesInstantDeltaToGrid timeSeriesInstantRateToGrid timeSeriesLastToGrid ' +
+  'timeSeriesPredictLinearToGrid timeSeriesRateToGrid'
+)
+  .split(' ')
+  .map((n) => `${n}/x*:1`)
+  .concat(
+    (
+      'analysisOfVariance/xx contingency/xx cramersV/xx cramersVBiasCorrected/xx mannWhitneyUTest/xx studentTTest/xx theilsU/xx ' +
+      'welchTTest/xx ' +
+      'approx_top_sum/xx kolmogorovSmirnovTest/xx ' +
+      'retention/uuu* intervalLengthSum/xs maxIntersections/xs maxIntersectionsPosition/xs ' +
+      'distinctDynamicTypes/d distinctJSONPaths/d ' +
+      'distinctJSONPathsAndTypes/d groupArrayIntersect/a sumMapFiltered/mm* sumMapFilteredWithOverflow/mm* sumMapWithOverflow/mm* sumMappedArrays/mm* ' +
+      'minMappedArrays/mm* maxMappedArrays/mm* lagInFrame/x*# leadInFrame/x*# row_number/x*# lag/x*# lead/x*# cume_dist/x*# percentRank/x*# ntile/x# nth_value/xx# ' +
+      'nonNegativeDerivative/xx# rank/# denseRank/# stochasticLinearRegression/xx* stochasticLogisticRegression/xx* deltaSumTimestamp/ns gini/n ' +
+      'estimateCompressionRatio approx_top_k  ' +
+      '' +
+      '' +
+      'quantileDD/!q:1 ' +
+      'quantileGK/!q:1 quantilesDD/!q:1 quantilesGK/!q:1 quantilePrometheusHistogram/xs quantilesPrometheusHistogram/xs mergedJSONPatch/xs groupNumericIndexedVector/xs ' +
+      'sequenceNextNode/x*=63 timeSeriesBottomKMasks/x*=63 timeSeriesLimitKMasks/x*=63 timeSeriesTopKMasks/x*=63 timeSeriesGroupArray/x*=63 ' +
+      'timeSeriesLastTwoSamples/x*=63 flameGraph/x*=446 aggThrow/x*=503'
+    ).split(' ')
+  )) {
+  const [name, a, code] = s.split(/[/=]/) as [string, string?, string?]
+  AGGREGATES[name] ??= {
+    a,
+    ret: () => {
+      throw new CHError(Number(code ?? 48), `fakehouse does not implement aggregate function ${name}`)
+    },
+    run: () => null,
+  }
+}
+
+/** topK and topKWeighted: the most frequent values (by count or summed weight), ties in first-seen order. */
+function topK(weighted: boolean): AggDef {
+  return {
+    a: weighted ? 'xi' : 'x',
+    ret: (args, params) => {
+      if (params.some((p) => toNumber(p) < 1 || toNumber(p) > 0xffffff)) throw new CHError(69, 'Too large parameter for aggregate function topK')
+      return { base: 'Array', args: [stripNullable(args[0] as CHType)] }
+    },
+    run: (rows, [n = 10]) => {
+      const counts = new Map<string, [unknown, number]>()
+      for (const r of rows) {
+        const k = valueKey(r[0])
+        const c = counts.get(k) ?? (counts.set(k, [r[0], 0]).get(k) as [unknown, number])
+        c[1] += weighted ? toNumber(r[1]) : 1
+      }
+      return [...counts.values()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, toNumber(n))
+        .map((x) => x[0])
+    },
+    notNullable: true,
+  }
+}
+
+/** groupArrayMovingSum and groupArrayMovingAvg over a window of the last N values (all of them by default). */
+function moving(avg: boolean): AggDef {
+  const name = avg ? 'groupArrayMovingAvg' : 'groupArrayMovingSum'
+  return {
+    ret: (args, params) => {
+      if (params.length) positive(name, params[0])
+      const t = sumType(args[0] as CHType)
+      return { base: 'Array', args: [avg && !isDecimal(t) ? F64 : t] }
+    },
+    run: (rows, params, args) => {
       const w = params.length ? toNumber(params[0]) : rows.length
       const v = rows.map((r) => toNumber(r[0]))
+      // Decimal averages divide the scaled integer and truncate, as the server does.
+      const k = isDecimal(args[0] as CHType) ? 10 ** decimalScale(args[0] as CHType) : 0
       let s = 0
       return v.map((x, i) => {
         s += x - (i >= w ? (v[i - w] as number) : 0)
-        return s
+        return !avg ? s : k ? Math.trunc(Math.round(s * k) / w) / k : s / w
       })
     },
-  },
-  groupBitOr: { ret: (args) => bare(args[0] as CHType), run: (rows) => rows.reduce((s, r) => s | toNumber(r[0]), 0) },
+  }
 }
-AGGREGATES.COUNT = AGGREGATES.count as AggDef
+
+function positive(name: string, n: unknown): true {
+  if (!(Number.isInteger(n) && (n as number) > 0)) throw new CHError(36, `Parameter for aggregate function ${name} should be a positive integer`)
+  return true
+}
+
+/** regr_*(y, x) from the sums n, Σx, Σy, Σxy, Σx², Σy². */
+function regr(f: (m: N6) => number): AggDef {
+  return { a: 'nn', ret: () => F64, run: (rows) => f(pairSums(rows, 1, 0)) }
+}
+
+/** argAndMax(x, y), argAndMin(x, y): the tuple (x, y) at the extreme y. */
+function argAnd(dir: 1 | -1): AggDef {
+  return {
+    a: 'xx',
+    ret: (args) => ({ base: 'Tuple', args: [args[0] as CHType, args[1] as CHType] }),
+    run: (rows, _p, args) => {
+      let best: unknown[] | undefined
+      for (const r of rows) if (!best || compareValues(r[1], best[1]) * dir > 0) best = r
+      return best ? [best[0], best[1]] : args.map(defaultOf)
+    },
+  }
+}
+
+/** groupBitmapAnd, -Or, -Xor: the cardinality of the combined bitmaps of groupBitmap (or groupBitmapAnd...) states. */
+function bitmapOp(op: string): AggDef {
+  const chain = (t: CHType): CHType => {
+    const st = stateOf(t)
+    if (!st || !/^groupBitmap(And|Or|Xor)?$/.test(st.r.base))
+      throw new CHError(43, `Illegal type ${typeToString(t)} of argument for aggregate function groupBitmap${op}`)
+    return st.r.base === 'groupBitmap' ? bare(st.args[0] as CHType) : chain(st.args[0] as CHType)
+  }
+  const combine = (o: string, [first, ...sets]: Set<string>[]) => {
+    let a = first as Set<string>
+    for (const s of sets) {
+      const prev = a
+      a = new Set(o === 'Or' ? [...prev, ...s] : o === 'And' ? [...prev].filter((k) => s.has(k)) : [...prev, ...s].filter((k) => !(prev.has(k) && s.has(k))))
+    }
+    return a
+  }
+  const bitmap = (v: unknown, t: CHType): Set<string> => {
+    const st = stateOf(t) as NonNullable<ReturnType<typeof stateOf>>
+    const rows = stateRows(v)
+    if (st.r.base === 'groupBitmap') return new Set(rows.map((r) => valueKey(r[0])))
+    return rows.length
+      ? combine(
+          st.r.base.slice(11),
+          rows.map((r) => bitmap(r[0], st.args[0] as CHType))
+        )
+      : new Set()
+  }
+  return {
+    a: 'g',
+    ret: (args) => chain(args[0] as CHType),
+    run: (rows, _p, args) =>
+      rows.length
+        ? combine(
+            op,
+            rows.map((r) => bitmap(r[0], args[0] as CHType))
+          ).size
+        : 0,
+  }
+}
+
+/** groupBitOr, groupBitAnd, groupBitXor in BigInt, so 64-bit values keep every bit. */
+function bits(op: (a: bigint, b: bigint) => bigint): AggDef {
+  return {
+    a: 'i',
+    ret: (args) => bare(args[0] as CHType),
+    run: (rows) => {
+      if (!rows.length) return 0
+      const acc = rows.map((r) => BigInt(r[0] as number)).reduce(op)
+      return typeof rows[0]?.[0] === 'bigint' ? acc : Number(acc)
+    },
+  }
+}
 
 /** sumMap, minMap, maxMap over (keys, values...) arrays or one tuple of them: per key, sorted by key. */
 function mapAgg(op: 'sum' | 'min' | 'max'): AggDef {
   const parts = (args: CHType[]) => (args.length === 1 && isTuple(args[0] as CHType) ? tupleElements(bare(args[0] as CHType)).map((e) => e.type) : args)
   return {
     nullAware: true,
+    a: 'xx*',
     ret: (args) => {
       const ts = parts(args)
       if (ts.length < 2 || !ts.every(isArray) || ts.some((t) => isNothing(inner(bare(t)))))
@@ -311,12 +777,94 @@ function mapAgg(op: 'sum' | 'min' | 'max'): AggDef {
   }
 }
 
-function stddev(rows: unknown[][], sample: boolean): number {
-  const n = rows.length
-  if (n < (sample ? 2 : 1)) return Number.NaN
-  const vals = rows.map((r) => toNumber(r[0]))
-  const mean = vals.reduce((a, b) => a + b, 0) / n
-  return Math.sqrt(vals.reduce((s, v) => s + (v - mean) ** 2, 0) / (n - (sample ? 1 : 0)))
+// The plain statistics accumulate power sums and the *Stable ones Welford's running means, as on the
+// server: the two round differently and results are compared to the last bit.
+function moments(f: (m: N5) => number): AggDef {
+  return {
+    a: 'n',
+    ret: () => F64,
+    run: (rows) => {
+      const m: N5 = [0, 0, 0, 0, 0]
+      for (const r of rows) {
+        const x = toNumber(r[0])
+        m[0]++
+        m[1] += x
+        m[2] += x * x
+        m[3] += x * x * x
+        m[4] += x * x * x * x
+      }
+      return f(m)
+    },
+  }
+}
+
+type N5 = [number, number, number, number, number]
+type N6 = [...N5, number]
+
+function variance([n, s1, s2]: N5, samp: number): number {
+  return Math.max(0, (s2 - (s1 * s1) / n) / (n - samp))
+}
+
+function central([n, s1, s2, s3, s4]: N5, k: number): number {
+  const u = s1 / n
+  return (k === 3 ? s3 - (3 * s2 - 2 * s1 * u) * u : s4 - (4 * s3 - (6 * s2 - 3 * s1 * u) * u) * u) / n
+}
+
+function welford(f: (s: [number, number, number, number]) => number, arity = 1): AggDef {
+  return {
+    a: arity === 2 ? 'xx' : 'x',
+    ret: (args) => {
+      if (args.some((t) => !isNumber(t) && !isNothing(t))) throw new CHError(48, `Statistics are not implemented for ${typeToString(args[0] as CHType)}`)
+      return F64
+    },
+    run: (rows) => {
+      let [n, mx, my, co, sx, sy] = [0, 0, 0, 0, 0, 0]
+      for (const r of rows) {
+        const x = toNumber(r[0])
+        const y = toNumber(r[arity - 1])
+        const dx = x - mx
+        const dy = y - my
+        n++
+        mx += dx / n
+        my += dy / n
+        co += (x - mx) * dy
+        sx += dx * (x - mx)
+        sy += dy * (y - my)
+      }
+      return f([n, co, sx, sy])
+    },
+  }
+}
+
+/** Sums n, Σx, Σy, Σxy, Σx², Σy² of two columns. */
+function pairSums(rows: unknown[][], i: number, j: number): N6 {
+  const m: N6 = [0, 0, 0, 0, 0, 0]
+  for (const r of rows) {
+    const x = toNumber(r[i])
+    const y = toNumber(r[j])
+    m[0]++
+    m[1] += x
+    m[2] += y
+    m[3] += x * y
+    m[4] += x * x
+    m[5] += y * y
+  }
+  return m
+}
+function cov(samp: number) {
+  return ([n, x, y, xy]: N6) => (xy - (x * y) / n) / (n - samp)
+}
+function corr([n, x, y, xy, xx, yy]: N6): number {
+  return (n * xy - x * y) / Math.sqrt((n * xx - x * x) * (n * yy - y * y))
+}
+
+/** covarPop, corr...; the *Matrix forms take any number of columns and answer every pair. */
+function pairs(f: (m: N6) => number, matrix = false): AggDef {
+  return {
+    a: matrix ? 'nn*' : 'nn',
+    ret: () => (matrix ? T('Array(Array(Float64))') : F64),
+    run: (rows, _p, args) => (matrix ? args.map((_, i) => args.map((_, j) => f(pairSums(rows, i, j)))) : f(pairSums(rows, 0, 1))),
+  }
 }
 
 const CI_AGG = new Set(['count', 'sum', 'avg', 'min', 'max', 'any', 'median'])
@@ -399,6 +947,7 @@ export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[],
     case undefined: {
       // An argument that is only NULL makes every aggregate but count and uniq NULL.
       if (!/^(count|uniq)/.test(r.base) && args.some((t) => hasNullable(t) && isNothing(t))) return T('Nullable(Nothing)')
+      checkArgs(r.base, r.def.a ?? 'x', args.map(stripLC), params)
       const ret = r.def.ret(
         args.map((t) => (r.def.nullAware ? t : stripNullable(t))),
         params

@@ -12,6 +12,8 @@ export type Expr =
       params?: Expr[]
       distinct?: boolean
       over?: WindowSpec
+      /** RESPECT NULLS after the call. */
+      respectNulls?: boolean
       /** Written as an operator (`a + b`), for naming. */
       op?: boolean
       alias?: string

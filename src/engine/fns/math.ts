@@ -4,9 +4,11 @@ import { CHError } from '../../errors'
 import {
   bare,
   type CHType,
+  decimalScale,
   defaultValue,
   INT_BITS,
   intType,
+  isDecimal,
   isFloat,
   isInt,
   isNumber,
@@ -19,6 +21,7 @@ import {
 } from '../../types'
 import type { Arg, ScalarDef } from '../functions'
 import { toNumber } from '../values'
+import { chars, ip6Bytes, ip6Text, latin1 } from './convert'
 import { F64, narrow } from './util'
 
 /** Every argument must be numeric (Bool included), and there must be exactly `n` of them. */
@@ -140,24 +143,37 @@ for (const [name, f] of Object.entries(BIT2)) {
     ret: (a) => {
       // IPv6 operands are an error that depends on the version (see run), so type the call and let run decide.
       if (a.some((x) => bare(x.type).base === 'IPv6')) return T('IPv6')
+      // FixedString operands of one width work byte by byte.
+      if (a.length === 2 && a.every((x) => bare(x.type).base === 'FixedString' && typeToString(bare(x.type)) === typeToString(bare((a[0] as Arg).type))))
+        return bare((a[0] as Arg).type)
       check(name, a, 2)
       return intType(
         a.some((x) => signed(x.type)),
         Math.max(...a.map((x) => bitsOf(x.type)))
       )
     },
-    run: (v, _a, ret, env) => {
-      if (ret.base === 'IPv6') throw new CHError(Number.parseInt(env.version, 10) < 24 ? 43 : 48, `Illegal type IPv6 of argument of function ${name}`)
+    run: (v, a, ret, env) => {
+      if (ret.base === 'IPv6' || ret.base === 'FixedString') {
+        const ip = ret.base === 'IPv6'
+        const major = Number.parseInt(env.version, 10)
+        // From 25.x on two IPv6 values combine like their 16 bytes.
+        if (ip && (major < 25 || a.some((x) => bare(x.type).base !== 'IPv6')))
+          throw new CHError(major < 24 ? 43 : 48, `Illegal type IPv6 of argument of function ${name}`)
+        const [x, y] = v.map((s) => (ip ? ip6Bytes(s as string) : latin1(s as string))) as [number[], number[]]
+        const r = x.map((p, i) => Number(f(BigInt(p), BigInt(y[i] as number))) & 255)
+        return ip ? ip6Text(r) : chars(r)
+      }
       return wrap(ret, bitsOf(ret), f(big(v[0]), big(v[1])))
     },
   }
 }
 MATH_FUNCTIONS.bitNot = {
   ret: (a) => {
+    if (a.length === 1 && bare((a[0] as Arg).type).base === 'FixedString') return bare((a[0] as Arg).type)
     check('bitNot', a, 1)
     return intOf((a[0] as Arg).type)
   },
-  run: (v, _a, ret) => wrap(ret, bitsOf(ret), ~big(v[0])),
+  run: (v, _a, ret) => (ret.base === 'FixedString' ? chars(latin1(v[0] as string).map((p) => p ^ 255)) : wrap(ret, bitsOf(ret), ~big(v[0]))),
 }
 // Shifts and rotations: the first argument gives the type, a count past its width shifts everything out.
 const SHIFT: Record<string, (x: bigint, n: bigint, bits: number) => bigint> = {
@@ -325,22 +341,25 @@ MATH_FUNCTIONS.midpoint = {
 /** divide, intDiv, modulo and positiveModulo that answer NULL for a zero divisor instead of failing. */
 const abs = (n: bigint) => (n < 0n ? -n : n)
 const DIV: Record<string, (x: bigint, y: bigint) => bigint> = {
+  moduloOrZero: (x, y) => x % y,
   intDivOrNull: (x, y) => x / y,
   moduloOrNull: (x, y) => x % y,
   positiveModuloOrNull: (x, y) => ((x % y) + abs(y)) % abs(y),
 }
-for (const name of ['divideOrNull', ...Object.keys(DIV)]) {
+for (const name of ['divideOrNull', 'moduloOrZero', ...Object.keys(DIV)]) {
+  const orZero = name === 'moduloOrZero'
   MATH_FUNCTIONS[name] = {
     ret: (a) => {
       check(name, a, 2)
       const [x, y] = a.map((p) => p.type) as [CHType, CHType]
-      if (name === 'divideOrNull' || !(isInt(x) && isInt(y))) return makeNullable(name === 'intDivOrNull' ? T('Int64') : F64)
+      const wrapNull = (t: CHType) => (orZero ? t : makeNullable(t))
+      if (name === 'divideOrNull' || !(isInt(x) && isInt(y))) return wrapNull(name === 'intDivOrNull' ? T('Int64') : F64)
       // Integer results follow the operands; modulo takes the divisor's width.
-      return makeNullable(intType(signed(x) || signed(y), name === 'intDivOrNull' ? Math.max(bitsOf(x), bitsOf(y)) : bitsOf(y)))
+      return wrapNull(intType(signed(x) || signed(y), name === 'intDivOrNull' ? Math.max(bitsOf(x), bitsOf(y)) : bitsOf(y)))
     },
     run: (v, a, ret) => {
       const [x, y] = v as [number, number]
-      if (Number(y) === 0) return null
+      if (Number(y) === 0) return orZero ? 0 : null
       const whole = isInt((a[0] as Arg).type) && isInt((a[1] as Arg).type)
       const f = DIV[name]
       if (f && whole) return wrap(bare(ret), bitsOf(ret), f(big(x), big(y)))
@@ -349,7 +368,7 @@ for (const name of ['divideOrNull', ...Object.keys(DIV)]) {
         ? p / q
         : name === 'intDivOrNull'
           ? narrow(BigInt(Math.trunc(p / q)))
-          : name === 'moduloOrNull'
+          : name === 'moduloOrNull' || orZero
             ? p % q
             : ((p % q) + Math.abs(q)) % Math.abs(q)
     },
@@ -389,4 +408,53 @@ MATH_FUNCTIONS.firstNonDefault = {
   run: (v, _a, ret) =>
     v.find((x) => !(x === null || x === 0 || x === 0n || x === '' || x === false || (Array.isArray(x) && x.length === 0))) ?? defaultValue(ret),
   nulls: 'skip',
+}
+
+MATH_FUNCTIONS.isZeroOrNull = {
+  ret: (a) => {
+    if (bare((a[0] as Arg).type).base !== 'Nothing') check('isZeroOrNull', a, 1)
+    return T('UInt8')
+  },
+  run: (v) => Number(v[0] === null || Number(v[0]) === 0),
+  nulls: 'skip',
+}
+
+// x * x: integers double their width up to 64 bits, floats widen to Float64, decimals double their scale.
+MATH_FUNCTIONS.sqr = {
+  ret: (a) => {
+    if (a.length !== 1) throw new CHError(42, `Number of arguments for function sqr doesn't match: passed ${a.length}, should be 1`)
+    const t = bare((a[0] as Arg).type)
+    if (isDecimal(t)) return T(`Decimal(${[9, 18, 38, 76].find((p) => p >= Number((t.args[0] as { lit: string }).lit))}, ${decimalScale(t) * 2})`)
+    if (t.base === 'IPv4') return T('UInt64')
+    check('sqr', a, 1)
+    return isFloat(t) ? F64 : intType(signed(t), Math.min(bitsOf(t) * 2, Math.max(bitsOf(t), 64)))
+  },
+  run: (v, a, ret) => {
+    const x = v[0]
+    if (ret.base === 'Float64') return Number(x) ** 2
+    if (isDecimal(ret)) return Number((Number(x) ** 2).toFixed(decimalScale(ret)))
+    const n = big(
+      bare((a[0] as Arg).type).base === 'IPv4'
+        ? String(x)
+            .split('.')
+            .reduce((s, p) => s * 256 + Number(p), 0)
+        : x
+    )
+    return wrap(ret, bitsOf(ret), n * n)
+  },
+}
+
+// Element-wise intDivOrZero of a tuple by a tuple or a number.
+MATH_FUNCTIONS.tupleIntDivOrZero = {
+  ret: (a, env) => {
+    if (a.length !== 2)
+      throw new CHError(
+        a.length < 2 && Number.parseInt(env?.version ?? '', 10) >= 26 ? 35 : 42,
+        `Number of arguments for function tupleIntDivOrZero doesn't match: passed ${a.length}, should be 2`
+      )
+    if (!isTuple((a[0] as Arg).type)) throw new CHError(43, `Illegal type ${typeToString((a[0] as Arg).type)} of argument #1 of function tupleIntDivOrZero`)
+    return { base: 'Tuple', args: (bare((a[0] as Arg).type).args as CHType[]).map(() => T('Int64')) }
+  },
+  run: (v) =>
+    (v[0] as number[]).map((x, i) => (Number(Array.isArray(v[1]) ? v[1][i] : v[1]) === 0 ? 0 : Math.trunc(x / Number(Array.isArray(v[1]) ? v[1][i] : v[1])))),
 }

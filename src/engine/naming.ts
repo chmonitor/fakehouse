@@ -42,7 +42,7 @@ export function exprName(e: Expr): string {
     case 'subq':
       return '_subquery'
     case 'cast':
-      return `CAST(${sub(e.e)}, '${e.type}')`
+      return `CAST(${sub(e.e)}, '${e.type.replace(/[\\']/g, '\\$&')}')`
     case 'lambda':
       return `lambda(tuple(${e.params.join(', ')}), ${sub(e.body)})`
     case 'case':
@@ -51,7 +51,7 @@ export function exprName(e: Expr): string {
         .concat(e.else ? [sub(e.else)] : ['NULL'])
         .join(', ')})`
     case 'fn': {
-      const name = e.distinct && /^count$/i.test(e.name) ? 'countDistinct' : e.name
+      const name = e.distinct ? (/^count$/i.test(e.name) ? 'countDistinct' : `${e.name}Distinct`) : e.name
       const params = e.params ? `(${e.params.map(sub).join(', ')})` : ''
       const base = `${name}${params}(${e.args.map(sub).join(', ')})`
       return e.over ? `${base} OVER (${windowName(e.over)})` : base

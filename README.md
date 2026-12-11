@@ -320,10 +320,11 @@ finished `ok`.
   Worker cannot do.
 - **Union-level ORDER BY and LIMIT** (`(SELECT …) UNION ALL (SELECT …) ORDER BY x`) are not applied. The corpus
   does not use them.
-- **SQL suite: about two thirds passes** (62–65% per version). A function the server has but fakehouse lacks
+- **SQL suite: about three quarters passes** (73–78% per version). A function the server has but fakehouse lacks
   answers error 48. The largest remaining groups:
-  - Functions not yet written: h3*, the Time type (toTime*), arrayShuffle (random), ngram/minhash hashes,
-    icebergDay/Hour/Month/Year, farmHash64 over 256 bytes, and many smaller ones.
+  - Functions not yet written: most h3 and s2 functions, the Time type (toTime*), seeded arrayShuffle, ngram/minhash
+    hashes, sparseGrams, normalizedQueryHash, t-tests and other statistical aggregates, and many smaller ones.
+  - DateTime64 is held as float seconds, so nanosecond precision is lost.
   - Strings are JS strings, not bytes: queries with invalid UTF-8 bytes (`\xC0`) lose their byte length and are
     not printed as the server prints them.
   - Old-planner (23.3) column names for ROLLUP and some map queries; binary aggregate states.

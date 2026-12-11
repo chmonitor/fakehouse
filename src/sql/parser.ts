@@ -879,9 +879,8 @@ export class Parser {
       }
       this.expectOp(')')
     }
-    if (this.acceptKw('RESPECT', 'NULLS') || this.acceptKw('IGNORE', 'NULLS')) {
-      // accepted, no effect
-    }
+    if (this.acceptKw('RESPECT', 'NULLS')) fn.respectNulls = true
+    else this.acceptKw('IGNORE', 'NULLS')
     if (this.acceptKw('FILTER')) {
       this.expectOp('(')
       this.expectKw('WHERE')

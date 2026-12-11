@@ -1,10 +1,10 @@
 // Date and time functions: dateTrunc, toStartOf*/toLastDayOf* with time zones, toYYYYMMDD, toWeek, makeDate*, age, FROM_UNIXTIME, DATE_FORMAT, parseDateTimeBestEffort*, ...
 // Import values only from ../../types, ../values and ../text; import types from ../functions with `import type` (it imports this file).
 import { CHError } from '../../errors'
-import { bare, type CHType, dt64Precision, isDate, isNumber, isStringType, isTimeLike, makeNullable, T, typeTimezone } from '../../types'
+import { bare, type CHType, dt64Precision, isDate, isInt, isNumber, isStringType, isTimeLike, makeNullable, T, typeTimezone, typeToString } from '../../types'
 import type { Arg, Env, ScalarDef } from '../functions'
-import { civil, DAY, toEpochSeconds, toNumber, tzOffset } from '../values'
-import { MONTHS } from './util'
+import { civil, DAY, parseDateTime, toEpochSeconds, toNumber, tzOffset } from '../values'
+import { MONTHS, narrow } from './util'
 
 const WDAYS = 'Monday Tuesday Wednesday Thursday Friday Saturday Sunday'.split(' ')
 const pad = (n: number | string, w = 2, c = '0') => String(n).padStart(w, c)
@@ -544,4 +544,560 @@ for (const us of [false, true]) {
     const name = `parseDateTimeBestEffort${us ? 'US' : ''}${suffix}`
     DATES_FUNCTIONS[name] = parseBest(name, us, orNull, orZero)
   }
+}
+
+// Number of ticks of 10^-k seconds past the whole second, as ClickHouse prints it for a value of type t.
+const subSecond = (s: number, t: CHType, k: number) => {
+  const p = bare(t).base === 'DateTime64' ? dt64Precision(t) : 0
+  const f = Math.round((s - Math.floor(s)) * 10 ** p)
+  return k >= p ? f * 10 ** (k - p) : Math.floor(f / 10 ** (p - k))
+}
+const quarterOf = (n: number) => Math.floor(ymd(n)[1] / 3)
+
+/** [name, result type, value from (local day number, epoch seconds, zone, type)]: functions of one date or time and an optional time zone. */
+const PARTS: [string, string, (n: number, s: number, tz: string, t: CHType) => number][] = [
+  ['toQuarter', 'UInt8', (n) => quarterOf(n) + 1],
+  ['QUARTER', 'UInt8', (n) => quarterOf(n) + 1],
+  ['toISOWeek', 'UInt8', (n) => weekOf(n, 3)[1]],
+  ['toISOYear', 'UInt16', (n) => weekOf(n, 3)[0]],
+  [
+    'toStartOfISOYear',
+    'Date',
+    (n) => {
+      const j = utcDay(weekOf(n, 3)[0], 0, 4)
+      return j - mod(j + 3, 7)
+    },
+  ],
+  ['toRelativeYearNum', 'UInt16', (n) => ymd(n)[0]],
+  ['toRelativeQuarterNum', 'UInt32', (n) => ymd(n)[0] * 4 + quarterOf(n)],
+  ['toRelativeMonthNum', 'UInt32', (n) => ymd(n)[0] * 12 + ymd(n)[1] + 1],
+  ['toRelativeDayNum', 'UInt32', (n) => n],
+  [
+    'toRelativeHourNum',
+    'UInt32',
+    (_n, s, tz) => {
+      // A zone whose offset at the epoch is not whole hours counts hours from its own midnight.
+      const off = tzOffset(0, tz)
+      return off % 3600 ? Math.floor((s + DAY - off) / 3600) - Math.floor((DAY - off) / 3600) : Math.floor(s / 3600)
+    },
+  ],
+  ['toRelativeMinuteNum', 'UInt32', (_n, s) => Math.floor(s / 60)],
+  ['toRelativeSecondNum', 'UInt32', (_n, s) => Math.floor(s)],
+  ['toMonthNumSinceEpoch', 'UInt32', (n) => (ymd(n)[0] - 1970) * 12 + ymd(n)[1]],
+  ['toYearNumSinceEpoch', 'UInt16', (n) => ymd(n)[0] - 1970],
+  ['__toYearCalendarOnly', 'UInt16', (n) => ymd(n)[0]],
+  ['YEAR', 'UInt16', (n) => ymd(n)[0]],
+  ['MONTH', 'UInt8', (n) => ymd(n)[1] + 1],
+  ['DAY', 'UInt8', (n) => ymd(n)[2]],
+  ['DAYOFMONTH', 'UInt8', (n) => ymd(n)[2]],
+  ['DAYOFYEAR', 'UInt16', (n) => n - utcDay(ymd(n)[0], 0, 1) + 1],
+  ['DAYOFWEEK', 'UInt8', (n) => mod(n + 3, 7) + 1],
+  ['HOUR', 'UInt8', (_n, s, tz) => civil(s, tz).h],
+  ['MINUTE', 'UInt8', (_n, s, tz) => civil(s, tz).mi],
+  ['SECOND', 'UInt8', (_n, s, tz) => civil(s, tz).s],
+  // Only DateTime and DateTime64 have a part below the second.
+  ['toMillisecond', 'UInt16', (_n, s, _tz, t) => subSecond(s, t, 3)],
+  ['MILLISECOND', 'UInt16', (_n, s, _tz, t) => subSecond(s, t, 3)],
+  ['toMicrosecond', 'UInt32', (_n, s, _tz, t) => subSecond(s, t, 6)],
+  ['toNanosecond', 'UInt32', (_n, s, _tz, t) => subSecond(s, t, 9)],
+]
+
+const part = (name: string, ret: string, f: (typeof PARTS)[number][2]): ScalarDef => ({
+  ret: (a) => {
+    sig(name, a, 1, 2)
+    check(name, a, 0, 'time')
+    check(name, a, 1, 'tz')
+    if (/^(to(Milli|Micro|Nano)second|MILLISECOND)$/.test(name) && isDate((a[0] as Arg).type)) throw wrong(name, 0)
+    return T(ret)
+  },
+  run: (v, a, _r, env) => {
+    const t = (a[0] as Arg).type
+    const tz = zone(a, 1, env)
+    const s = toEpochSeconds(v[0], t, tz)
+    return f(dayNum(v[0], t, tz), s, tz, t)
+  },
+})
+for (const [name, ret, f] of PARTS) DATES_FUNCTIONS[name] = part(name, ret, f)
+
+const ADD_UNITS = ['Year', 'Quarter', 'Month', 'Week', 'Day', 'Hour', 'Minute', 'Second', 'Millisecond', 'Microsecond', 'Nanosecond']
+const SUB_SECOND: Record<string, number> = { Millisecond: 3, Microsecond: 6, Nanosecond: 9 }
+/** The day number n days or months on; a month is clamped to the length of the target month. */
+const shiftDay = (day: number, unit: string, n: number) => {
+  if (unit === 'Week' || unit === 'Day') return day + n * (unit === 'Week' ? 7 : 1)
+  const [y, m, d] = ymd(day)
+  const t = y * 12 + m + n * (unit === 'Year' ? 12 : unit === 'Quarter' ? 3 : 1)
+  const first = utcDay(Math.floor(t / 12), mod(t, 12), 1)
+  return first + Math.min(d, utcDay(Math.floor(t / 12), mod(t, 12) + 1, 1) - first) - 1
+}
+
+/** addYears ... addNanoseconds and subtract*: calendar units keep the wall-clock time, the others move the instant. */
+function shift(unit: string, sign: number): ScalarDef {
+  const name = `${sign > 0 ? 'add' : 'subtract'}${unit}s`
+  const k = SUB_SECOND[unit] ?? 0
+  const calendar = ADD_UNITS.indexOf(unit) < 5
+  const size = UNIT_SECONDS[unit.toLowerCase()] ?? 0
+  return {
+    ret: (a, env) => {
+      sig(name, a, 2, 3)
+      check(name, a, 1, 'num')
+      const zn = check(name, a, 2, 'zone')
+      const t = (a[0] as Arg).type
+      const b = bare(t).base
+      // Before 24 the first argument had to be a date or time value; later a string stands for a DateTime64.
+      if (isStringType(t)) {
+        if (env && major(env) < 24) throw wrong(name, 0)
+        return T(`DateTime64(${k || 3})`)
+      }
+      check(name, a, 0, 'time')
+      const tz = zn ?? typeTimezone(t)
+      const at = tz ? `, '${tz}'` : ''
+      if (b === 'DateTime64') return T(`DateTime64(${Math.max(k, dt64Precision(t))}${at})`)
+      if (k) return T(`DateTime64(${k}${at})`)
+      if (isDate(t)) return calendar ? T(b) : b === 'Date' ? dtType(zn) : T('DateTime64(0)')
+      return dtType(tz)
+    },
+    run: (v, a, r, env) => {
+      const t = (a[0] as Arg).type
+      const n = toNumber(v[1])
+      if (!Number.isFinite(n) || Math.abs(n) >= 2 ** 63) throw new CHError(407, `Cannot convert argument #2 of function ${name}: value is out of range`)
+      const d = Math.trunc(n) * sign
+      const tz = (a[2]?.value as string) ?? typeTimezone(t) ?? env.tz
+      if (isDate(t) && calendar) {
+        const day = shiftDay(v[0] as number, unit, d)
+        return bare(t).base === 'Date' ? mod(day, 65536) : day
+      }
+      const s = toEpochSeconds(v[0], t, tz)
+      let out: number
+      if (calendar) {
+        const local = Math.floor(s) + tzOffset(s, tz)
+        const day = Math.floor(local / DAY)
+        out = unlocal(shiftDay(day, unit, d) * DAY + (local - day * DAY), tz) + (s - Math.floor(s))
+      } else out = s + d * size
+      // A DateTime64 value is a float: round it to the result precision.
+      return bare(r).base === 'DateTime64' ? Math.round(out * 10 ** dt64Precision(r)) / 10 ** dt64Precision(r) : Math.floor(out)
+    },
+  }
+}
+for (const unit of ADD_UNITS) {
+  DATES_FUNCTIONS[`add${unit}s`] = shift(unit, 1)
+  DATES_FUNCTIONS[`subtract${unit}s`] = shift(unit, -1)
+}
+
+const DATE_RANGE: Record<string, [number, number]> = {
+  Date: [0, 65535],
+  Date32: [-25567, 120529],
+  DateTime: [0, 4294967295],
+  DateTime64: [-(2 ** 62), 2 ** 62],
+}
+
+/**
+ * toDate/toDate32/toDateTime/toDateTime64 with OrNull, OrZero and OrDefault: undefined when the value does not convert.
+ * Numbers saturate in toDate (strict) and fail elsewhere; before 24 the OrDefault functions only read text.
+ */
+function dateFamily(base: string, mode: 'null' | 'zero' | 'default' | 'strict'): ScalarDef {
+  const name = mode === 'strict' ? 'DATE' : `to${base}${{ null: 'OrNull', zero: 'OrZero', default: 'OrDefault' }[mode]}`
+  const dt64 = base === 'DateTime64'
+  const isDay = base.startsWith('Date') && !base.startsWith('DateTime')
+  const [lo, hi] = DATE_RANGE[base] as [number, number]
+  return {
+    ret: (a) => {
+      sig(name, a, 1, mode === 'default' ? 4 : dt64 ? 3 : 2)
+      const zn = mode === 'default' && !dt64 ? undefined : check(name, a, dt64 ? 2 : 1, 'zone')
+      const t = dt64
+        ? T(`DateTime64(${Math.trunc(Number(a[1]?.value ?? 3))}${zn ? `, '${zn}'` : ''})`)
+        : base === 'DateTime'
+          ? dtType(zn)
+          : T(base === 'Date32' ? 'Date32' : 'Date')
+      return mode === 'null' ? makeNullable(t) : t
+    },
+    run: (v, a, r, env) => {
+      const x = v[0]
+      const t = (a[0] as Arg).type
+      const b = bare(t).base
+      const tz = typeTimezone(r) ?? env.tz
+      let out: number | undefined
+      if (x === null) out = undefined
+      else if (typeof x === 'string') {
+        // '' is the zero DateTime64; other bare digits are no date (a DateTime also reads a Unix timestamp of 9 or 10 digits).
+        const s = /^\d+$/.test(x) ? (base === 'DateTime' && x.length > 8 && x.length < 11 ? Number(x) : null) : parseDateTime(x, isDay ? 'UTC' : tz)
+        out = dt64 && x === '' && major(env) >= 24 ? 0 : s === null ? undefined : isDay ? Math.floor(s / DAY) : s
+      } else if (b.startsWith('Date') && !b.startsWith('DateTime')) out = isDay ? (x as number) : toEpochSeconds(x, t, tz)
+      else if (b === 'DateTime' || b === 'DateTime64') out = isDay ? Math.floor((Number(x) + tzOffset(Number(x), typeTimezone(t) ?? tz)) / DAY) : Number(x)
+      else if (!(mode === 'default' && major(env) < 24 && !dt64)) {
+        const n = typeof x === 'bigint' || dt64 ? x : Math.trunc(toNumber(x))
+        const strict = mode === 'default' && major(env) >= 26 && !dt64 && !Number.isInteger(toNumber(x))
+        // Date32 reads a number as an Int32, wrapping, until 26.
+        const w = base === 'Date32' && major(env) < 26 ? Number(BigInt.asIntN(32, BigInt(n as number | bigint))) : Number(n)
+        out = strict ? undefined : mode === 'strict' ? (w > hi ? (major(env) >= 26 ? Math.floor(Math.min(w, 4294967295) / DAY) : hi) : Math.max(w, 0)) : w
+      }
+      if (out !== undefined && !(out >= lo && out <= hi)) out = undefined
+      if (out !== undefined) return out
+      if (mode === 'null') return null
+      if (mode === 'default' && v.length > (dt64 ? 3 : 1)) return v[dt64 ? 3 : 1]
+      return base === 'Date32' ? -25567 : 0
+    },
+    nulls: mode === 'default' ? 'skip' : undefined,
+  }
+}
+for (const base of ['Date', 'Date32', 'DateTime', 'DateTime64']) {
+  for (const mode of ['null', 'zero', 'default'] as const) {
+    // convert.ts keeps toDateTimeOrDefault: its second argument is a time zone.
+    if (mode !== 'default' || base !== 'DateTime')
+      DATES_FUNCTIONS[`to${base}${{ null: 'OrNull', zero: 'OrZero', default: 'OrDefault' }[mode]}`] = dateFamily(base, mode)
+  }
+}
+DATES_FUNCTIONS.DATE = dateFamily('Date', 'strict')
+
+/** fromUnixTimestamp64Second ... Nano and toUnixTimestamp64Second ... Nano. */
+for (const [unit, k] of [
+  ['Second', 0],
+  ['Milli', 3],
+  ['Micro', 6],
+  ['Nano', 9],
+] as const) {
+  const from = `fromUnixTimestamp64${unit}`
+  const to = `toUnixTimestamp64${unit}`
+  DATES_FUNCTIONS[from] = {
+    ret: (a) => {
+      sig(from, a, 1, 2)
+      if (!isInt((a[0] as Arg).type) && bare((a[0] as Arg).type).base !== 'Bool') throw wrong(from, 0)
+      const zn = check(from, a, 1, 'zone')
+      return T(`DateTime64(${k}${zn ? `, '${zn}'` : ''})`)
+    },
+    // Unsigned values wrap to Int64.
+    run: (v) => Number(BigInt.asIntN(64, BigInt(typeof v[0] === 'bigint' ? v[0] : Math.trunc(toNumber(v[0]))))) / 10 ** k,
+  }
+  DATES_FUNCTIONS[to] = {
+    ret: (a) => {
+      sig(to, a, 1, 1)
+      if (bare((a[0] as Arg).type).base !== 'DateTime64') throw wrong(to, 0)
+      return T('Int64')
+    },
+    run: (v, a) => {
+      const p = dt64Precision((a[0] as Arg).type)
+      const ticks = Math.round(toNumber(v[0]) * 10 ** p)
+      return k >= p ? narrow(BigInt(ticks) * 10n ** BigInt(k - p)) : Math.floor(ticks / 10 ** (p - k))
+    },
+  }
+}
+
+DATES_FUNCTIONS.roundAge = {
+  ret: (a) => {
+    sig('roundAge', a, 1, 1)
+    check('roundAge', a, 0, 'num')
+    return T('UInt8')
+  },
+  run: (v) => [0, 17, 18, 25, 35, 45, 55][[1, 18, 25, 35, 45, 55].filter((x) => x <= toNumber(v[0])).length] as number,
+}
+
+const lastDay = (n: number) => utcDay(ymd(n)[0], ymd(n)[1] + 1, 1) - 1
+DATES_FUNCTIONS.last_day = part('last_day', 'Date', lastDay)
+DATES_FUNCTIONS.LAST_DAY = DATES_FUNCTIONS.last_day
+
+/** toStartOfSecond ... toStartOfNanosecond: a DateTime64 cut to the unit, with at least that precision except for seconds. */
+for (const [unit, k] of [
+  ['Second', 0],
+  ['Millisecond', 3],
+  ['Microsecond', 6],
+  ['Nanosecond', 9],
+] as const) {
+  const name = `toStartOf${unit}`
+  DATES_FUNCTIONS[name] = {
+    ret: (a) => {
+      sig(name, a, 1, 2)
+      if (bare((a[0] as Arg).type).base !== 'DateTime64') throw wrong(name, 0)
+      const tz = check(name, a, 1, 'zone') ?? typeTimezone((a[0] as Arg).type)
+      return T(`DateTime64(${k || dt64Precision((a[0] as Arg).type)}${tz ? `, '${tz}'` : ''})`)
+    },
+    run: (v, a) => {
+      const p = dt64Precision((a[0] as Arg).type)
+      return p > k ? Math.floor(Math.round(toNumber(v[0]) * 10 ** p) / 10 ** (p - k)) / 10 ** k : toNumber(v[0])
+    },
+  }
+}
+
+/** timeSlot and timeSlots: half-hour slots of a DateTime. */
+const slotArg = (name: string, a: Arg[]) => {
+  if (isDate((a[0] as Arg).type)) throw wrong(name, 0)
+  check(name, a, 0, 'time')
+}
+DATES_FUNCTIONS.timeSlot = {
+  ret: (a) => {
+    sig('timeSlot', a, 1, 2)
+    slotArg('timeSlot', a)
+    return dtType(check('timeSlot', a, 1, 'zone') ?? typeTimezone((a[0] as Arg).type))
+  },
+  run: (v) => Math.floor(toNumber(v[0]) / 1800) * 1800,
+}
+DATES_FUNCTIONS.timeSlots = {
+  ret: (a) => {
+    sig('timeSlots', a, 2, 3)
+    slotArg('timeSlots', a)
+    check('timeSlots', a, 1, 'num')
+    check('timeSlots', a, 2, 'num')
+    return T(`Array(${typeToString(dtType(typeTimezone((a[0] as Arg).type)))})`)
+  },
+  run: (v) => {
+    const size = toNumber(v[2] ?? 1800)
+    if (size === 0) throw new CHError(44, 'Third argument for function timeSlots must be greater than zero')
+    const start = Math.floor(toNumber(v[0]))
+    const out: number[] = []
+    for (let t = Math.floor(start / size) * size; t <= Math.floor((start + toNumber(v[1])) / size) * size; t += size) out.push(t)
+    return out
+  },
+}
+
+/** toTimeWithFixedDate: the time of day on 1970-01-02. */
+DATES_FUNCTIONS.toTimeWithFixedDate = {
+  ret: (a) => {
+    sig('toTimeWithFixedDate', a, 1, 2)
+    slotArg('toTimeWithFixedDate', a)
+    return dtType(check('toTimeWithFixedDate', a, 1, 'zone') ?? typeTimezone((a[0] as Arg).type))
+  },
+  run: (v, a, _r, env) => {
+    const tz = zone(a, 1, env)
+    const s = Math.floor(toNumber(v[0]))
+    return unlocal(DAY + mod(s + tzOffset(s, tz), DAY), tz)
+  },
+}
+
+/** toTimeZone: the same instant shown in another zone. */
+const toTimeZone: ScalarDef = {
+  ret: (a) => {
+    sig('toTimeZone', a, 2, 2)
+    slotArg('toTimeZone', a)
+    const zn = check('toTimeZone', a, 1, 'zone')
+    const t = (a[0] as Arg).type
+    return bare(t).base === 'DateTime64' ? T(`DateTime64(${dt64Precision(t)}, '${zn}')`) : dtType(zn)
+  },
+  run: (v) => v[0],
+}
+DATES_FUNCTIONS.toTimeZone = toTimeZone
+DATES_FUNCTIONS.toTimezone = toTimeZone
+
+/** Modified Julian day 0 is 1858-11-17. */
+const MJD = 40587
+const julianText = (n: number) => {
+  const [y, m, d] = ymd(n)
+  return `${pad(y, 4)}-${pad(m + 1)}-${pad(d)}`
+}
+for (const orNull of [false, true]) {
+  const from = `fromModifiedJulianDay${orNull ? 'OrNull' : ''}`
+  const to = `toModifiedJulianDay${orNull ? 'OrNull' : ''}`
+  DATES_FUNCTIONS[from] = {
+    ret: (a) => {
+      sig(from, a, 1, 1)
+      if (!isInt((a[0] as Arg).type) && bare((a[0] as Arg).type).base !== 'Bool') throw wrong(from, 0)
+      return orNull ? makeNullable(T('String')) : T('String')
+    },
+    run: (v) => {
+      const n = BigInt.asIntN(64, BigInt(v[0] as number | bigint | boolean))
+      // Years 0000 to 9999.
+      if (n < -678941n || n > 2973483n) {
+        if (orNull) return null
+        throw new CHError(490, `Julian Day number ${n} is out of range`)
+      }
+      return julianText(Number(n) - MJD)
+    },
+  }
+  DATES_FUNCTIONS[to] = {
+    ret: (a) => {
+      sig(to, a, 1, 1)
+      if (!isStringType((a[0] as Arg).type)) throw wrong(to, 0)
+      return orNull ? makeNullable(T('Int32')) : T('Int32')
+    },
+    run: (v) => {
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v[0] as string)
+      const day = m ? dayOf(Number(m[1]), Number(m[2]), Number(m[3])) : null
+      if (day !== null && julianText(day) === v[0]) return day + MJD
+      if (orNull) return null
+      throw new CHError(38, `Unable to parse Julian day from '${v[0]}'`)
+    },
+  }
+}
+
+/** fromDaysSinceYearZero and fromDaysSinceYearZero32; 1970-01-01 is day 719528. */
+for (const wideDate of [false, true]) {
+  const name = `fromDaysSinceYearZero${wideDate ? '32' : ''}`
+  DATES_FUNCTIONS[name] = {
+    ret: (a) => {
+      sig(name, a, 1, 1)
+      check(name, a, 0, 'num')
+      return T(wideDate ? 'Date32' : 'Date')
+    },
+    run: (v) => {
+      const day = Number(BigInt.asIntN(32, BigInt(typeof v[0] === 'bigint' ? v[0] : Math.trunc(toNumber(v[0]))))) - 719528
+      return wideDate ? Math.max(day, -719528) : mod(day, 65536)
+    },
+  }
+}
+
+// parseTimeDelta: seconds in each unit; a year is 365 days and a month 30.5.
+const DELTA: Record<string, number> = {}
+for (const [names, size] of [
+  ['y yr yrs year years', 31536000],
+  ['mo month months', 2635200],
+  ['w week weeks', 604800],
+  ['d day days', DAY],
+  ['h hr hrs hour hours', 3600],
+  ['m min mins minute minutes', 60],
+  ['s sec secs second seconds', 1],
+  ['ms millisecond milliseconds', 1e-3],
+  ['us μs microsecond microseconds', 1e-6],
+  ['ns nanosecond nanoseconds', 1e-9],
+] as const)
+  for (const n of names.split(' ')) DELTA[n] = size
+DATES_FUNCTIONS.parseTimeDelta = {
+  ret: (a, env) => {
+    if (a.length < 1)
+      throw new CHError(env && major(env) < 24 ? 42 : 35, `Number of arguments for function parseTimeDelta doesn't match: passed 0, should be 1`)
+    if (a.length > 1) throw new CHError(34, `Number of arguments for function parseTimeDelta doesn't match: passed ${a.length}, should be 1`)
+    if (!isStringType((a[0] as Arg).type)) throw wrong('parseTimeDelta', 0)
+    return T('Float64')
+  },
+  run: (v) => {
+    const text = v[0] as string
+    const bad = () => new CHError(36, `Cannot parse time delta '${text}'`)
+    let total = 0
+    let at = 0
+    // Pairs of number and unit; between pairs spaces and one of ; + - , : may stand, and a final dot is let through.
+    for (;;) {
+      const m = /^(\d+(?:\.\d+)?)\s*([a-zA-Zμ]+)([\s;+,:-]*)/.exec(text.slice(at))
+      const size = m && DELTA[m[2] as string]
+      if (!m || !size) throw bad()
+      total += Number(m[1]) * size
+      at += m[0].length
+      if (at >= text.length || text.slice(at) === '.') {
+        if (m[3]?.trim()) throw bad()
+        return total
+      }
+    }
+  },
+}
+
+// parseDateTime* with MySQL (%Y-%m-%d ...) and Joda (yyyy-MM-dd ...) formats: the common specifiers only.
+const MYSQL_SPEC: Record<string, string> = {
+  Y: '(\\d{4})',
+  y: '(\\d{2})',
+  m: '(\\d{2})',
+  d: '(\\d{2})',
+  e: '\\s?(\\d{1,2})',
+  H: '(\\d{2})',
+  i: '(\\d{2})',
+  S: '(\\d{2})',
+}
+const MYSQL_EXPAND: Record<string, string> = { F: '%Y-%m-%d', T: '%H:%i:%S', D: '%m/%d/%y' }
+const JODA_TO_MYSQL: Record<string, string> = { yyyy: '%Y', MM: '%m', dd: '%d', HH: '%H', mm: '%i', ss: '%S' }
+function parseWith(text: string, format: string, joda: boolean, tz: string): number | null {
+  const fmt = (joda ? format.replace(/yyyy|MM|dd|HH|mm|ss/g, (x) => JODA_TO_MYSQL[x] as string) : format).replace(
+    /%([FTD])/g,
+    (_, c) => MYSQL_EXPAND[c] as string
+  )
+  const order: string[] = []
+  const re = fmt.replace(/%(.)|[^%]/g, (x, c) => {
+    if (!c) return x.replace(/[.*+?^{}()|[\]\\$]/g, '\\$&')
+    order.push(c)
+    return MYSQL_SPEC[c] ?? '(?!)'
+  })
+  const m = new RegExp(`^${re}$`).exec(text)
+  if (!m) return null
+  const f: Record<string, number> = { Y: 1970, m: 1, d: 1, H: 0, i: 0, S: 0 }
+  order.forEach((c, i) => {
+    const n = Number(m[i + 1])
+    if (c === 'y') f.Y = n < 70 ? 2000 + n : 1900 + n
+    else f[c === 'e' ? 'd' : c] = n
+  })
+  const [y, mo, d, h, mi, s] = [f.Y, f.m, f.d, f.H, f.i, f.S] as [number, number, number, number, number, number]
+  const day = dayOf(y, mo, d)
+  if (day === null || ymd(day)[2] !== d || h > 23 || mi > 59 || s > 59) return null
+  return unlocal(day * DAY + h * 3600 + mi * 60 + s, tz)
+}
+for (const joda of [false, true]) {
+  for (const wide of [false, true]) {
+    for (const [suffix, orNull, orZero] of [
+      ['', false, false],
+      ['OrNull', true, false],
+      ['OrZero', false, true],
+    ] as const) {
+      const name = `parseDateTime${wide ? '64' : ''}${joda ? 'InJodaSyntax' : ''}${suffix}`
+      DATES_FUNCTIONS[name] = {
+        ret: (a, env) => {
+          sig(name, a, 1, 3)
+          if (!isStringType((a[0] as Arg).type)) throw wrong(name, 0)
+          const tz = check(name, a, 2, 'zone') ?? env?.tz
+          const at = tz ? `, '${tz}'` : ''
+          const t = T(wide ? `DateTime64(${joda ? 0 : 6}${at})` : tz ? `DateTime('${tz}')` : 'DateTime')
+          return orNull ? makeNullable(t) : t
+        },
+        run: (v, a, _r, env) => {
+          const r = parseWith(
+            v[0] as string,
+            (v[1] as string | undefined) ?? (joda ? 'yyyy-MM-dd HH:mm:ss' : '%Y-%m-%d %H:%i:%S'),
+            joda,
+            (a[2]?.value as string) ?? env.tz
+          )
+          if (r !== null) return r
+          if (orNull) return null
+          if (orZero) return 0
+          throw new CHError(41, `Cannot parse string '${v[0]}' with format`)
+        },
+      }
+    }
+  }
+}
+// The 32-bit best-effort parsers answer like parseDateTimeBestEffort.
+for (const k of Object.keys(DATES_FUNCTIONS).filter((n) => n.startsWith('parseDateTimeBestEffort')))
+  DATES_FUNCTIONS[k.replace('parseDateTime', 'parseDateTime32')] = DATES_FUNCTIONS[k] as ScalarDef
+
+// An alias from 24 on.
+DATES_FUNCTIONS.MAKEDATE = {
+  ...(DATES_FUNCTIONS.makeDate as ScalarDef),
+  run: (v, a, r, env) => {
+    if (major(env) < 24) throw new CHError(46, 'Unknown function MAKEDATE')
+    return (DATES_FUNCTIONS.makeDate as ScalarDef).run(v, a, r, env)
+  },
+}
+
+/** changeYear ... changeSecond: one calendar or clock field replaced. */
+;['Year', 'Month', 'Day', 'Hour', 'Minute', 'Second'].forEach((unit, field) => {
+  const name = `change${unit}`
+  DATES_FUNCTIONS[name] = {
+    ret: (a) => {
+      sig(name, a, 2, 2)
+      check(name, a, 0, 'time')
+      check(name, a, 1, 'num')
+      if (field > 2 && isDate((a[0] as Arg).type)) throw wrong(name, 0)
+      return bare((a[0] as Arg).type)
+    },
+    run: (v, a, _r, env) => {
+      const t = (a[0] as Arg).type
+      const tz = typeTimezone(t) ?? env.tz
+      const s = isDate(t) ? 0 : toNumber(v[0])
+      const c = civil(s, tz)
+      // Year, month (0-based), day, hour, minute, second.
+      const f = isDate(t) ? [...ymd(v[0] as number), 0, 0, 0] : [c.y, c.m - 1, c.d, c.h, c.mi, c.s]
+      f[field] = Math.trunc(toNumber(v[1])) - (field === 1 ? 1 : 0)
+      const local = utcDay(f[0] as number, f[1] as number, f[2] as number) * DAY + (f[3] as number) * 3600 + (f[4] as number) * 60 + (f[5] as number)
+      const day = local / DAY
+      // A Date outside its range is the zero date.
+      return isDate(t) ? (bare(t).base === 'Date' && !(day >= 0 && day <= 65535) ? 0 : day) : unlocal(local, tz) + (s - Math.floor(s))
+    },
+  }
+})
+
+/** timestamp(x[, time]): MySQL's TIMESTAMP, a DateTime64(6). */
+DATES_FUNCTIONS.timestamp = {
+  ret: (a) => {
+    sig('timestamp', a, 1, 2)
+    check('timestamp', a, 0, 'timeOrString')
+    if (a[1] && !isStringType(a[1].type)) throw wrong('timestamp', 1)
+    return T('DateTime64(6)')
+  },
+  run: (v, a, _r, env) => {
+    const s = toEpochSeconds(v[0], (a[0] as Arg).type, env.tz)
+    if (v[1] === undefined) return s
+    const m = /^(-?)(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$/.exec(v[1] as string)
+    if (!m) throw new CHError(41, `Cannot parse time '${v[1]}'`)
+    return s + (m[1] ? -1 : 1) * (Number(m[2]) * 3600 + Number(m[3]) * 60 + Number(m[4]))
+  },
 }

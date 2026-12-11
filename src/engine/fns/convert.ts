@@ -59,7 +59,7 @@ type Parse = (x: unknown, a: Arg[], tz: string, major: number) => unknown
  * to<Type>, to<Type>OrZero, OrNull and OrDefault for one result type. OrDefault handles NULL
  * itself; toDateTimeOrDefault(x, tz[, default]) takes a timezone first.
  */
-function family(name: string, t: CHType, parse: Parse, out: Record<string, ScalarDef>, modes: Mode[], zone = false, since = 0) {
+function family(name: string, t: CHType, parse: Parse, out: Record<string, ScalarDef>, modes: Mode[], zone = false, since = 0, zero: unknown = 0) {
   for (const mode of modes) {
     const isDefault = mode === 'default'
     out[`to${name}${{ throw: '', zero: 'OrZero', null: 'OrNull', default: 'OrDefault' }[mode]}`] = {
@@ -76,9 +76,9 @@ function family(name: string, t: CHType, parse: Parse, out: Record<string, Scala
         const tz = zone && typeof v[1] === 'string' ? v[1] : env.tz
         const r = v[0] === null ? undefined : parse(v[0], a, tz, Number.parseInt(env.version, 10))
         if (r !== undefined) return r
-        if (mode === 'zero') return 0
+        if (mode === 'zero') return zero
         if (mode === 'null') return null
-        if (isDefault) return v[zone && typeof v[1] === 'string' ? 2 : 1] ?? 0
+        if (isDefault) return v[zone && typeof v[1] === 'string' ? 2 : 1] ?? zero
         throw new CHError(6, `Cannot parse string '${String(v[0])}' as ${name}`)
       },
       nulls: isDefault ? 'skip' : undefined,
@@ -95,9 +95,18 @@ function intParser(t: CHType, strict: boolean): Parse {
     if (strict && src.startsWith('Float') && !Number.isInteger(x)) return undefined
     const ip = bare((a[0] as Arg).type).base === 'IPv4' && typeof x === 'string'
     const uuid = bare((a[0] as Arg).type).base === 'UUID'
+    const ip6 = src === 'IPv6'
+    // Only UInt128 converts from IPv6, from 25.x on.
+    if (ip6 && (major < 25 || t.base !== 'UInt128')) throw new CHError(48, 'Conversion from IPv6 is not supported')
     // Only UInt128 converts from UUID, from 24.8 on.
     if (uuid && (major < 24 || t.base !== 'UInt128')) throw new CHError(48, 'Conversion from UUID is not supported')
-    const n = ip ? x.split('.').reduce((s, p) => s * 256n + BigInt(p), 0n) : uuid ? BigInt(`0x${String(x).replace(/-/g, '')}`) : toBig(x)
+    const n = ip
+      ? x.split('.').reduce((s, p) => s * 256n + BigInt(p), 0n)
+      : ip6
+        ? (ip6Bytes(String(x)) as number[]).reduce((s, p) => s * 256n + BigInt(p), 0n)
+        : uuid
+          ? BigInt(`0x${String(x).replace(/-/g, '')}`)
+          : toBig(x)
     if (n === null) return undefined
     const w = uns ? BigInt.asUintN(bits, n) : BigInt.asIntN(bits, n)
     // Strict (OrDefault) conversions reject overflow, except from dates, which wrap.
@@ -548,4 +557,343 @@ CONVERT_FUNCTIONS.toInterval = {
     return T(`Interval${unit[0]?.toUpperCase()}${unit.slice(1)}`)
   },
   run: (v) => Math.trunc(Number(v[0])),
+}
+
+// ---- IP addresses and UUIDs ----
+
+const V4 = /^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)$/
+const UUID_TEXT = /^([\da-f]{8})-?([\da-f]{4})-?([\da-f]{4})-?([\da-f]{4})-?([\da-f]{12})$/i
+const v4num = (x: unknown) => (typeof x === 'string' ? x.split('.').reduce((s, p) => s * 256 + Number(p), 0) : Number(x))
+const v4text = (n: number) => [24, 16, 8, 0].map((s) => Math.floor(n / 2 ** s) % 256).join('.')
+export const latin1 = (s: string) => [...s].map((c) => c.charCodeAt(0) & 255)
+export const chars = (b: number[]) => String.fromCharCode(...b)
+const NUL16 = '\0'.repeat(16)
+const FS16 = T('FixedString(16)')
+const mapped = (q: string) => [...Array(10).fill(0), 255, 255, ...q.split('.').map(Number)] as number[]
+
+/** The 16 bytes of an IPv6 text; a dotted quad stands for its IPv4-mapped address. */
+export function ip6Bytes(s: string): number[] | null {
+  if (V4.test(s)) return mapped(s)
+  const q = /^(.*:)(\d+\.\d+\.\d+\.\d+)$/.exec(s)
+  if (q && !V4.test(q[2] as string)) return null
+  const n = q ? (q[2] as string).split('.').map(Number) : []
+  const t = q ? `${q[1] + (((n[0] as number) << 8) | (n[1] as number)).toString(16)}:${(((n[2] as number) << 8) | (n[3] as number)).toString(16)}` : s
+  const [head = '', tail = '', ...more] = t.split('::')
+  const gapped = t.includes('::')
+  if (more.length) return null
+  const [h, l] = [head, tail].map((p) => (p === '' ? [] : p.split(':'))) as [string[], string[]]
+  const gap = 8 - h.length - l.length
+  if (gapped ? gap < 1 : gap !== 0) return null
+  const groups = [...h, ...Array(gapped ? gap : 0).fill('0'), ...l]
+  if (!groups.every((g) => /^[\da-f]{1,4}$/i.test(g))) return null
+  return groups.flatMap((g) => [Number.parseInt(g, 16) >> 8, Number.parseInt(g, 16) & 255])
+}
+
+/** Canonical IPv6 text: the longest run of zero groups becomes "::", IPv4-mapped addresses end in a dotted quad. */
+export function ip6Text(b: number[]): string {
+  if (b.slice(0, 10).every((x) => x === 0) && b[10] === 255 && b[11] === 255) return `::ffff:${b.slice(12).join('.')}`
+  const g = Array.from({ length: 8 }, (_, i) => ((b[2 * i] as number) << 8) | (b[2 * i + 1] as number))
+  let [from, to] = [0, 0]
+  for (let i = 0; i < 8; i++) {
+    let j = i
+    while (g[j] === 0) j++
+    if (j - i > to - from) [from, to] = [i, j]
+    i = Math.max(i, j)
+  }
+  const f = (a: number[]) => a.map((x) => x.toString(16)).join(':')
+  return to - from < 2 ? f(g) : `${f(g.slice(0, from))}::${f(g.slice(to))}`
+}
+
+const uuidOf = (x: string) => {
+  const m = UUID_TEXT.exec(x)
+  return m ? m.slice(1).join('-').toLowerCase() : undefined
+}
+
+/** to<Type>Or... for a type that converts from text only; any other source is an error, except in OrDefault, which answers the default. */
+function textFamily(
+  name: string,
+  t: CHType,
+  modes: Mode[],
+  convert: (s: string) => unknown,
+  accept: (x: unknown, b: CHType, major: number, strict: boolean) => unknown,
+  zero: unknown
+) {
+  for (const strict of [false, true])
+    family(
+      name,
+      t,
+      (x, a, _tz, major) => {
+        const src = bare((a[0] as Arg).type)
+        if (typeof x === 'string' && isStringType(src)) return convert(x)
+        const r = accept(x, src, major, strict)
+        if (r === undefined && !strict) throw bad(`to${name}`, src)
+        return r
+      },
+      CONVERT_FUNCTIONS,
+      strict ? ['default'] : modes,
+      false,
+      0,
+      zero
+    )
+}
+textFamily(
+  'IPv4',
+  T('IPv4'),
+  ['zero', 'null'],
+  (s) => (V4.test(s) ? s : undefined),
+  (x, b) => (b.base === 'IPv4' ? x : undefined),
+  '0.0.0.0'
+)
+textFamily(
+  'IPv6',
+  T('IPv6'),
+  ['throw', 'zero', 'null'],
+  (s) => {
+    const b = ip6Bytes(s)
+    return b ? ip6Text(b) : undefined
+  },
+  (x, b, major, strict) => {
+    if (b.base === 'IPv4') return `::ffff:${x}`
+    if (b.base === 'IPv6') return x
+    if (b.base !== 'UInt128') return undefined
+    // UInt128 converts from 25.x on.
+    if (major < 25) return strict ? undefined : fail(48, 'Conversion from UInt128 to IPv6 is not supported')
+    return ip6Text(Array.from({ length: 16 }, (_, i) => Number((BigInt(x as number) >> BigInt(8 * (15 - i))) & 255n)))
+  },
+  '::'
+)
+textFamily('UUID', T('UUID'), ['zero', 'null'], uuidOf, (x, b) => (b.base === 'UUID' ? x : undefined), '00000000-0000-0000-0000-000000000000')
+family(
+  'Float32',
+  T('Float32'),
+  (x) => {
+    const n = typeof x === 'string' ? (x.trim() === '' ? Number.NaN : Number(x)) : toNumber(x)
+    return Number.isNaN(n) && typeof x === 'string' ? undefined : Math.fround(n)
+  },
+  CONVERT_FUNCTIONS,
+  ['zero', 'null']
+)
+
+/** Text to a value of one conversion family: plain, OrDefault (zero value) and OrNull. */
+function textConv(name: string, rt: CHType, conv: (s: string) => unknown, zero: unknown, invalid: string) {
+  for (const [suffix, mode] of [
+    ['', 'throw'],
+    ['OrDefault', 'default'],
+    ['OrNull', 'null'],
+  ] as const) {
+    CONVERT_FUNCTIONS[name + suffix] = {
+      ret: (a) => {
+        need(a)
+        return mode === 'null' ? makeNullable(rt) : rt
+      },
+      run: (v) => {
+        const r = typeof v[0] === 'string' ? conv(v[0]) : undefined
+        if (r !== undefined) return r
+        if (mode === 'throw') throw new CHError(676, invalid)
+        return mode === 'null' ? null : zero
+      },
+    }
+  }
+}
+const fail = (code: number, msg: string): never => {
+  throw new CHError(code, msg)
+}
+textConv(
+  'IPv6StringToNum',
+  FS16,
+  (s) => {
+    const b = ip6Bytes(s)
+    return b ? chars(b) : undefined
+  },
+  NUL16,
+  'Invalid IPv6 value'
+)
+textConv('IPv4StringToNum', T('UInt32'), (s) => (V4.test(s) ? v4num(s) : undefined), 0, 'Invalid IPv4 value')
+
+/** Bytes of a FixedString(16) or IPv6 value. */
+const ip6Of = (x: unknown, t: CHType) => (bare(t).base === 'IPv6' ? ip6Bytes(x as string) : latin1(x as string))
+const only = (fn: string, a: Arg[], n: number, ok: (t: CHType) => boolean) => {
+  if (a.length !== n) throw new CHError(42, `Number of arguments for function ${fn} doesn't match: passed ${a.length}, should be ${n}`)
+  if (!ok(bare((a[0] as Arg).type))) throw bad(fn, (a[0] as Arg).type)
+}
+const isFs16 = (t: CHType) => t.base === 'IPv6' || (t.base === 'FixedString' && (t.args[0] as { lit: string }).lit === '16')
+
+CONVERT_FUNCTIONS.IPv6NumToString = {
+  ret: (a) => {
+    only('IPv6NumToString', a, 1, isFs16)
+    return S
+  },
+  run: (v, a) => ip6Text(ip6Of(v[0], (a[0] as Arg).type) as number[]),
+}
+CONVERT_FUNCTIONS.IPv4ToIPv6 = {
+  ret: (a) => {
+    need(a)
+    return T('IPv6')
+  },
+  run: (v) => ip6Text(mapped(v4text(v4num(v[0])))),
+}
+CONVERT_FUNCTIONS.IPv4NumToStringClassC = {
+  ret: (a) => {
+    need(a)
+    return S
+  },
+  run: (v) => v4text(v4num(v[0])).replace(/\d+$/, 'xxx'),
+}
+CONVERT_FUNCTIONS.IPv4CIDRToRange = {
+  ret: (a) => {
+    need(a, 2)
+    return T('Tuple(IPv4, IPv4)')
+  },
+  run: (v) => {
+    const c = Math.min(Number(v[1]), 32)
+    const mask = c ? (-1 << (32 - c)) >>> 0 : 0
+    const lo = (v4num(v[0]) & mask) >>> 0
+    return [v4text(lo), v4text((lo | ~mask) >>> 0)]
+  },
+}
+CONVERT_FUNCTIONS.IPv6CIDRToRange = {
+  ret: (a) => {
+    need(a, 2)
+    return T('Tuple(IPv6, IPv6)')
+  },
+  run: (v, a) => {
+    const b = ip6Of(v[0], (a[0] as Arg).type) as number[]
+    const bits = Math.min(Number(v[1]), 128)
+    const mask = (i: number) => (bits >= 8 * i + 8 ? 255 : bits <= 8 * i ? 0 : 256 - 2 ** (8 * i + 8 - bits))
+    return [ip6Text(b.map((x, i) => x & mask(i))), ip6Text(b.map((x, i) => x | (255 ^ mask(i))))]
+  },
+}
+
+/** UUID bytes (FixedString(16)) and back; variant 2 stores the first three groups little-endian. */
+const swapGroups = (b: number[]) => [...b.slice(0, 4).reverse(), ...b.slice(4, 6).reverse(), ...b.slice(6, 8).reverse(), ...b.slice(8)]
+CONVERT_FUNCTIONS.UUIDNumToString = {
+  ret: (a, env) => {
+    need(a)
+    // The variant picks the byte order of the whole column, so it must be constant.
+    if (a[1] && !a[1].konst)
+      throw new CHError(Number.parseInt(env?.version ?? '', 10) < 24 ? 69 : 44, 'Second argument of function UUIDNumToString must be constant')
+    return S
+  },
+  run: (v) => {
+    const b = latin1(String(v[0]))
+    const h = (v[1] === 2 ? swapGroups(b) : b).map((x) => x.toString(16).padStart(2, '0')).join('')
+    return [h.slice(0, 8), h.slice(8, 12), h.slice(12, 16), h.slice(16, 20), h.slice(20)].join('-')
+  },
+}
+CONVERT_FUNCTIONS.UUIDToNum = {
+  ret: (a) => {
+    need(a)
+    return FS16
+  },
+  run: (v) => {
+    const b = ((uuidOf(String(v[0])) ?? '').replace(/-/g, '').match(/../g) ?? []).map((x) => Number.parseInt(x, 16))
+    return chars(v[1] === 2 ? swapGroups(b) : b)
+  },
+}
+CONVERT_FUNCTIONS.toStringCutToZero = {
+  ret: (a) => {
+    need(a)
+    return S
+  },
+  run: (v) => String(v[0]).replace(/\0.*/s, ''),
+}
+
+// ---- toDecimalNOrZero / OrNull / OrDefault(x, scale[, default]) ----
+
+for (const [bits, p] of [
+  [32, 9],
+  [64, 18],
+  [128, 38],
+  [256, 76],
+] as const) {
+  for (const [suffix, mode] of [
+    ['OrZero', 'zero'],
+    ['OrNull', 'null'],
+    ['OrDefault', 'default'],
+  ] as const) {
+    const fn = `toDecimal${bits}${suffix}`
+    CONVERT_FUNCTIONS[fn] = {
+      ret: (a) => {
+        need(a, 2)
+        const s = a[1]?.value
+        if (!a[1]?.konst || typeof s !== 'number') throw bad(fn, (a[1] as Arg).type, 2)
+        if (s < 0 || s > p) throw new CHError(69, `Scale ${s} is out of bounds`)
+        const t = T(`Decimal(${p}, ${s})`)
+        return mode === 'null' ? makeNullable(t) : t
+      },
+      run: (v) => {
+        const f = 10 ** Number(v[1])
+        const x = typeof v[0] === 'string' ? (v[0].trim() === '' ? Number.NaN : Number(v[0])) : Array.isArray(v[0]) ? Number.NaN : toNumber(v[0])
+        if (mode !== 'default' && Array.isArray(v[0])) throw bad(fn, T('Array(Nothing)'))
+        if (!Number.isNaN(x) && Math.abs(x * f) < 10 ** p) return Math.trunc(x * f) / f
+        return mode === 'null' ? null : mode === 'zero' ? 0 : (v[2] ?? 0)
+      },
+      nulls: mode === 'default' ? 'skip' : undefined,
+    }
+  }
+}
+
+// multiplyDecimal and divideDecimal compute in full precision and only then cut to the result scale (default: the larger operand scale).
+for (const [fn, op] of [
+  ['multiplyDecimal', (x: number, y: number) => x * y],
+  ['divideDecimal', (x: number, y: number) => x / y],
+] as const) {
+  CONVERT_FUNCTIONS[fn] = {
+    ret: (a) => {
+      if (a.length < 2 || a.length > 3) throw new CHError(42, `Number of arguments for function ${fn} doesn't match: passed ${a.length}`)
+      a.slice(0, 2).forEach((x, i) => {
+        if (!isDecimal(bare(x.type))) throw bad(fn, x.type, i + 1)
+      })
+      const scale = a[2] ? a[2].value : Math.max(...a.slice(0, 2).map((x) => decimalScale(bare(x.type))))
+      if (typeof scale !== 'number') throw bad(fn, (a[2] as Arg).type, 3)
+      return T(`Decimal(76, ${scale})`)
+    },
+    run: (v, _a, ret) => {
+      const f = 10 ** decimalScale(ret)
+      const r = op(Number(v[0]), Number(v[1]))
+      if (!Number.isFinite(r)) throw new CHError(153, 'Division by zero')
+      if (Math.abs(r) * f >= 1e76) throw new CHError(407, 'Decimal math overflow')
+      return Math.trunc(Number((r * f).toPrecision(15))) / f + 0
+    },
+  }
+}
+
+// ---- parseReadableSize('1.5 KiB') ----
+
+const SIZE_UNITS: Record<string, number> = { B: 1 }
+;['K', 'M', 'G', 'T', 'P', 'E'].forEach((u, i) => {
+  SIZE_UNITS[`${u}iB`] = 1024 ** (i + 1)
+  SIZE_UNITS[`${u}B`] = 1000 ** (i + 1)
+})
+function parseSize(s: string): number {
+  if (/^\s/.test(s)) throw new CHError(27, 'Unexpected whitespace before the number')
+  const m = /^([+-]?)(nan|inf(?:inite)?|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*([A-Za-z]*)/i.exec(s)
+  if (!m) throw new CHError(72, `Cannot parse number in '${s}'`)
+  const n = Number(m[2])
+  const unit = SIZE_UNITS[m[3] as string]
+  if (unit === undefined) throw new CHError(6, `Unknown readable size unit '${m[3]}'`)
+  if (s.length > m[0].length) throw new CHError(632, `Unexpected data after the size in ${s}`)
+  const bytes = Math.round(n * unit)
+  if (!Number.isFinite(n) || (m[1] === '-' && n !== 0) || bytes >= 2 ** 64) throw new CHError(36, `Invalid expression for size: ${s}`)
+  return bytes
+}
+for (const [suffix, mode] of [
+  ['', 'throw'],
+  ['OrZero', 'zero'],
+  ['OrNull', 'null'],
+] as const) {
+  CONVERT_FUNCTIONS[`parseReadableSize${suffix}`] = {
+    ret: (a) => {
+      only(`parseReadableSize${suffix}`, a, 1, isStringType)
+      return mode === 'null' ? makeNullable(T('UInt64')) : T('UInt64')
+    },
+    run: (v) => {
+      try {
+        return narrow(BigInt(parseSize(String(v[0]))))
+      } catch (e) {
+        if (mode === 'throw' || !(e instanceof CHError)) throw e
+        return mode === 'null' ? null : 0
+      }
+    },
+  }
 }

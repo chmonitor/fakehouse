@@ -20,14 +20,15 @@ import {
   isUnsigned,
   makeNullable,
   stripNullable,
+  supertype,
   T,
   typeToString,
 } from '../../types'
 import { aggregateType, resolveAggregate, runAggregate } from '../aggregates'
-import type { Arg, ScalarDef } from '../functions'
+import type { Arg, Env, ScalarDef } from '../functions'
 import { valueText } from '../text'
 import { compareValues, toNumber, valueKey } from '../values'
-import { AS, enc, F64, narrow, S, U64 } from './util'
+import { AS, enc, F64, narrow, S, U32, U64 } from './util'
 
 const U8 = T('UInt8')
 const AU64 = T('Array(UInt64)')
@@ -131,6 +132,7 @@ const multiKinds: Record<string, [CHType, (p: number[]) => unknown]> = {
   Index: [U64, (p) => 1 + p.indexOf(Math.min(...p.filter((x) => x >= 0)))],
   FirstPosition: [U64, (p) => 1 + Math.min(...p.filter((x) => x >= 0), -2)],
   AllIndices: [AU64, (p) => p.flatMap((x, i) => (x >= 0 ? [i + 1] : []))],
+  AllPositions: [AU64, (p) => p.map((x) => x + 1)],
 }
 function multi(name: string, kind: string, re: boolean, ci: boolean): ScalarDef {
   const [ret, pick] = multiKinds[kind] as [CHType, (p: number[]) => unknown]
@@ -543,5 +545,817 @@ for (const [name, def] of Object.entries(TEXT_FUNCTIONS)) {
         throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}, should be ${args[0]}`)
       return ret(a)
     }
+  }
+}
+
+const existing = new Set(Object.keys(TEXT_FUNCTIONS))
+
+// ---- String helpers, URL parsing, array shape functions. Each family shares one generator.
+
+const U16 = T('UInt16')
+const AU32 = T('Array(UInt32)')
+const major = (env: Env) => Number.parseInt(env.version, 10)
+
+/** FixedString(N) values arrive without their trailing NULs; the server's functions see them. */
+const padFixed = (s: string, a?: Arg) => (a?.type.base === 'FixedString' ? s.padEnd(Number(typeToString(a.type).slice(12, -1)), '\0') : s)
+
+/** One-string-in function; `pos` are the argument positions that must be strings. */
+const define = (defs: Record<string, ScalarDef>) => Object.assign(TEXT_FUNCTIONS, defs)
+
+function sfn(
+  name: string,
+  run: (s: string, v: unknown[], a: Arg[], env: Env) => unknown,
+  ret: CHType = S,
+  args: [number, number] = [1, 1],
+  pos = [0]
+): ScalarDef {
+  return { args, ret: strs(name, ret, ...pos), run: (v, a, _r, env) => run(padFixed(str(v[0]), a[0]), v, a, env) }
+}
+const bytes = (s: string) => enc.encode(s)
+const fromBytes = (b: ArrayLike<number>) => dec.decode(Uint8Array.from(b))
+
+const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+/** Digits of the big-endian byte string in base `b`; null on a character outside the alphabet. */
+function toBytes(s: string, alphabet: string): number[] | null {
+  const base = BigInt(alphabet.length)
+  let n = 0n
+  for (const c of s) {
+    const i = alphabet.indexOf(c)
+    if (i < 0) return null
+    n = n * base + BigInt(i)
+  }
+  const out: number[] = []
+  for (; n > 0n; n >>= 8n) out.unshift(Number(n & 255n))
+  return [...Array.from({ length: s.length - s.replace(/^1+/, '').length }, () => 0), ...out]
+}
+function base58(s: string): string {
+  const b = bytes(s)
+  let n = 0n
+  for (const x of b) n = n * 256n + BigInt(x)
+  let out = ''
+  for (; n > 0n; n /= 58n) out = B58[Number(n % 58n)] + out
+  const zeros = b.findIndex(Boolean)
+  return '1'.repeat(zeros < 0 ? b.length : zeros) + out
+}
+/** Encode functions, and decode functions with their try variant (which answers '' where the server raises). */
+function codec(name: string, encode: (s: string) => string, decode: (s: string, env: Env) => string | null) {
+  TEXT_FUNCTIONS[name + 'Encode'] = sfn(name + 'Encode', encode)
+  const fns = [name + 'Encode']
+  for (const soft of [false, true]) {
+    const fn = soft ? `try${(name[0] as string).toUpperCase()}${name.slice(1)}Decode` : `${name}Decode`
+    fns.push(fn)
+    TEXT_FUNCTIONS[fn] = sfn(fn, (s, _v, _a, env) => {
+      const r = decode(s, env)
+      if (r !== null) return r
+      if (soft) return ''
+      // Base58 reports BAD_ARGUMENTS before 25, INCORRECT_DATA after.
+      throw new CHError(name === 'base58' && major(env) < 25 ? 36 : 117, 'Invalid encoded value, cannot be decoded')
+    })
+  }
+  // Before 25 base58 rejects FixedString arguments.
+  if (name !== 'base58') return
+  for (const f of fns) {
+    const def = TEXT_FUNCTIONS[f] as ScalarDef
+    const ret = def.ret
+    def.ret = (a, env) => {
+      if (a[0] && bare(a[0].type).base === 'FixedString' && env && major(env) < 25)
+        throw new CHError(43, `Illegal type ${typeToString(a[0].type)} of argument #1 of function ${f}`)
+      return ret(a, env)
+    }
+  }
+}
+// Since 24 the standard alphabet needs its padding; the URL one never does.
+const b64 = (url: boolean) => (s: string, env: Env) => {
+  if (!url && s.length % 4 && major(env) >= 24) return null
+  // Older servers drop a dangling sixth bit.
+  if (!url && s.length % 4 === 1 && !s.endsWith('=')) s = s.slice(0, -1)
+  try {
+    return fromBytes(Array.from(atob(url ? s.replace(/-/g, '+').replace(/_/g, '/') : s), (c) => c.charCodeAt(0)))
+  } catch {
+    return null
+  }
+}
+codec('base64', (s) => btoa(Array.from(bytes(s), (b) => String.fromCharCode(b)).join('')), b64(false))
+codec(
+  'base64URL',
+  (s) =>
+    btoa(Array.from(bytes(s), (b) => String.fromCharCode(b)).join(''))
+      .replace(/=+$/, '')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_'),
+  b64(true)
+)
+codec('base58', base58, (s) => {
+  const b = toBytes(s, B58)
+  return b && fromBytes(b)
+})
+
+function translate(name: string, utf8: boolean): ScalarDef {
+  const [split, join] = units(utf8)
+  return {
+    args: [3, 3],
+    ret: strs(name, S, 0, 1, 2),
+    // A character of 'from' without a partner in 'to' is deleted; the first mapping of a repeated character wins.
+    run: (v, _a, _r, env) => {
+      const to = split(str(v[2]))
+      const from = split(str(v[1]))
+      // Deleting characters (a shorter 'to') is allowed from 25.
+      if (to.length > from.length || (major(env) < 25 && to.length < from.length) || (!utf8 && /[^\0-\x7f]/.test(str(v[1]) + str(v[2]))))
+        throw new CHError(36, 'Invalid arguments of function translate')
+      const map = new Map<unknown, unknown>()
+      for (const [i, c] of from.entries()) if (!map.has(c)) map.set(c, to[i])
+      return join(split(str(v[0])).flatMap((c) => (map.has(c) ? (map.get(c) === undefined ? [] : [map.get(c)]) : [c])))
+    },
+    lc: true,
+  }
+}
+
+/** Soundex: first letter plus three digits of the consonant classes; H and W do not separate equal codes, vowels do. */
+function soundex(s: string): string {
+  const letters = s.toUpperCase().replace(/[^A-Z]/g, '')
+  if (!letters) return '0000'
+  const code = (c: string) => '01230120022455012623010202'[c.charCodeAt(0) - 65] as string
+  let out = letters[0] as string
+  let prev = code(out)
+  for (const c of letters.slice(1)) {
+    const k = code(c)
+    if (k !== '0' && k !== prev) out += k
+    if (!'HW'.includes(c)) prev = k
+  }
+  return out.slice(0, 4).padEnd(4, '0')
+}
+
+function levenshtein(a: unknown[], b: unknown[]): number {
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j)
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i]
+    for (let j = 1; j <= b.length; j++)
+      row.push(Math.min((prev[j] as number) + 1, (row[j - 1] as number) + 1, (prev[j - 1] as number) + (valueKey(a[i - 1]) === valueKey(b[j - 1]) ? 0 : 1)))
+    prev = row
+  }
+  return prev[b.length] as number
+}
+
+const TOKEN_SEP = /[^A-Za-z0-9\u0080-\u{10ffff}]/u
+function hasToken(ci: boolean): ScalarDef['run'] {
+  return (v, _a, _r, env) => {
+    const n = lower(str(v[1]), ci)
+    // The empty needle matches every row before 24, is an error in 24 and 25, and matches none since.
+    if (!n) {
+      if (major(env) < 24) return 1
+      if (major(env) < 26) throw new CHError(36, 'Needle must not be empty')
+      return 0
+    }
+    if (TOKEN_SEP.test(n)) throw new CHError(36, 'Needle must not contain whitespace or separator characters')
+    return lower(str(v[0]), ci).split(TOKEN_SEP).includes(n) ? 1 : 0
+  }
+}
+
+define({
+  ascii: sfn('ascii', (s) => bytes(s)[0] ?? 0, T('Int32')),
+  space: { args: [1, 1], ret: typed('space', S, (t) => isInt(t) || bare(t).base === 'Bool', 0), run: (v) => ' '.repeat(Math.max(0, toNumber(v[0]))) },
+  translate: translate('translate', false),
+  translateUTF8: translate('translateUTF8', true),
+  reverseUTF8: sfn('reverseUTF8', (s) => [...s].reverse().join('')),
+  encodeXMLComponent: sfn('encodeXMLComponent', (s) =>
+    s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c] as string)
+  ),
+  initcap: sfn('initcap', initcap(/[a-z0-9]/i)),
+  initcapUTF8: sfn('initcapUTF8', initcap(/[\p{L}\p{N}]/u)),
+  positionUTF8: {
+    args: [2, 3],
+    ret: strs('positionUTF8', U64, 0, 1),
+    run: (v) => {
+      const h = str(v[0])
+      const i = h.indexOf(str(v[1]), Math.max((v[2] === undefined ? 1 : toNumber(v[2])) - 1, 0))
+      return i < 0 ? 0 : [...h.slice(0, i)].length + 1
+    },
+  },
+  hasToken: { args: [2, 2], ret: strs('hasToken', U8, 0, 1), run: hasToken(false) },
+  hasTokenCaseInsensitive: { args: [2, 2], ret: strs('hasTokenCaseInsensitive', U8, 0, 1), run: hasToken(true) },
+  stringBytesUniq: sfn('stringBytesUniq', (s) => new Set(bytes(s)).size, U16),
+  stringBytesEntropy: sfn(
+    'stringBytesEntropy',
+    (s) => {
+      const b = bytes(s)
+      const counts = new Map<number, number>()
+      for (const x of b) counts.set(x, (counts.get(x) ?? 0) + 1)
+      let h = 0
+      for (const c of counts.values()) h -= (c / b.length) * Math.log2(c / b.length)
+      return h
+    },
+    F64
+  ),
+  soundex: sfn('soundex', soundex),
+  firstLine: sfn('firstLine', (s) => s.split('\n')[0] as string),
+  reverseBySeparator: sfn(
+    'reverseBySeparator',
+    (s, v) =>
+      s
+        .split(v[1] === undefined ? '.' : str(v[1]))
+        .reverse()
+        .join(v[1] === undefined ? '.' : str(v[1])),
+    S,
+    [1, 2],
+    [0, 1]
+  ),
+  concatWithSeparator: concatSep('concatWithSeparator'),
+  concatWithSeparatorAssumeInjective: concatSep('concatWithSeparatorAssumeInjective'),
+  byteHammingDistance: sfn(
+    'byteHammingDistance',
+    (s, v) => {
+      const [a, b] = [bytes(s), bytes(str(v[1]))]
+      return Math.abs(a.length - b.length) + a.slice(0, b.length).filter((x, i) => x !== b[i]).length
+    },
+    U64,
+    [2, 2],
+    [0, 1]
+  ),
+  editDistance: sfn('editDistance', (s, v) => levenshtein(Array.from(bytes(s)), Array.from(bytes(str(v[1])))), U64, [2, 2], [0, 1]),
+  editDistanceUTF8: sfn('editDistanceUTF8', (s, v) => levenshtein([...s], [...str(v[1])]), U64, [2, 2], [0, 1]),
+  stringJaccardIndex: sfn('stringJaccardIndex', (s, v) => jaccard(Array.from(bytes(s)), Array.from(bytes(str(v[1])))), F64, [2, 2], [0, 1]),
+  stringJaccardIndexUTF8: sfn('stringJaccardIndexUTF8', (s, v) => jaccard([...s], [...str(v[1])]), F64, [2, 2], [0, 1]),
+})
+for (const form of ['NFC', 'NFD', 'NFKC', 'NFKD'] as const) TEXT_FUNCTIONS[`normalizeUTF8${form}`] = sfn(`normalizeUTF8${form}`, (s) => s.normalize(form))
+TEXT_FUNCTIONS.normalizeUTF8NFKCCasefold = sfn('normalizeUTF8NFKCCasefold', (s) => s.normalize('NFKC').toLowerCase())
+for (const dir of ['starts', 'ends'] as const) {
+  for (const [ci, utf8] of [
+    [false, true],
+    [true, false],
+    [true, true],
+  ] as const) {
+    const name = `${dir}With${ci ? 'CaseInsensitive' : ''}${utf8 ? 'UTF8' : ''}`
+    // Like startsWith/endsWith, these also take two arrays: a prefix (suffix) of elements.
+    TEXT_FUNCTIONS[name] = {
+      args: [2, 2],
+      ret: (a) => (a[0] && isArray(a[0].type) ? typed(name, U8, isArray, 1)(a) : strs(name, U8, 0, 1)(a)),
+      run: (v) => {
+        const [h, n] = Array.isArray(v[0]) ? [v[0].map(valueKey), (v[1] as unknown[]).map(valueKey)] : [[...lower(str(v[0]), ci)], [...lower(str(v[1]), ci)]]
+        const cut = dir === 'starts' ? h.slice(0, n.length) : h.slice(h.length - n.length)
+        return n.length <= h.length && cut.every((x, i) => x === n[i]) ? 1 : 0
+      },
+    }
+  }
+}
+
+/** Upper case at the start of each word, lower case elsewhere; a character without a one-to-one case mapping of the same byte length stays as is. */
+function initcap(wordChar: RegExp) {
+  return (s: string) => {
+    let inWord = false
+    return [...s]
+      .map((c) => {
+        const word = wordChar.test(c)
+        const cased = inWord ? c.toLowerCase() : c.toUpperCase()
+        inWord = word
+        return word && [...cased].length === 1 && bytes(cased).length === bytes(c).length ? cased : c
+      })
+      .join('')
+  }
+}
+function concatSep(name: string): ScalarDef {
+  return {
+    args: [1, Number.POSITIVE_INFINITY],
+    ret: strs(name, S, 0),
+    run: (v, a, _r, env) =>
+      v
+        .slice(1)
+        .map((x, i) => (typeof x === 'string' ? x : valueText(x, (a[i + 1] as Arg).type, env.tz)))
+        .join(str(v[0])),
+    lc: true,
+  }
+}
+function jaccard(a: unknown[], b: unknown[]): number {
+  const [x, y] = [new Set(a), new Set(b)]
+  const both = [...x].filter((e) => y.has(e)).length
+  return both / (x.size + y.size - both || 1)
+}
+
+// ---- URLs. The non-RFC functions follow the server's hand-written scanner (domain needs a dot, '@' restarts the host); the RFC ones use RFC 3986 authority parsing.
+
+const URL_RESTRICTED = ' \t<>%{}|\\^~[];=&'
+/** Index where the host starts (after "scheme://" or "//"), or -1 when the scheme part holds a character the scanner rejects. */
+function hostStart(u: string): number {
+  if (u.startsWith('//')) return 2
+  const end = Math.min(u.length, 16)
+  let i = 1
+  for (; i < end; i++) {
+    const c = u[i] as string
+    if (/[a-z0-9.+-]/i.test(c)) continue
+    if (URL_RESTRICTED.includes(c)) return -1
+    break
+  }
+  return end - i > 2 && u.startsWith('://', i) ? i + 3 : 0
+}
+/** [start, end) of the host (or of the whole netloc when `netloc`); empty when the scanner finds none. */
+function urlHost(u: string, netloc = false): [number, number] {
+  let i = hostStart(u)
+  if (i < 0) return [0, 0]
+  let start = i
+  let dot = -1
+  for (; i < u.length; i++) {
+    const c = u[i] as string
+    if (c === '.') dot = i
+    else if ('/?#'.includes(c) || (!netloc && c === ':')) break
+    else if (c === '@' && !netloc) start = i + 1
+    else if (URL_RESTRICTED.includes(c)) return [0, 0]
+  }
+  if (netloc) return [start, i]
+  return dot < 0 || start >= i || i - dot === 1 || ':/?#'.includes(u[dot + 1] as string) ? [0, 0] : [start, i]
+}
+/** Host and port by RFC 3986: only after "//", user info dropped, IPv6 brackets kept. */
+function urlAuthority(u: string): [string, string] {
+  const m = /^(?:[a-z][a-z0-9+.-]*:)?\/\/(?:[^@/?#]*@)?(\[[^\]]*\]|[^:/?#]*)(?::(\d*))?/i.exec(u)
+  return [m?.[1] ?? '', m?.[2] ?? '']
+}
+const noWWW = (h: string) => (h.startsWith('www.') ? h.slice(4) : h)
+
+/** Where the first significant subdomain starts in the host's labels: one before the TLD, or two before it under com/net/org/co. */
+function significant(host: string, keepWWW: boolean): { start: string; first: string } {
+  const labels = (keepWWW ? host : noWWW(host)).split('.')
+  const n = labels.length
+  const i = n >= 3 && ['com', 'net', 'org', 'co'].includes(labels[n - 2] as string) ? n - 3 : n - 2
+  return n < 2 ? { start: '', first: '' } : { start: labels.slice(i).join('.'), first: labels[i] as string }
+}
+
+/** The 'name=value' parameters of the query and fragment; a bare name counts only when an '&' ends it. */
+function urlParams(u: string): string[] {
+  const i = u.search(/[?#]/)
+  const out: string[] = []
+  if (i < 0) return out
+  const re = /([^=&#?]*)(=[^&#]*)?([&#?]|$)/y
+  re.lastIndex = i + 1
+  for (;;) {
+    const m = re.exec(u) as RegExpExecArray
+    const p = (m[1] as string) + (m[2] ?? '')
+    if (p && (m[2] !== undefined || m[3] === '&')) out.push(p)
+    if (!m[3]) return out
+  }
+}
+
+const urlFn = (name: string, run: (u: string, v: unknown[]) => unknown, ret: CHType = S, args: [number, number] = [1, 1]) =>
+  sfn(name, (s, v) => run(s, v), ret, args)
+const pathStart = (u: string) => {
+  const i = u.indexOf('/')
+  return u[i + 1] === '/' && i >= 0 ? u.indexOf('/', i + 2) : i
+}
+const after = (u: string, c: string) => (u.includes(c) ? u.slice(u.indexOf(c) + 1) : '')
+
+for (const rfc of [false, true]) {
+  const sfx = rfc ? 'RFC' : ''
+  const host = (u: string) => (rfc ? urlAuthority(u)[0] : u.slice(...urlHost(u)))
+  TEXT_FUNCTIONS[`domain${sfx}`] = urlFn(`domain${sfx}`, host)
+  TEXT_FUNCTIONS[`domainWithoutWWW${sfx}`] = urlFn(`domainWithoutWWW${sfx}`, (u) => noWWW(host(u)))
+  TEXT_FUNCTIONS[`port${sfx}`] = urlFn(
+    `port${sfx}`,
+    (u, v) => {
+      const dflt = v[1] === undefined ? 0 : toNumber(v[1])
+      const p = rfc ? urlAuthority(u)[1] : /^:(\d{1,5})(?:[/?#]|$)/.exec(u.slice(urlHost(u, true)[1]))?.[1]
+      return p && Number(p) <= 65535 ? Number(p) : dflt
+    },
+    U16,
+    [1, 2]
+  )
+  TEXT_FUNCTIONS[`firstSignificantSubdomain${sfx}`] = urlFn(`firstSignificantSubdomain${sfx}`, (u) => significant(host(u), false).first)
+  for (const www of [false, true]) {
+    const name = `cutToFirstSignificantSubdomain${www ? 'WithWWW' : ''}${sfx}`
+    TEXT_FUNCTIONS[name] = urlFn(name, (u) => significant(host(u), www).start)
+  }
+}
+define({
+  protocol: urlFn('protocol', (u) => /^[a-z][a-z0-9.+-]*(?=:)/i.exec(u)?.[0] ?? ''),
+  netloc: urlFn('netloc', (u) => u.slice(...urlHost(u, true))),
+  path: urlFn('path', (u) => (pathStart(u) < 0 ? '' : u.slice(pathStart(u)).split(/[?#]/)[0])),
+  pathFull: urlFn('pathFull', (u) => (pathStart(u) < 0 ? '' : u.slice(pathStart(u)))),
+  queryString: urlFn('queryString', (u) => {
+    const i = u.search(/[?#]/)
+    return u[i] === '?' ? u.slice(i + 1).split('#')[0] : ''
+  }),
+  queryStringAndFragment: urlFn('queryStringAndFragment', (u) => {
+    const i = u.search(/[?#]/)
+    return i < 0 ? '' : u.slice(i + 1)
+  }),
+  fragment: urlFn('fragment', (u) => after(u, '#')),
+  cutFragment: urlFn('cutFragment', (u) => u.replace(/#.*/s, '')),
+  cutQueryString: urlFn('cutQueryString', (u) => u.replace(/\?[^#]*/, '')),
+  cutQueryStringAndFragment: urlFn('cutQueryStringAndFragment', (u) => u.replace(/[?#].*/s, '')),
+  cutWWW: urlFn('cutWWW', (u) => {
+    const i = hostStart(u)
+    return i >= 0 && u.startsWith('www.', i) ? u.slice(0, i) + u.slice(i + 4) : u
+  }),
+  extractURLParameters: urlFn('extractURLParameters', (u) => urlParams(u), AS),
+  extractURLParameterNames: urlFn('extractURLParameterNames', (u) => urlParams(u).map((p) => p.split('=')[0]), AS),
+  extractURLParameter: urlFn(
+    'extractURLParameter',
+    (u, v) =>
+      urlParams(u)
+        .find((p) => p.startsWith(`${str(v[1])}=`))
+        ?.slice(str(v[1]).length + 1) ?? '',
+    S,
+    [2, 2]
+  ),
+  cutURLParameter: urlFn(
+    'cutURLParameter',
+    (u, v) => {
+      const i = u.search(/[?#]/)
+      if (i < 0) return u
+      let tail = u.slice(i)
+      for (const n of (Array.isArray(v[1]) ? v[1] : [v[1]]).map(str)) {
+        const q = `${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:=[^&#]*)?`
+        tail = tail.replace(new RegExp(`([?#])${q}&`, 'g'), '$1').replace(new RegExp(`&${q}(?=[&#]|$)|[?#]${q}(?=[#]|$)`, 'g'), '')
+      }
+      return u.slice(0, i) + tail
+    },
+    S,
+    [2, 2]
+  ),
+  decodeURLFormComponent: urlFn('decodeURLFormComponent', (u) => {
+    try {
+      return decodeURIComponent(u.replace(/\+/g, ' '))
+    } catch {
+      throw new CHError(36, 'Cannot decode URL-encoded string')
+    }
+  }),
+  encodeURLFormComponent: urlFn('encodeURLFormComponent', (u) =>
+    encodeURIComponent(u)
+      .replace(/%20/g, '+')
+      .replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+  ),
+})
+
+// ---- Arrays.
+
+const eqSize = (name: string, v: unknown[][]) => {
+  if (v.some((x) => x.length !== (v[0] as unknown[]).length)) throw new CHError(190, `Arrays passed to ${name} must have equal size`)
+}
+/** Row keys over one or more equally long arrays. */
+const rowKeys = (name: string, v: unknown[][]) => {
+  eqSize(name, v)
+  return (v[0] as unknown[]).map((_, i) => v.map((a) => valueKey(a[i])).join('\u0001'))
+}
+const ENUMERATE: Record<string, [CHType, (k: string[]) => unknown]> = {
+  arrayEnumerateUniq: [
+    AU32,
+    (k) => {
+      const seen = new Map<string, number>()
+      return k.map((x) => seen.set(x, (seen.get(x) ?? 0) + 1).get(x))
+    },
+  ],
+  arrayEnumerateDense: [
+    AU32,
+    (k) => {
+      const rank = new Map<string, number>()
+      return k.map((x) => rank.get(x) ?? rank.set(x, rank.size + 1).size)
+    },
+  ],
+  arrayUniq: [U32, (k) => new Set(k).size],
+}
+for (const [name, [ret, f]] of Object.entries(ENUMERATE)) {
+  TEXT_FUNCTIONS[name] = {
+    args: [1, Number.POSITIVE_INFINITY],
+    ret: (a) => arrs(name, ret, ...a.map((_, i) => i))(a),
+    run: (v) => f(rowKeys(name, v as unknown[][])),
+  }
+}
+
+const elem = (a: Arg[], i = 0) => inner(bare((a[i] as Arg).type))
+const sameArray = (name: string, ...pos: number[]): ScalarDef['ret'] => arrs(name, (a) => bare((a[0] as Arg).type), ...pos)
+const arrType = (t: CHType): CHType => ({ base: 'Array', args: [t] })
+const set = (a: unknown[]) => new Set(a.map(valueKey))
+const pushType =
+  (name: string): ScalarDef['ret'] =>
+  (a) => {
+    arrs(name, S, 0)(a)
+    const t = supertype([elem(a), (a[1] as Arg).type])
+    if (!t)
+      throw new CHError(
+        386,
+        `There is no supertype for types ${typeToString(elem(a))}, ${typeToString((a[1] as Arg).type)} because some of them are ${typeToString(bare((a[0] as Arg).type))}`
+      )
+    return arrType(t)
+  }
+const rotate = (arr: unknown[], n: number) => {
+  const k = arr.length ? ((n % arr.length) + arr.length) % arr.length : 0
+  return [...arr.slice(k), ...arr.slice(0, k)]
+}
+/** Floyd-style shuffle of the first `limit` positions; the seed picks a deterministic stream, which does not match the server's generator. */
+function shuffle(arr: unknown[], limit: number, seed: number | undefined): unknown[] {
+  let s = (seed ?? Math.random() * 2 ** 32) >>> 0
+  const rand = () => {
+    s = (s + 0x6d2b79f5) >>> 0
+    let t = Math.imul(s ^ (s >>> 15), 1 | s)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32
+  }
+  const out = [...arr]
+  for (let i = 0; i < Math.min(limit, out.length - 1); i++) {
+    const j = i + Math.floor(rand() * (out.length - i))
+    ;[out[i], out[j]] = [out[j], out[i]] as [unknown, unknown]
+  }
+  return out
+}
+
+define({
+  arrayEnumerate: { args: [1, 1], ret: arrs('arrayEnumerate', AU32, 0), run: (v) => (v[0] as unknown[]).map((_, i) => i + 1) },
+  emptyArrayToSingle: {
+    args: [1, 1],
+    ret: sameArray('emptyArrayToSingle', 0),
+    run: (v, a) => ((v[0] as unknown[]).length ? v[0] : [defaultValue(elem(a))]),
+  },
+  arrayWithConstant: {
+    args: [2, 2],
+    // Skips the NULL shortcut so a Nullable constant stays Array(Nullable(T)).
+    nulls: 'skip',
+    ret: (a) => arrType((a[1] as Arg).type),
+    run: (v) => {
+      const n = Math.trunc(toNumber(v[0]))
+      if (n < 0 || n > 1e8) throw new CHError(128, `Too large array size: ${n} (maximum: 100000000)`)
+      return Array.from({ length: n }, () => v[1])
+    },
+  },
+  arrayPopFront: { args: [1, 1], ret: sameArray('arrayPopFront', 0), run: (v) => (v[0] as unknown[]).slice(1) },
+  arrayPushBack: { args: [2, 2], ret: pushType('arrayPushBack'), run: (v) => [...(v[0] as unknown[]), v[1]] },
+  arrayPushFront: { args: [2, 2], ret: pushType('arrayPushFront'), run: (v) => [v[1], ...(v[0] as unknown[])] },
+  arrayShingles: {
+    args: [2, 2],
+    ret: arrs('arrayShingles', (a) => typed('arrayShingles', arrType(bare((a[0] as Arg).type)), isInt, 1)(a), 0),
+    run: (v) => {
+      const [arr, n] = [v[0] as unknown[], toNumber(v[1])]
+      if (n < 1 || n > arr.length) throw new CHError(36, 'Length for function arrayShingles must be positive and at most the array size')
+      return Array.from({ length: Math.max(0, arr.length - n + 1) }, (_, i) => arr.slice(i, i + n))
+    },
+  },
+  arrayRotateLeft: { args: [2, 2], ret: sameArray('arrayRotateLeft', 0), run: (v) => rotate(v[0] as unknown[], toNumber(v[1])) },
+  arrayRotateRight: { args: [2, 2], ret: sameArray('arrayRotateRight', 0), run: (v) => rotate(v[0] as unknown[], -toNumber(v[1])) },
+  arrayRemoveAt: {
+    args: [2, 2],
+    ret: sameArray('arrayRemoveAt', 0),
+    run: (v) => {
+      const arr = v[0] as unknown[]
+      const i = toNumber(v[1])
+      const at = i > 0 ? i - 1 : arr.length + i
+      return i === 0 || at < 0 || at >= arr.length ? arr : arr.filter((_, k) => k !== at)
+    },
+  },
+  arrayExcept: {
+    args: [2, 2],
+    ret: sameArray('arrayExcept', 0, 1),
+    run: (v) => {
+      const drop = set(v[1] as unknown[])
+      return (v[0] as unknown[]).filter((x) => !drop.has(valueKey(x)))
+    },
+  },
+  arraySymmetricDifference: {
+    args: [1, Number.POSITIVE_INFINITY],
+    ret: (a) => sameArray('arraySymmetricDifference', ...a.map((_, i) => i))(a),
+    // What is not in every array, in order of first appearance.
+    run: (v) => {
+      const sets = (v as unknown[][]).map(set)
+      const seen = new Set<string>()
+      return (v as unknown[][]).flat().filter((x) => !sets.every((s) => s.has(valueKey(x))) && !seen.has(valueKey(x)) && seen.add(valueKey(x)))
+    },
+  },
+  arrayJaccardIndex: {
+    args: [2, 2],
+    ret: arrs('arrayJaccardIndex', F64, 0, 1),
+    run: (v) => jaccard((v[0] as unknown[]).map(valueKey), (v[1] as unknown[]).map(valueKey)),
+  },
+  arrayLevenshteinDistance: {
+    args: [2, 2],
+    ret: arrs('arrayLevenshteinDistance', U32, 0, 1),
+    run: (v) => levenshtein(v[0] as unknown[], v[1] as unknown[]),
+  },
+  arrayAvg: {
+    args: [1, 1],
+    ret: arrs('arrayAvg', F64, 0),
+    run: (v) => (v[0] as unknown[]).reduce((s: number, x) => s + toNumber(x), 0) / (v[0] as unknown[]).length,
+  },
+  arrayProduct: { args: [1, 1], ret: arrs('arrayProduct', F64, 0), run: (v) => (v[0] as unknown[]).reduce((s: number, x) => s * toNumber(x), 1) },
+  arrayAutocorrelation: {
+    args: [1, 2],
+    ret: arrs('arrayAutocorrelation', T('Array(Float64)'), 0),
+    run: (v) => {
+      const x = (v[0] as unknown[]).map(toNumber)
+      const mean = x.reduce((s, y) => s + y, 0) / x.length
+      const c = (k: number) => x.reduce((s, y, i) => s + (i + k < x.length ? (y - mean) * ((x[i + k] as number) - mean) : 0), 0)
+      return Array.from({ length: v[1] === undefined ? x.length : Math.min(toNumber(v[1]), x.length) }, (_, k) => c(k) / c(0))
+    },
+  },
+  arrayShuffle: {
+    args: [1, 2],
+    ret: sameArray('arrayShuffle', 0),
+    run: (v) => shuffle(v[0] as unknown[], Number.POSITIVE_INFINITY, v[1] === undefined ? undefined : toNumber(v[1])),
+  },
+  arrayPartialShuffle: {
+    args: [1, 3],
+    ret: sameArray('arrayPartialShuffle', 0),
+    run: (v) =>
+      shuffle(
+        v[0] as unknown[],
+        v[1] === undefined || !toNumber(v[1]) ? Number.POSITIVE_INFINITY : toNumber(v[1]),
+        v[2] === undefined ? undefined : toNumber(v[2])
+      ),
+  },
+})
+// arrayMaxIndex/arrayMinIndex: 1-based position of the first extreme element, 0 for an empty array.
+for (const [name, sign] of [
+  ['arrayMaxIndex', 1],
+  ['arrayMinIndex', -1],
+] as const) {
+  TEXT_FUNCTIONS[name] = {
+    args: [1, 1],
+    ret: arrs(name, U32, 0),
+    run: (v) => {
+      const arr = v[0] as unknown[]
+      return arr.length ? 1 + arr.reduce((best: number, x, i) => (compareValues(x, arr[best]) * sign > 0 ? i : best), 0) : 0
+    },
+  }
+}
+// The partially sorted tail is unspecified on the server, so a full sort satisfies every query that does not look at it.
+for (const [name, sign] of [
+  ['arrayPartialSort', 1],
+  ['arrayPartialReverseSort', -1],
+] as const) {
+  TEXT_FUNCTIONS[name] = {
+    args: [2, 3],
+    // The lambda form (three arguments) is handled by the compiler; here the first argument must be the limit.
+    ret: (a) => {
+      if (a.length > 2) throw new CHError(43, `Illegal type of argument #1 of function ${name}`)
+      typed(name, S, isInt, 0)(a)
+      return arrs(name, (b) => bare((b[1] as Arg).type), 1)(a)
+    },
+    run: (v) => [...(v[1] as unknown[])].sort((x, y) => (x === null || y === null ? Number(x === null) - Number(y === null) : sign * compareValues(x, y))),
+  }
+}
+
+// ---- Regular-expression groups, shifts, Sqids, punycode and quoted-printable.
+
+/** Capture groups of a constant pattern; the server checks the pattern while analysing the call. */
+function groupsOf(name: string, a: Arg[]): number {
+  const p = a[1] as Arg
+  if (!p.konst) throw new CHError(44, `Second argument for function ${name} must be constant string: regular expression`)
+  const n = (rx(`${str(p.value)}|`).exec('') as RegExpExecArray).length - 1
+  if (!n) throw new CHError(36, `Regular expression doesn't contain any capturing groups`)
+  return n
+}
+// The server stops scanning at the end of the haystack, so an empty match there does not count.
+const matches = (v: unknown[]) =>
+  [...str(v[0]).matchAll(rx(str(v[1]), 'gu'))].filter((m) => (m.index as number) < str(v[0]).length).map((m) => m.slice(1).map((x) => x ?? ''))
+const groupFn = (name: string, ret: CHType, run: (m: string[][], n: number) => unknown): ScalarDef => ({
+  args: [2, 2],
+  ret: (a) => {
+    strs(name, ret, 0, 1)(a)
+    groupsOf(name, a)
+    return ret
+  },
+  run: (v) => run(matches(v), (rx(`${str(v[1])}|`).exec('') as RegExpExecArray).length - 1),
+})
+const AAS = T('Array(Array(String))')
+
+/** Shift the elements by n places towards the start (negative: the end), filling with the default value. */
+function shift(name: string, dir: number): ScalarDef {
+  return {
+    args: [2, 3],
+    ret: sameArray(name, 0),
+    run: (v, a) => {
+      const arr = v[0] as unknown[]
+      const n = Math.min(Math.abs(toNumber(v[1])), arr.length) * (toNumber(v[1]) < 0 ? -dir : dir)
+      const fill = Array.from({ length: Math.abs(n) }, () => (v[2] === undefined ? defaultValue(elem(a)) : v[2]))
+      return n > 0 ? [...arr.slice(n), ...fill] : [...fill, ...arr.slice(0, arr.length + n)]
+    },
+  }
+}
+
+const SQID_ALPHABET = (() => {
+  const c = [...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789']
+  return sqidShuffle(c.join(''))
+})()
+/** Sqids' deterministic alphabet shuffle. */
+function sqidShuffle(alphabet: string): string {
+  const c = [...alphabet]
+  for (let i = 0, j = c.length - 1; j > 0; i++, j--) {
+    const r = (i * j + (c[i] as string).charCodeAt(0) + (c[j] as string).charCodeAt(0)) % c.length
+    ;[c[i], c[r]] = [c[r], c[i]] as [string, string]
+  }
+  return c.join('')
+}
+function sqidEncode(nums: bigint[]): string {
+  const len = BigInt(SQID_ALPHABET.length)
+  const offset = nums.reduce((s, n, i) => s + (SQID_ALPHABET[Number(n % len)] as string).charCodeAt(0) + i, nums.length) % SQID_ALPHABET.length
+  let al = SQID_ALPHABET.slice(offset) + SQID_ALPHABET.slice(0, offset)
+  const out = [al[0]]
+  al = [...al].reverse().join('')
+  nums.forEach((n, i) => {
+    let id = ''
+    const digits = BigInt(al.length - 1)
+    for (let r = n; ; r /= digits) {
+      id = al[1 + Number(r % digits)] + id
+      if (r < digits) break
+    }
+    out.push(id)
+    if (i < nums.length - 1) {
+      out.push(al[0])
+      al = sqidShuffle(al)
+    }
+  })
+  return out.join('')
+}
+function sqidDecode(id: string): bigint[] {
+  if (!id || [...id].some((c) => !SQID_ALPHABET.includes(c))) return []
+  const offset = SQID_ALPHABET.indexOf(id[0] as string)
+  let al = [...(SQID_ALPHABET.slice(offset) + SQID_ALPHABET.slice(0, offset))].reverse().join('')
+  const out: bigint[] = []
+  for (let rest = id.slice(1); rest; ) {
+    const [head, ...tail] = rest.split(al[0] as string)
+    if (!head) return out
+    out.push([...head].reduce((n, c) => n * BigInt(al.length - 1) + BigInt(al.indexOf(c) - 1), 0n))
+    if (tail.length) al = sqidShuffle(al)
+    rest = tail.join(al[0] as string)
+  }
+  return out
+}
+
+define({
+  extractGroups: groupFn('extractGroups', AS, (m) => m[0] ?? []),
+  extractAllGroupsVertical: groupFn('extractAllGroupsVertical', AAS, (m) => m),
+  extractAllGroupsHorizontal: groupFn('extractAllGroupsHorizontal', AAS, (m, n) => Array.from({ length: n }, (_, g) => m.map((x) => x[g] as string))),
+  arrayShiftLeft: shift('arrayShiftLeft', 1),
+  arrayShiftRight: shift('arrayShiftRight', -1),
+  arrayRemove: {
+    args: [2, 2],
+    ret: sameArray('arrayRemove', 0),
+    run: (v) => (v[0] as unknown[]).filter((x) => valueKey(x) !== valueKey(v[1])),
+  },
+  arrayFlattenedLength: { args: [1, 1], ret: arrs('arrayFlattenedLength', U64, 0), run: (v) => (v[0] as unknown[]).flat(Number.POSITIVE_INFINITY).length },
+  array_position: {
+    args: [2, 2],
+    ret: arrs('array_position', makeNullable(U64), 0),
+    run: (v) => 1 + (v[0] as unknown[]).findIndex((x) => valueKey(x) === valueKey(v[1])),
+  },
+  regexpPosition: sfn('regexpPosition', (s, v) => s.search(rx(str(v[1]))) + 1, U64, [2, 3], [0, 1]),
+  matchCaseInsensitive: sfn('matchCaseInsensitive', (s, v) => (rx(str(v[1]), 'ui').test(s) ? 1 : 0), U8, [2, 2], [0, 1]),
+  hasAllTokens: sfn('hasAllTokens', (s, v) => tokenSet(s, v, 'every'), U8, [2, 2], [0, 1]),
+  hasAnyTokens: sfn('hasAnyTokens', (s, v) => tokenSet(s, v, 'some'), U8, [2, 2], [0, 1]),
+  sqidEncode: {
+    args: [1, Number.POSITIVE_INFINITY],
+    ret: (a) => {
+      for (const [i, x] of a.entries())
+        if (!(isInt(x.type) || bare(x.type).base === 'Bool' || (isArray(x.type) && isInt(inner(bare(x.type))))))
+          throw new CHError(43, `Illegal type ${typeToString(x.type)} of argument #${i + 1} of function sqidEncode`)
+      return S
+    },
+    run: (v) => sqidEncode(v.flat().map((x) => BigInt(x as bigint))),
+  },
+  sqidDecode: sfn('sqidDecode', (s) => sqidDecode(s).map(narrow), T('Array(UInt64)')),
+  encodeQuotedPrintable: sfn('encodeQuotedPrintable', (s) =>
+    Array.from(bytes(s), (b) =>
+      b === 61 || (b < 32 && b !== 9 && b !== 10 && b !== 13) || b > 126 ? `=${b.toString(16).toUpperCase().padStart(2, '0')}` : String.fromCharCode(b)
+    ).join('')
+  ),
+  decodeQuotedPrintable: sfn('decodeQuotedPrintable', qpDecode),
+})
+for (const [sfx, ci] of [
+  ['', false],
+  ['CaseInsensitive', true],
+  ['UTF8', false],
+  ['CaseInsensitiveUTF8', true],
+] as const) {
+  TEXT_FUNCTIONS[`multiSearchAllPositions${sfx}`] = multi(`multiSearchAllPositions${sfx}`, 'AllPositions', false, ci)
+}
+function qpDecode(s: string): string {
+  const raw = bytes(s.replace(/=\r?\n/g, ''))
+  const out: number[] = []
+  for (let i = 0; i < raw.length; i++) {
+    const hex = String.fromCharCode(raw[i + 1] ?? 0, raw[i + 2] ?? 0)
+    if (raw[i] === 61 && /^[0-9A-Fa-f]{2}$/.test(hex)) {
+      out.push(Number.parseInt(hex, 16))
+      i += 2
+    } else out.push(raw[i] as number)
+  }
+  return fromBytes(out)
+}
+function tokenSet(h: string, v: unknown[], how: 'every' | 'some'): number {
+  const have = new Set(h.split(TOKEN_SEP))
+  return str(v[1])
+    .split(TOKEN_SEP)
+    .filter(Boolean)
+    [how]((t) => have.has(t))
+    ? 1
+    : 0
+}
+
+// The engine does not enforce `args`; the server's arity errors come from here. Variadic enumerate functions answer 35 (too few) from 24.
+for (const [name, def] of Object.entries(TEXT_FUNCTIONS)) {
+  if (existing.has(name) || !def.args) continue
+  const [lo, hi] = def.args
+  const ret = def.ret
+  def.ret = (a, env) => {
+    if (a.length < lo || a.length > hi) {
+      const few = !a.length && name in ENUMERATE && name !== 'arrayUniq' && env && major(env) >= 24
+      throw new CHError(
+        few ? 35 : name === 'reverseBySeparator' && !a.length ? 36 : 42,
+        `Number of arguments for function ${name} doesn't match: passed ${a.length}`
+      )
+    }
+    return ret(a, env)
   }
 }

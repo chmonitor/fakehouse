@@ -28,7 +28,7 @@ import {
 import type { Arg, Env, ScalarDef } from '../functions'
 import { civil, DAY, formatDate, parseDate, parseDateTime, toEpochSeconds, toNumber, tzOffset } from '../values'
 import { DATES_FUNCTIONS } from './dates'
-import { AS, F64, MONTHS, S, U32 } from './util'
+import { AS, F64, MONTHS, narrow, S, U32, U64 } from './util'
 
 const utcDay = (y: number, m = 0, d = 1) => Date.UTC(y, m, d) / 1000 / DAY
 
@@ -495,7 +495,340 @@ function dump(t: CHType, vals: unknown[]): string {
   return `${cls ?? (p ? `Decimal${p <= 9 ? 32 : p <= 18 ? 64 : p <= 38 ? 128 : 256}` : b.base)}(size = ${n})`
 }
 
+const U8 = T('UInt8')
+const I8 = T('Int8')
+const DEG = 180 / Math.PI
+
+/** Arguments that must be integers (or Bool), as for factorial and the primality tests. */
+function intArg(name: string, ret: CHType, run: (n: bigint) => unknown, since = 0, unsignedOnly = false): ScalarDef {
+  return {
+    ret: (a, env) => {
+      if (env && Number.parseInt(env.version, 10) < since) throw new CHError(46, `Function with name \`${name}\` does not exist`)
+      if (a.length !== 1) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
+      const t = (a[0] as Arg).type
+      if (!isNothing(t) && !(t.base === 'Bool' || (isInt(t) && (isUnsigned(t) || !unsignedOnly)))) throw illegal(name, 1, t)
+      return ret
+    },
+    run: (v) => run(BigInt(v[0] as number)),
+  }
+}
+
+const powMod = (b: bigint, e: bigint, m: bigint) => {
+  let r = 1n
+  for (b %= m; e; e >>= 1n, b = (b * b) % m) if (e & 1n) r = (r * b) % m
+  return r
+}
+/** Miller-Rabin with the first twelve primes: exact below 3.3e24, so exact for every UInt64. */
+const isPrimeN = (n: bigint) => {
+  const ps = [2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n]
+  if (n < 2n) return 0
+  if (ps.includes(n)) return 1
+  if (ps.some((p) => n % p === 0n)) return 0
+  let d = n - 1n
+  let s = 0
+  for (; !(d & 1n); d >>= 1n) s++
+  return ps.every((a) => {
+    let x = powMod(a, d, n)
+    if (x === 1n || x === n - 1n) return true
+    for (let i = 1; i < s; i++) {
+      x = (x * x) % n
+      if (x === n - 1n) return true
+    }
+    return false
+  })
+    ? 1
+    : 0
+}
+
+// H3's average hexagon sizes per resolution, from the library constants: v3 until 26.x, v4 from 26.x (edge lengths in km, areas in km2).
+const H3_EDGE = [
+  [
+    1107.712591, 418.6760055, 158.2446558, 59.81085794, 22.6063794, 8.544408276, 3.229482772, 1.220629759, 0.461354684, 0.174375668, 0.065907807, 0.024910561,
+    0.009415526, 0.003559893, 0.001348575, 0.000509713,
+  ],
+  [
+    1281.256011, 483.0568391, 182.5129565, 68.97922179, 26.07175968, 9.85409099, 3.724532667, 1.406475763, 0.53141401, 0.200786148, 0.075863783, 0.028663897,
+    0.010830188, 0.00409201, 0.0015461, 0.000584169,
+  ],
+]
+const H3_AREA = [
+  [
+    4250546.848, 607220.9782, 86745.85403, 12392.26486, 1770.323552, 252.9033645, 36.1290521, 5.1612932, 0.7373276, 0.1053325, 0.0150475, 0.0021496, 0.0003071,
+    0.0000439, 0.0000063, 0.0000009,
+  ],
+  [
+    4357449.416078383, 609788.4417941332, 86801.78039899, 12393.43465509, 1770.347654491, 252.903858182, 36.12906216, 5.161293359717191, 0.737327598,
+    0.105332513, 0.015047502, 0.002149643, 0.000307092, 0.00004387, 0.000006267, 0.000000895,
+  ],
+]
+/** h3HexAreaKm2, h3EdgeLengthKm, ... : a per-resolution lookup, picking the table of the server version. */
+const h3Table = (name: string, ret: CHType, f: (res: number, v4: number) => number | bigint): ScalarDef =>
+  def(name, 'n', ret, (v, _a, _r, env) => {
+    const r = toNumber(v[0])
+    if (r < 0 || r > 15) throw new CHError(69, `Argument \`resolution\` of function ${name} must be in the range [0, 15]`)
+    return f(r, Number.parseInt(env.version, 10) >= 26 ? 1 : 0)
+  })
+
+const vecOf = (x: unknown) => (x as unknown[]).map(toNumber)
+const NORMS: Record<string, (x: number[], p: number) => number> = {
+  L1: (x) => x.reduce((s, e) => s + Math.abs(e), 0),
+  L2: (x) => Math.sqrt(x.reduce((s, e) => s + e * e, 0)),
+  L2Squared: (x) => x.reduce((s, e) => s + e * e, 0),
+  Linf: (x) => Math.max(...x.map(Math.abs)),
+  Lp: (x, p) => x.reduce((s, e) => s + Math.abs(e) ** p, 0) ** (1 / p),
+}
+const AF = T('Array(Float64)')
+
+/** The value after `"field":` anywhere in the text, found by scanning like the simpleJSON functions (no real parsing). */
+function simpleJson(json: string, field: string): string | undefined {
+  const m = new RegExp(`"${field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"\\s*:\\s*`).exec(json)
+  if (!m) return undefined
+  const rest = json.slice(m.index + m[0].length)
+  return /^"(?:[^"\\]|\\.)*"/.exec(rest)?.[0] ?? /^[^,}\]\s]*/.exec(rest)?.[0]
+}
+const simpleJsonDef = (kind: string, ret: CHType, conv: (raw: string | undefined) => unknown) =>
+  def(`simpleJSONExtract${kind}`, 'ss', ret, (v) => conv(simpleJson(v[0] as string, v[1] as string)))
+const JSON_ENUM = T("Enum8('Null' = 0, 'String' = 34, 'Array' = 91, 'Bool' = 98, 'Double' = 100, 'Int64' = 105, 'UInt64' = 117, 'Object' = 123)")
+
+const ipv4 = (s: string) => /^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)$/.test(s)
+function ipv6(s: string): boolean {
+  const t = /\d\.\d+$/.test(s) ? (ipv4(s.slice(s.lastIndexOf(':') + 1)) ? s.replace(/[^:]*$/, '0:0') : '') : s
+  const g = t.split('::').map((x) => (x ? x.split(':') : []))
+  return (
+    !!t &&
+    g.length < 3 &&
+    g.flat().every((x) => /^[0-9a-f]{1,4}$/i.test(x)) &&
+    (g.length === 2 ? (g[0] as string[]).length + (g[1] as string[]).length < 8 : (g[0] as string[]).length === 8)
+  )
+}
+
+const nibble = (c: string) => (/[0-9a-f]/i.test(c) ? Number.parseInt(c, 16) : 255)
+const hexByte = (s: string) => ((nibble(s[0] as string) << 4) | nibble(s[1] as string)) & 255
+/** MACStringToNum / MACStringToOUI: bytes read every third character, an invalid hex digit counting as 0xF.. like the server's unhex. */
+const macDef = (name: string, oui: boolean) =>
+  def(name, 's', T('UInt64'), (v) => {
+    const s = v[0] as string
+    if (s.length !== (oui ? 8 : 17) && !(oui && s.length > 8)) return 0
+    let r = 0n
+    for (let i = 0; i < (oui ? 3 : 6); i++) r = (r << 8n) | BigInt(hexByte(s.slice(3 * i, 3 * i + 2)))
+    return narrow(r)
+  })
+
+/** jumpConsistentHash: Lamping and Veach's jump hash. */
+function jump(key: bigint, n: number): number {
+  let b = -1
+  let j = 0
+  while (j < n) {
+    b = j
+    key = (key * 2862933555777941757n + 1n) & 0xffffffffffffffffn
+    j = Math.floor((b + 1) * (2 ** 31 / (Number(key >> 33n) + 1)))
+  }
+  return b
+}
+
+/** Vector arguments are arrays of numbers (tuples are not supported); a norm and a distance exist for each of the norms above. */
+function vecDef(name: string, arrays: number, ret: CHType, run: (v: number[][], p: number) => unknown, extra: boolean): ScalarDef {
+  return def(name, 'a'.repeat(arrays) + (extra ? 'n' : ''), ret, (v) => {
+    const x = v.slice(0, arrays).map(vecOf)
+    if (arrays === 2 && x[0]!.length !== x[1]!.length)
+      throw new CHError(190, `Arguments of function ${name} have different array sizes: ${x[0]!.length} and ${x[1]!.length}`)
+    return run(x, toNumber(v[arrays]))
+  })
+}
+const NORM_FUNCTIONS: Record<string, ScalarDef> = {
+  cosineDistance: vecDef(
+    'cosineDistance',
+    2,
+    F64,
+    ([x, y]) => 1 - (x as number[]).reduce((s, e, i) => s + e * (y as number[])[i]!, 0) / (NORMS.L2!(x as number[], 0) * NORMS.L2!(y as number[], 0)),
+    false
+  ),
+}
+for (const [n, f] of Object.entries(NORMS)) {
+  const p = n === 'Lp'
+  NORM_FUNCTIONS[`${n}Norm`] = vecDef(`${n}Norm`, 1, F64, ([x], q) => f(x as number[], q), p)
+  NORM_FUNCTIONS[`${n}Distance`] = vecDef(
+    `${n}Distance`,
+    2,
+    F64,
+    ([x, y], q) =>
+      f(
+        (x as number[]).map((e, i) => e - (y as number[])[i]!),
+        q
+      ),
+    p
+  )
+  if (n !== 'L2Squared') NORM_FUNCTIONS[`${n}Normalize`] = vecDef(`${n}Normalize`, 1, AF, ([x], q) => (x as number[]).map((e) => e / f(x as number[], q)), p)
+}
+
+/** mortonEncode (bits of the arguments interleaved, the first argument lowest) and hilbertEncode (one coordinate as is, two along the Hilbert curve of 2^32 cells per side). */
+const curve = (name: string, since: number, max: number, f: (v: bigint[]) => bigint): ScalarDef => ({
+  ret: (a, env) => {
+    if (env && Number.parseInt(env.version, 10) < since) throw new CHError(46, `Function with name \`${name}\` does not exist`)
+    if (!a.length) throw new CHError(35, `Number of arguments for function ${name} doesn't match: passed 0`)
+    if (a.length > max) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
+    a.forEach((x, i) => {
+      if (!isNothing(x.type) && !(x.type.base === 'Bool' || (isInt(x.type) && isUnsigned(x.type)))) throw illegal(name, i + 1, x.type)
+    })
+    return U64
+  },
+  run: (v) => narrow(f(v.map((x) => BigInt(x as number)))),
+})
+function hilbert(v: bigint[]): bigint {
+  let x = v[0] as bigint
+  let y = v[1] as bigint
+  let d = 0n
+  for (let s = 1n << 31n; s; s >>= 1n) {
+    const [rx, ry] = [(y & s) > 0n ? 1n : 0n, (x & s) > 0n ? 1n : 0n]
+    d += s * s * ((3n * rx) ^ ry)
+    if (!ry) {
+      if (rx) [x, y] = [0xffffffffn - x, 0xffffffffn - y]
+      ;[x, y] = [y, x]
+    }
+  }
+  return d
+}
+
+/** An H3 index is 64 bits: mode and resolution and base cell, then 15 three-bit digits. */
+const h3Bits = (name: string, f: (i: bigint) => number): ScalarDef => ({
+  ret: (a) => {
+    if (a.length !== 1) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
+    const t = (a[0] as Arg).type
+    if (!isNothing(t) && bare(t).base !== 'UInt64') throw illegal(name, 1, t)
+    return U8
+  },
+  run: (v) => f(BigInt(v[0] as number)),
+})
+const h3Res = (i: bigint) => Number((i >> 52n) & 15n)
+const h3Valid = (i: bigint) => {
+  const r = h3Res(i)
+  const digits = Array.from({ length: 15 }, (_, k) => Number((i >> BigInt(3 * (14 - k))) & 7n))
+  const head = i >> 56n === 8n // top bit and reserved bits clear, mode 1: 0b0000_1000 in the top byte
+  return head && ((i >> 45n) & 127n) < 122n && r < 16 && digits.every((d, k) => (k < r ? d < 7 : d === 7)) ? 1 : 0
+}
+
 export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
+  sign: def('sign', 'n', I8, (v) => Math.sign(toNumber(v[0])) || 0),
+  degrees: def('degrees', 'n', F64, (v) => toNumber(v[0]) * DEG),
+  radians: def('radians', 'n', F64, (v) => toNumber(v[0]) * (Math.PI / 180)),
+  factorial: intArg('factorial', U64, (n) => {
+    if (n > 20n) throw new CHError(36, 'Too large number for factorial: the largest argument is 20')
+    let r = 1n
+    for (let i = 2n; i <= n; i++) r *= i
+    return narrow(r)
+  }),
+  isPrime: intArg('isPrime', U8, isPrimeN, 26, true),
+  isProbablePrime: {
+    ...def('isProbablePrime', 'n', U8, (v) => isPrimeN(BigInt(v[0] as number)), 1, 2),
+    ret: (_a, env) => {
+      if (env && Number.parseInt(env.version, 10) < 26) throw new CHError(46, 'Function with name `isProbablePrime` does not exist')
+      return U8
+    },
+  },
+  h3HexAreaKm2: h3Table('h3HexAreaKm2', F64, (r, v) => H3_AREA[v]![r]!),
+  h3EdgeLengthKm: h3Table('h3EdgeLengthKm', F64, (r, v) => H3_EDGE[v]![r]!),
+  h3EdgeLengthM: h3Table('h3EdgeLengthM', F64, (r, v) => +((H3_EDGE[v]![r] as number) * 1000).toPrecision(15)),
+  h3HexAreaM2: h3Table('h3HexAreaM2', F64, (r, v) => (r < 2 && !v ? [4.25055e12, 6.07221e11][r]! : +((H3_AREA[v]![r] as number) * 1e6).toPrecision(15))),
+  h3EdgeAngle: h3Table('h3EdgeAngle', F64, (r, v) =>
+    v
+      ? (+((H3_EDGE[1]![r] as number) * 1000).toPrecision(15) * 180) / Math.PI / 6371007.180918475
+      : ((H3_EDGE[0]![r] as number) * 180) / Math.PI / 6371.007180918475
+  ),
+  h3NumHexagons: h3Table('h3NumHexagons', T('Int64'), (r) => 2 + 120 * 7 ** r),
+  JSONLength: def(
+    'JSONLength',
+    's',
+    T('UInt64'),
+    (v) => {
+      const x = jsonAt(v[0] as string, v.slice(1))
+      return x && typeof x === 'object' ? Object.keys(x).length : 0
+    },
+    1,
+    99
+  ),
+  JSONType: def(
+    'JSONType',
+    's',
+    JSON_ENUM,
+    (v) => {
+      const x = jsonAt(v[0] as string, v.slice(1))
+      return x === undefined || x === null
+        ? 'Null'
+        : Array.isArray(x)
+          ? 'Array'
+          : typeof x === 'object'
+            ? 'Object'
+            : typeof x === 'string'
+              ? 'String'
+              : typeof x === 'boolean'
+                ? 'Bool'
+                : Number.isInteger(x)
+                  ? 'Int64'
+                  : 'Double'
+    },
+    1,
+    99
+  ),
+  JSONKey: def(
+    'JSONKey',
+    's',
+    S,
+    (v) => {
+      const x = jsonAt(v[0] as string, v.slice(1, -1))
+      const i = v[v.length - 1]
+      return v.length > 1 && typeof i === 'number' && x && typeof x === 'object' && !Array.isArray(x)
+        ? (Object.keys(x)[i > 0 ? i - 1 : Object.keys(x).length + i] ?? '')
+        : ''
+    },
+    1,
+    99
+  ),
+  isValidJSON: def('isValidJSON', 's', U8, (v) => (jsonAt(v[0] as string, []) === undefined ? 0 : 1)),
+  simpleJSONExtractString: simpleJsonDef('String', S, (r) => (r?.startsWith('"') ? (JSON.parse(r) as string) : '')),
+  simpleJSONExtractRaw: simpleJsonDef('Raw', S, (r) => r ?? ''),
+  simpleJSONExtractFloat: simpleJsonDef('Float', F64, (r) => (r && /^-?\d/.test(r) ? Number.parseFloat(r) : 0)),
+  simpleJSONExtractInt: simpleJsonDef('Int', T('Int64'), (r) => (r && /^-?\d/.test(r) ? Math.trunc(Number.parseFloat(r)) : 0)),
+  simpleJSONExtractUInt: simpleJsonDef('UInt', U64, (r) => (r && /^\d/.test(r) ? Math.trunc(Number.parseFloat(r)) : 0)),
+  simpleJSONExtractBool: simpleJsonDef('Bool', U8, (r) => (r === 'true' ? 1 : 0)),
+  basename: def('basename', 's', S, (v) => (v[0] as string).replace(/^.*[/\\]/s, '')),
+  appendTrailingCharIfAbsent: def(
+    'appendTrailingCharIfAbsent',
+    'ss',
+    (a) => {
+      const c = a[1] as Arg
+      if (!c.konst || [...String(c.value)].length !== 1)
+        throw new CHError(44, 'Second argument of function appendTrailingCharIfAbsent must be a one-character string constant')
+      return S
+    },
+    (v) => ((v[0] as string) === '' || (v[0] as string).endsWith(v[1] as string) ? v[0] : (v[0] as string) + (v[1] as string))
+  ),
+  MACStringToNum: macDef('MACStringToNum', false),
+  MACStringToOUI: macDef('MACStringToOUI', true),
+  isIPv4String: def('isIPv4String', 's', U8, (v) => (ipv4(v[0] as string) ? 1 : 0)),
+  isIPv6String: def('isIPv6String', 's', U8, (v) => (ipv6(v[0] as string) ? 1 : 0)),
+  logTrace: def('logTrace', 's', U8, () => 0),
+  jumpConsistentHash: def('jumpConsistentHash', 'nn', T('Int32'), (v) => jump(BigInt(v[0] as number), toNumber(v[1]))),
+  replicate: {
+    ret: (a, env) => {
+      if (a.length !== 2)
+        throw new CHError(
+          Number.parseInt(env?.version ?? '0', 10) >= 26 ? 42 : 35,
+          `Number of arguments for function replicate doesn't match: passed ${a.length}, should be 2`
+        )
+      if (!isNothing((a[1] as Arg).type) && !isArray((a[1] as Arg).type)) throw illegal('replicate', 1, (a[1] as Arg).type)
+      return T(`Array(${typeToString((a[0] as Arg).type)})`)
+    },
+    run: (v) => Array((v[1] as unknown[]).length).fill(v[0]),
+  },
+  ...NORM_FUNCTIONS,
+  mortonEncode: curve('mortonEncode', 0, 8, (v) =>
+    v.reduce((r, x, i) => r | [...Array(64 / v.length).keys()].reduce((s, k) => s | (((x >> BigInt(k)) & 1n) << BigInt(k * v.length + i)), 0n), 0n)
+  ),
+  hilbertEncode: curve('hilbertEncode', 24, 2, (v) => (v.length === 1 ? (v[0] as bigint) : hilbert(v))),
+  h3GetResolution: h3Bits('h3GetResolution', h3Res),
+  h3GetBaseCell: h3Bits('h3GetBaseCell', (i) => Number((i >> 45n) & 127n)),
+  h3IsResClassIII: h3Bits('h3IsResClassIII', (i) => h3Res(i) & 1),
+  h3IsValid: h3Bits('h3IsValid', h3Valid),
   pointInPolygon: {
     ret: (a) => {
       if (a.length < 2) throw new CHError(35, `Number of arguments for function pointInPolygon doesn't match: passed ${a.length}`)

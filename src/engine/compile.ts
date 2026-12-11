@@ -416,6 +416,11 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
       },
     }
   }
+  // arrayReduce and its kin name an aggregate; one this version's server lacks is unknown there.
+  if (/^(arrayReduce|arrayReduceInRanges|initializeAggregation)$/.test(name) && args[0]?.konst) {
+    const fn = /^\w+/.exec(String(evalConst(args[0])))?.[0]
+    if (fn && resolveAggregate(fn) && !serverAggregate(sc, fn)) throw new CHError(63, `Unknown aggregate function ${fn}`)
+  }
   const skip = def.nulls === 'skip'
   const onlyNull = args.some((a) => bare(a.type).base === 'Nothing')
   const nullableArg = args.some((a) => hasNullable(a.type))
@@ -774,7 +779,9 @@ function compileAggregate(e: Expr & { k: 'fn' }, sc: Scope, agg: ResolvedAgg): C
   const args = e.args.map((a) => compile(a, rowScope))
   const params = (e.params ?? []).map((p) => evalConst(compile(p, sc)))
   let r = agg
-  if (e.distinct) r = { ...r, combinators: [...r.combinators, 'Distinct'] }
+  // count(DISTINCT a, b) is uniqExact(a, b) on the server.
+  if (e.distinct)
+    r = r.base === 'count' && !r.combinators.length ? (resolveAggregate('uniqExact') as ResolvedAgg) : { ...r, combinators: [...r.combinators, 'Distinct'] }
   const types = args.map((a) => removeLowCardinality(a.type))
   const ret = guarded(e.name, args.length, () => aggregateType(r, types, params))
   const env = sc.s.env
@@ -894,6 +901,13 @@ function compileGetSetting(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
 }
 
 function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
+  if (e.respectNulls) {
+    // RESPECT NULLS (24.1+) picks the *_respect_nulls variant of any and anyLast; other functions reject it.
+    const r = resolveAggregate(e.name)
+    if (!meetsMinVersion(sc.s.version, 24) || (!e.over && !/^any(Last)?$/.test(r?.base ?? '')))
+      throw new CHError(62, `Syntax error: RESPECT NULLS after ${e.name}`)
+    if (r && !e.over) e = { ...e, name: `${r.base}_respect_nulls${r.combinators.join('')}`, respectNulls: false }
+  }
   if (e.over) return compileWindow(e, sc)
   const name = e.name
   const lower = name.toLowerCase()
