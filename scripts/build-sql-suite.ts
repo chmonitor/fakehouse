@@ -69,6 +69,10 @@ const SOURCES = /^(numbers(_mt)?|zeros(_mt)?|values|system\.one|system\.numbers(
 const VOLATILE =
   /\b(getOSKernelVersion\b|getOSInformation\b|getServerPort\b|tid\b|zookeeperSessionUptime\b|UTCTimestamp\b|localtime\b|\w*QueryStartTime\w*|currentRequestURL\b|getClientHTTPHeader\b|connection_?id\b|displayName\b|hasThreadFuzzer\b|generateRandomStructure\b|rand\w*|now\w*|today|yesterday|generateUUID\w*|generateULID|generateSnowflakeID|randomString\w*|fuzzBits|hostName|fqdn|version|uptime|queryID|initialQueryID|serverUUID|currentUser|sleep\w*|getSetting|getServerSetting|buildId|tcpPort|timezone|serverTimezone|currentProfiles|currentRoles|enabledRoles|defaultRoles|getMacro|file|url|s3|hdfs|mysql|postgresql|remote\w*|cluster\w*|dictGet\w*|joinGet\w*|filesystem\w*|globalVariable|blockSize|blockNumber|rowNumberInAllBlocks|runningAccumulate|neighbor|ignore|identity|transactionID|initializeAggregation|catboostEvaluate|evalMLMethod|addressToLine\w*|addressToSymbol|demangle|trace\w*|SHOW|EXPLAIN|INTO\s+OUTFILE|FORMAT|SETTINGS|INFILE|system\.(?!one\b|numbers\b|zeros\b))/i
 
+// A shuffle without a seed picks a random one, so it answers the same twice only when all elements are equal.
+const UNSEEDED = /\barrayShuffle\(\[([^\]]*)\]\s*\)|\barrayPartialShuffle\(\[([^\]]*)\](?:\s*,\s*\d+)?\s*\)/gi
+const randomShuffle = (sql: string) => [...sql.matchAll(UNSEEDED)].some((m) => new Set((m[1] ?? m[2] ?? '').split(',').map((x) => x.trim())).size > 1)
+
 /** True when every FROM / JOIN source is a stateless one. */
 function statelessSources(sql: string): boolean {
   for (const m of sql.matchAll(/\b(?:FROM|JOIN)\s+([\w.`]+)\s*(\()?/gi)) {
@@ -235,7 +239,13 @@ async function main() {
   const functions = fns.filter((f) => f[1] === '0').map((f) => f[0] as string)
   const oracle = JSON.parse(readFileSync(join(ROOT, 'corpus/oracle/26.10.json'), 'utf8')) as { tables: string[] }
   const systemTables = oracle.tables.filter((t) => /^(system|information_schema|INFORMATION_SCHEMA)\./.test(t))
-  const cases = [...harvest(dir), ...functionCases(functions, aggregates), ...aggregateCases(aggregates), ...clauseCases(), ...schemaCases(systemTables)]
+  const cases = [
+    ...harvest(dir),
+    ...functionCases(functions, aggregates),
+    ...aggregateCases(aggregates),
+    ...clauseCases(),
+    ...schemaCases(systemTables),
+  ].filter((c) => !randomShuffle(c.sql))
   const ids = new Set<string>()
   for (const c of cases) {
     if (ids.has(c.id)) throw new Error(`duplicate id ${c.id}`)

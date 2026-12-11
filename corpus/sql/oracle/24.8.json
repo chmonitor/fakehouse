@@ -13922,7 +13922,6 @@
 "fn:arrayShingles#30":{"m":[["arrayShingles([1, 2, 3], 2)","Array(Array(UInt8))"]],"d":[[[[1,2],[2,3]]]]},
 "fn:arrayShingles#36":{"m":[["arrayShingles(NULL, 1)","Nullable(Nothing)"]],"d":[[null]]},
 "fn:arrayShuffle#0":{"c":42},
-"fn:arrayShuffle#16":{"m":[["arrayShuffle(['a', 'b'])","Array(String)"]],"d":[[["b","a"]]]},
 "fn:arrayShuffle#17":{"m":[["arrayShuffle([])","Array(Nothing)"]],"d":[[[]]]},
 "fn:arrayShuffle#20":{"m":[["arrayShuffle(NULL)","Nullable(Nothing)"]],"d":[[null]]},
 "fn:arrayShuffle#30":{"m":[["arrayShuffle([1, 2, 3], 2)","Array(UInt8)"]],"d":[[[1,3,2]]]},
