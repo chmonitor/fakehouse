@@ -174,7 +174,6 @@ export class Parser {
     const s: Select = { k: 'select', with: [], ctes: [], distinct: false, columns: [], joins: [], windows: {}, settings: {} }
     if (this.acceptKw('WITH')) {
       do {
-        // CTE: name AS (SELECT ...)
         if ((this.cur.kind === 'ident' || this.cur.kind === 'qident') && this.isKw('AS', this.peek()) && this.isOp('(', this.peek(2)) && this.startsQuery(3)) {
           const name = this.ident()
           this.i++
@@ -429,7 +428,6 @@ export class Parser {
   }
 
   private lambda(): Expr {
-    // x -> body  |  (x, y) -> body
     if ((this.cur.kind === 'ident' || this.cur.kind === 'qident') && this.isOp('->', this.peek())) {
       const p = this.ident()
       this.i++

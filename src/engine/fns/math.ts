@@ -444,7 +444,6 @@ MATH_FUNCTIONS.sqr = {
   },
 }
 
-// Element-wise intDivOrZero of a tuple by a tuple or a number.
 MATH_FUNCTIONS.tupleIntDivOrZero = {
   ret: (a, env) => {
     if (a.length !== 2)

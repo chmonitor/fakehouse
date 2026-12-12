@@ -21,14 +21,13 @@ export async function diffOracle(o: Oracle): Promise<Report> {
   const outcomes = loadCorpus().queries.map((q) => classify(q, o, sets))
   const counts: Partial<Record<Verdict, number>> = {}
   for (const x of outcomes) counts[x.verdict] = (counts[x.verdict] ?? 0) + 1
-  // biome-ignore lint/suspicious/noExplicitAny: the oracle carries the HTTP samples too
-  const full = o as any
+  const { formatSamples, errorSamples } = o
   return {
     version: o.version,
     counts,
     problems: outcomes.filter((x) => x.verdict === 'mismatch' || x.verdict === 'known-gap'),
-    formats: full.formatSamples ? await compareFormats(full) : [],
-    errors: full.errorSamples ? await compareErrors(full) : [],
+    formats: formatSamples ? await compareFormats({ ...o, formatSamples }) : [],
+    errors: errorSamples ? await compareErrors({ ...o, errorSamples }) : [],
   }
 }
 

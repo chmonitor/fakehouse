@@ -1105,7 +1105,6 @@ define({
   arraySymmetricDifference: {
     args: [1, Number.POSITIVE_INFINITY],
     ret: (a) => sameArray('arraySymmetricDifference', ...a.map((_, i) => i))(a),
-    // What is not in every array, in order of first appearance.
     run: (v) => {
       const sets = (v as unknown[][]).map(set)
       const seen = new Set<string>()

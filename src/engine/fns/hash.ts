@@ -780,7 +780,6 @@ const metro64: Impl = (b) => {
     v1 ^= add(ror(mul(v1, k[3]), 35), v0)
     h = add(h, v1)
   }
-  // The rest: one 8, 4, 2 and 1-byte step each, as far as the bytes go.
   for (const [w, rot] of [
     [8, 33],
     [4, 15],
@@ -831,7 +830,6 @@ const xxFinish = (lo: bigint, hi: bigint, N: bigint): Pair => [
   (0n - xxAvalanche(add(mul(lo, XP[0]), mul(hi, XP[3]), mul(N, XP[1])))) & M,
 ]
 
-/** Up to 16 bytes. */
 function xxShort(b: Bytes, wide: boolean): Pair {
   const d = view(b)
   const n = b.length
