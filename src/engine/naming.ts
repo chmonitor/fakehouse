@@ -88,7 +88,12 @@ function nameOf(e: Expr, sub: (e: Expr) => string): string {
     case 'fn': {
       const name = e.distinct ? (/^count$/i.test(e.name) ? 'countDistinct' : `${e.name}Distinct`) : e.name
       const params = e.params ? `(${e.params.map(sub).join(', ')})` : ''
-      const base = `${name}${params}(${e.args.map(sub).join(', ')})`
+      const args = e.args.map(sub).join(', ')
+      // The analyzer names array()/tuple() like their literals; the old planner folds literal arguments only.
+      const lit = (x: Expr): boolean => x.k === 'lit' || ((x.k === 'array' || x.k === 'tuple') && x.items.every(lit))
+      if (!params && /^array$/i.test(name) && (aliasNames || e.args.every(lit))) return `[${args}]`
+      if (!params && /^tuple$/i.test(name) && (aliasNames || (e.args.length !== 1 && e.args.every(lit)))) return `(${args})`
+      const base = `${name}${params}(${args})`
       return e.over ? `${base} OVER (${windowName(e.over)})` : base
     }
   }

@@ -10,6 +10,7 @@ import {
   bare,
   type CHType,
   decimalScale,
+  dt64Precision,
   enumValues,
   INT_BITS,
   inner,
@@ -519,6 +520,61 @@ function _sqlLiteralText(v: unknown, t: CHType, tz: string): string {
   return valueText(v, t, tz, false)
 }
 
+const hexBytes = (b: ArrayLike<number>) =>
+  Array.from(b, (n) => n.toString(16).padStart(2, '0'))
+    .join('')
+    .toUpperCase()
+
+/** hex() prints integers as their value and floats/decimals as their little-endian memory bytes. */
+function hexText(x: unknown, t: CHType): string {
+  const b = bare(t)
+  const s = b.base
+  if (s === 'String' || s === 'FixedString' || s === 'AggregateFunction') return hexBytes(new TextEncoder().encode(String(x)))
+  if (s === 'UUID') return String(x).replace(/-/g, '').toUpperCase()
+  if (s === 'IPv4') return hexBytes(String(x).split('.').map(Number))
+  if (s === 'Float32' || s === 'Float64') {
+    const o = new Uint8Array(s === 'Float32' ? 4 : 8)
+    const dv = new DataView(o.buffer)
+    if (s === 'Float32') dv.setFloat32(0, Number(x), true)
+    else dv.setFloat64(0, Number(x), true)
+    return hexBytes(o)
+  }
+  const precision = s.startsWith('Decimal') ? (s === 'Decimal' ? Number((b.args[0] as { lit: string }).lit) : Number(s.slice(7))) : 0
+  const w =
+    s === 'Bool'
+      ? 1
+      : s === 'Date' || s === 'Enum8'
+        ? 2
+        : s === 'Date32' || s === 'DateTime' || s === 'Enum16'
+          ? 4
+          : s === 'DateTime64' || s === 'Float64'
+            ? 8
+            : precision
+              ? precision <= 9
+                ? 4
+                : precision <= 18
+                  ? 8
+                  : precision <= 38
+                    ? 16
+                    : 32
+              : (INT_BITS[s] ?? 64) / 8
+  let n: bigint
+  if (precision) n = BigInt(Math.round(Number(x) * 10 ** decimalScale(b)))
+  else if (s === 'DateTime64') n = BigInt(Math.round(Number(x) * 10 ** dt64Precision(b)))
+  else if (s.startsWith('Enum')) n = BigInt(enumValues(b).get(String(x)) ?? 0)
+  else n = BigInt(typeof x === 'boolean' ? +x : (x as number | bigint))
+  const v = BigInt.asUintN(w * 8, n)
+  if (precision || s === 'DateTime64') {
+    const o = new Uint8Array(w)
+    for (let i = 0, r = v; i < w; i++, r >>= 8n) o[i] = Number(r & 255n)
+    return hexBytes(o)
+  }
+  // Integers print their minimal big-endian bytes (no leading zeros, at least one byte).
+  const bytes: number[] = []
+  for (let r = v; r > 0n; r >>= 8n) bytes.unshift(Number(r & 255n))
+  return hexBytes(bytes.length ? bytes : [0])
+}
+
 export const FUNCTIONS: Record<string, ScalarDef> = {
   // Families in their own modules; definitions below take precedence.
   ...CONSTANTS_FUNCTIONS,
@@ -881,14 +937,9 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   encodeURLComponent: { ret: fixed(S), run: (v) => encodeURIComponent(str(v[0])) },
   decodeURLComponent: { ret: fixed(S), run: (v) => decodeURIComponent(str(v[0])) },
   hex: {
+    args: [1, 1],
     ret: fixed(S),
-    run: (v) =>
-      typeof v[0] === 'string'
-        ? [...new TextEncoder().encode(v[0])]
-            .map((b) => b.toString(16).padStart(2, '0'))
-            .join('')
-            .toUpperCase()
-        : toNumber(v[0]).toString(16).toUpperCase().padStart(2, '0'),
+    run: (v, a) => hexText(v[0], (a[0] as Arg).type),
   },
   normalizeQuery: {
     ret: fixed(S),

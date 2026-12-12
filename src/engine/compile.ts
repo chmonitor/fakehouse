@@ -829,6 +829,7 @@ function compileNode(e: Expr, sc: Scope): Compiled {
       return items.every((x) => x.konst) ? konst(type, ev({ row: [] })) : { type, ev }
     }
     case 'tuple': {
+      if (!e.items.length && !sc.s.analyzer) throw new CHError(42, "Number of arguments for function tuple doesn't match: passed 0")
       const items = e.items.map((x) => compile(x, sc))
       const type: CHType = { base: 'Tuple', args: items.map((x) => x.type) }
       const ev = (c: Ctx) => items.map((x) => x.ev(c))
