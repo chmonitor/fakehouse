@@ -64,9 +64,7 @@ function credentials(req: Request, url: URL): { user: string; password: string }
     try {
       const [user = 'default', ...rest] = atob(basic.slice(6).trim()).split(':')
       return { user: user || 'default', password: rest.join(':') }
-    } catch {
-      // fall through to the other credential sources
-    }
+    } catch {}
   }
   return {
     user: req.headers.get('x-clickhouse-user') ?? url.searchParams.get('user') ?? 'default',

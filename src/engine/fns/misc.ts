@@ -1,4 +1,3 @@
-// Other functions: pointInPolygon, geohash, colour spaces, AUC, JSON extraction, HTML text, UTF8 and overlay helpers, name/date helpers, partitionId, ...
 // Import values only from ../../types, ../values and ../text; import types from ../functions with `import type` (it imports this file).
 import { CHError } from '../../errors'
 import { jsonValue } from '../../formats/values'
@@ -115,7 +114,6 @@ const decodeHtml = (s: string) =>
     e[0] === '#' ? String.fromCodePoint(e[1] === 'x' || e[1] === 'X' ? Number.parseInt(e.slice(2), 16) : Number(e.slice(1))) : (ENTITIES[e] ?? m)
   )
 
-/** The elements' type of an array argument. */
 const elem = (x: Arg) => inner(bare(x.type))
 const illegal = (name: string, i: number, t: CHType) => new CHError(43, `Illegal type ${typeToString(t)} of argument #${i + 1} of function ${name}`)
 

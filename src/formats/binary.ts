@@ -262,8 +262,6 @@ export function rowBinary(o: Output, names: boolean, types: boolean): Uint8Array
   return w.finish()
 }
 
-// ---------------------------------------------------------------- Native (column-wise)
-
 /** Keys serialisation version, written once ahead of the data of every LowCardinality column. */
 function writePrefix(w: Bytes, t: CHType): void {
   if (t.base === 'LowCardinality') w.uint(1n, 64)

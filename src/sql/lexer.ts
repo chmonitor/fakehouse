@@ -1,5 +1,3 @@
-/** Tokenizer for the ClickHouse SQL dialect. */
-
 import { CHError } from '../errors'
 
 export type TokenKind = 'ident' | 'qident' | 'number' | 'string' | 'op' | 'param' | 'eof'

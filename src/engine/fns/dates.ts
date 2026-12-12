@@ -1,4 +1,3 @@
-// Date and time functions: dateTrunc, toStartOf*/toLastDayOf* with time zones, toYYYYMMDD, toWeek, makeDate*, age, FROM_UNIXTIME, DATE_FORMAT, parseDateTimeBestEffort*, ...
 // Import values only from ../../types, ../values and ../text; import types from ../functions with `import type` (it imports this file).
 import { CHError } from '../../errors'
 import { bare, type CHType, dt64Precision, isDate, isInt, isNumber, isStringType, isTimeLike, makeNullable, T, typeTimezone, typeToString } from '../../types'

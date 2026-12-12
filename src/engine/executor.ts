@@ -1,5 +1,3 @@
-/** Execute a parsed query over a catalog. */
-
 import { CHError } from '../errors'
 import type { Expr, Join, OrderItem, Query, Select, TableRef } from '../sql/ast'
 import { parse } from '../sql/parser'
@@ -706,7 +704,6 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   const aliases = new Map<string, Expr>()
   collectAliases([...sel.with, ...sel.columns, sel.where, sel.prewhere, sel.having, ...(Array.isArray(sel.groupBy) ? sel.groupBy : [])], aliases)
 
-  // FROM and joins
   let rel = sel.from ? resolveTable(sel.from, s, ctes, limitHint(sel)) : ONE
   for (const j of sel.joins) {
     if ('arrayJoin' in j) rel = arrayJoin(rel, j.arrayJoin.items, j.arrayJoin.left, s, aliases, ctes)

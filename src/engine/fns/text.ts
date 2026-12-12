@@ -1,4 +1,3 @@
-// String and array functions: padding, repeat, substring counting and search, UTF-8 checks, splitting, array set operations, ...
 // Import values only from ../../types, ../values and ../text; import types from ../functions with `import type` (it imports this file).
 // arrayReduce also imports ../aggregates: that cycle is safe because aggregates only uses functions.ts inside function bodies.
 import { CHError } from '../../errors'
@@ -550,8 +549,6 @@ for (const [name, def] of Object.entries(TEXT_FUNCTIONS)) {
 
 const existing = new Set(Object.keys(TEXT_FUNCTIONS))
 
-// ---- String helpers, URL parsing, array shape functions. Each family shares one generator.
-
 const U16 = T('UInt16')
 const AU32 = T('Array(UInt32)')
 const major = (env: Env) => Number.parseInt(env.version, 10)
@@ -559,7 +556,6 @@ const major = (env: Env) => Number.parseInt(env.version, 10)
 /** FixedString(N) values arrive without their trailing NULs; the server's functions see them. */
 const padFixed = (s: string, a?: Arg) => (a?.type.base === 'FixedString' ? s.padEnd(Number(typeToString(a.type).slice(12, -1)), '\0') : s)
 
-/** One-string-in function; `pos` are the argument positions that must be strings. */
 const define = (defs: Record<string, ScalarDef>) => Object.assign(TEXT_FUNCTIONS, defs)
 
 function sfn(
@@ -982,8 +978,6 @@ define({
   ),
 })
 
-// ---- Arrays.
-
 const eqSize = (name: string, v: unknown[][]) => {
   if (v.some((x) => x.length !== (v[0] as unknown[]).length)) throw new CHError(190, `Arrays passed to ${name} must have equal size`)
 }
@@ -1186,8 +1180,6 @@ for (const [name, sign] of [
     run: (v) => [...(v[1] as unknown[])].sort((x, y) => (x === null || y === null ? Number(x === null) - Number(y === null) : sign * compareValues(x, y))),
   }
 }
-
-// ---- Regular-expression groups, shifts, Sqids, punycode and quoted-printable.
 
 /** Capture groups of a constant pattern; the server checks the pattern while analysing the call. */
 function groupsOf(name: string, a: Arg[]): number {

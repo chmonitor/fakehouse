@@ -1,4 +1,3 @@
-// Helpers shared by the function families in this directory.
 import { T } from '../../types'
 
 export const S = T('String')

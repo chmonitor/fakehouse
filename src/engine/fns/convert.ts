@@ -1,5 +1,4 @@
-// Type conversions: toFixedString, toDecimal*, toInt128/256, toUInt128/256, *OrDefault, accurateCast*, reinterpret*, toBFloat16, toInterval, bin, unhex.
-// Import values only from ../../types and ../values; import types from ../functions with `import type` (it imports this file).
+// Import values only from ../../types, ../values and ../text; import types from ../functions with `import type` (it imports this file).
 import { CHError } from '../../errors'
 import {
   bare,
@@ -524,8 +523,6 @@ for (const [fn, mode] of [
   }
 }
 
-// ---- BFloat16: Float32 with the low 16 mantissa bits rounded away (to nearest even) ----
-
 const f32 = new Float32Array(1)
 const u32 = new Uint32Array(f32.buffer)
 // ClickHouse drops the low mantissa bits instead of rounding.
@@ -545,8 +542,6 @@ family(
   ['throw', 'zero', 'null']
 )
 
-// ---- toInterval(x, 'unit') ----
-
 const UNITS = ['nanosecond', 'microsecond', 'millisecond', 'second', 'minute', 'hour', 'day', 'week', 'month', 'quarter', 'year']
 CONVERT_FUNCTIONS.toInterval = {
   ret: (a) => {
@@ -558,8 +553,6 @@ CONVERT_FUNCTIONS.toInterval = {
   },
   run: (v) => Math.trunc(Number(v[0])),
 }
-
-// ---- IP addresses and UUIDs ----
 
 const V4 = /^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)$/
 const UUID_TEXT = /^([\da-f]{8})-?([\da-f]{4})-?([\da-f]{4})-?([\da-f]{4})-?([\da-f]{12})$/i
@@ -798,8 +791,6 @@ CONVERT_FUNCTIONS.toStringCutToZero = {
   run: (v) => String(v[0]).replace(/\0.*/s, ''),
 }
 
-// ---- toDecimalNOrZero / OrNull / OrDefault(x, scale[, default]) ----
-
 for (const [bits, p] of [
   [32, 9],
   [64, 18],
@@ -857,8 +848,6 @@ for (const [fn, op] of [
     },
   }
 }
-
-// ---- parseReadableSize('1.5 KiB') ----
 
 const SIZE_UNITS: Record<string, number> = { B: 1 }
 ;['K', 'M', 'G', 'T', 'P', 'E'].forEach((u, i) => {

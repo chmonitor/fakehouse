@@ -270,8 +270,6 @@ export function parseLiteralText(text: string, type: CHType): unknown {
   return raw
 }
 
-// ---------------------------------------------------------------------------
-
 function lookupColumn(sc: Scope, parts: string[]): number {
   const cols = sc.cols
   const full = parts.join('.')
@@ -310,7 +308,6 @@ function compileId(e: Expr & { k: 'id' }, sc: Scope): Compiled {
     const type = (sc.cols[idx] as Col).type
     return { type, ev: (c) => c.row[idx] }
   }
-  // tuple.field access on a named tuple column
   if (parts.length > 1) {
     const base = compileId({ k: 'id', parts: parts.slice(0, -1) }, sc)
     const field = parts[parts.length - 1] as string
@@ -355,12 +352,6 @@ function serverHasFunction(version: string, name: string): boolean {
   return set.has(name) || set.has(`~${name.toLowerCase()}`)
 }
 
-/**
- * A function given arguments it cannot use fails in JavaScript (reading a
- * missing argument, calling an array method on a number). ClickHouse rejects
- * those calls while analysing them: no arguments is error 42, the wrong kind
- * of argument is error 43.
- */
 /** Per function, how often a JavaScript crash was reported as an argument error; scripts/sql-report.ts lists them as engine bugs. */
 export const argCrashes = new Map<string, number>()
 
