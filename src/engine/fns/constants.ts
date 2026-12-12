@@ -1,11 +1,9 @@
-// Functions that take no arguments or return constants: e, pi, emptyArray*, defaultProfiles, ....
-// Import values only from ../../types and ../values; import types from ../functions with `import type` (it imports this file).
+// Import values only from ../../types, ../values and ../text; import types from ../functions with `import type` (it imports this file).
 import { CHError } from '../../errors'
 import { bare, type CHType, inner, makeNullable, T, tupleElements } from '../../types'
 import type { Arg, ScalarDef } from '../functions'
 import { valueText } from '../text'
 
-/** A function that takes no arguments and always returns `value`. */
 const nullary = (type: string, value: unknown): ScalarDef => {
   const t = T(type)
   return {
@@ -60,7 +58,6 @@ const sizeFn = (block: boolean): ScalarDef => ({
 })
 
 /** Rows are padded with NULL up to the longest array, so every tuple element is Nullable. */
-// Added in 25.8. Rows are padded with NULL up to the longest array, so every tuple element is Nullable.
 const arrayZipUnaligned: ScalarDef = {
   ret: (a) =>
     a.length

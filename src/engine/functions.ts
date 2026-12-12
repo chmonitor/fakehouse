@@ -232,7 +232,6 @@ function arith(op: string): ScalarDef {
   }
 }
 
-/** Integer overflow wraps like ClickHouse for sizes up to 32 bits. */
 /** A BigInt result back to a number when it fits exactly. */
 const narrow = (n: bigint): number | bigint => (n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n)
 
@@ -1217,7 +1216,6 @@ FUNCTIONS.database = FUNCTIONS.currentDatabase as ScalarDef
 FUNCTIONS.uptime = FUNCTIONS.uptime as ScalarDef
 FUNCTIONS.notILike = FUNCTIONS.notILike as ScalarDef
 
-/** Case-insensitive names ClickHouse accepts in any case. */
 /** Functions the server resolves in any letter case (it lists them in lower case). */
 export const CASE_INSENSITIVE = new Set([
   'round',

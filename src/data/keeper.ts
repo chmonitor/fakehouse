@@ -37,8 +37,6 @@ function logIndex(now: number): number {
 /** zxid: epoch 7 in the high 32 bits, the log position below. */
 const zxid = (now: number) => 7 * 2 ** 32 + logIndex(now)
 
-// ------------------------------------------------------------ znode tree
-
 interface Znode {
   path: string
   name: string
@@ -138,8 +136,6 @@ export function zookeeper(ctx: FixtureCtx): Row[] {
     }
   })
 }
-
-// ------------------------------------------------------------ quorum views
 
 /** system.zookeeper_info (26.1+): one row per Keeper node, as the four-letter-word commands report it. */
 export function zookeeperInfo(ctx: FixtureCtx): Row[] {

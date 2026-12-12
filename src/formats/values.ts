@@ -46,7 +46,6 @@ export interface JsonOpts {
 
 const isComposite = (t: CHType) => /^(Array|Tuple|Map)$/.test(bare(t).base)
 
-/** A value in JSON formats. */
 export function jsonValue(v: unknown, t: CHType, o: JsonOpts): string {
   if (v === null || v === undefined) return 'null'
   const b = bare(t)

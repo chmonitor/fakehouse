@@ -1,5 +1,3 @@
-/** Entry point: run one SQL statement against the simulated cluster. */
-
 import { CLUSTER_NAME, CLUSTER_NAMES, type ClusterConfig, clusterInstances } from '../cluster'
 import { type FixtureCtx, type InstanceInfo, systemTable, userTable } from '../data/fixtures'
 import { DATABASES, USER_TABLES } from '../data/model'

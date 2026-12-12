@@ -1,5 +1,3 @@
-/** Recursive-descent parser for ClickHouse SELECT queries. */
-
 import { CHError } from '../errors'
 import type { ArrayJoin, Expr, FrameBound, Join, OrderItem, Query, Select, Statement, TableRef, WindowSpec } from './ast'
 import { syntaxError, type Token, tokenize } from './lexer'
@@ -257,7 +255,6 @@ export class Parser {
     return s
   }
 
-  /** SETTINGS right after a SELECT belongs to the select; the statement handles it otherwise. */
   private isTopLevelEnd(): boolean {
     return false
   }
@@ -426,8 +423,6 @@ export class Parser {
     this.expectOp(')')
     return w
   }
-
-  // ---- expressions, lowest precedence first ----
 
   expr(): Expr {
     return this.lambda()

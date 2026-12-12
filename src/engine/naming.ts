@@ -13,7 +13,6 @@ function lit(v: unknown, raw?: string): string {
   return typeof v === 'number' ? floatText(v) : String(v)
 }
 
-/** A nested `expr AS x` is written as x. */
 let aliasNames = true
 
 /** The analyzer names a nested alias by its name; the old planner inlines the expression. */

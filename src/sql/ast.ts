@@ -1,5 +1,3 @@
-/** AST for the SELECT subset of ClickHouse SQL. */
-
 export type Expr =
   | { k: 'lit'; v: unknown; raw?: string; alias?: string }
   | { k: 'id'; parts: string[]; alias?: string }

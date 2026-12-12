@@ -1,4 +1,3 @@
-// Math, bit and number functions: trigonometry, logarithms, erf/tgamma, bit operations and masks, roundBankers, min2/max2, ...
 // Import values only from ../../types, ../values and ../text; import types from ../functions with `import type` (it imports this file).
 import { CHError } from '../../errors'
 import {

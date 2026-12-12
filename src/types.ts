@@ -30,7 +30,6 @@ export function parseType(text: string): CHType {
     while (i < s.length && /\s/.test(s[i] as string)) i++
   }
   const literal = (): string => {
-    // A raw argument up to the next top-level comma or closing paren.
     const start = i
     let depth = 0
     let q: string | null = null
@@ -202,12 +201,10 @@ export function decimalScale(t: CHType): number {
   return Number((b.args[0] as { lit: string })?.lit ?? 0)
 }
 
-/** DateTime64 precision. */
 export function dt64Precision(t: CHType): number {
   return Number((bare(t).args[0] as { lit: string } | undefined)?.lit ?? 3)
 }
 
-/** Timezone of a DateTime / DateTime64 type, if it names one. */
 export function typeTimezone(t: CHType): string | undefined {
   const b = bare(t)
   const a = b.base === 'DateTime' ? b.args[0] : b.base === 'DateTime64' ? b.args[1] : undefined
@@ -325,13 +322,11 @@ export function removeLowCardinality(t: CHType): CHType {
   }
 }
 
-/** Types a LowCardinality column can wrap. */
 export function canBeInsideLowCardinality(t: CHType): boolean {
   const b = t.base === 'Nullable' ? inner(t) : t
   return b.base in INT_BITS || /^(Float32|Float64|String|FixedString|Date|Date32|DateTime|UUID|IPv4|IPv6)$/.test(b.base)
 }
 
-/** Enum8('a' = 1, ...) → name → value. */
 export function enumValues(t: CHType): Map<string, number> {
   const out = new Map<string, number>()
   for (const a of bare(t).args) {

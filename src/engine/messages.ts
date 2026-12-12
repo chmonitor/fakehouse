@@ -2,7 +2,7 @@
  * Error texts that differ between ClickHouse versions, as recorded in
  * corpus/oracle/*.json (errorSamples). Three dialects:
  *   legacy   < 24.3 (old analyzer)
- *   quoted   24.3 – 25.x: 'name' quoting until 25.1, then backticks; " in scope"
+ *   quoted   24.3 – 25.x: 'name' quoting before 25.0, then backticks; " in scope"
  *   current  26.x+: backticks; ". In scope"
  */
 

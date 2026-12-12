@@ -74,8 +74,6 @@ export function render(format: string, o: Output, p: FormatProfile): Rendered {
   }
 }
 
-// ---------------------------------------------------------------- JSON family
-
 const metaBlock = (cols: Col[]) =>
   `\t"meta":\n\t[\n${cols.map((c) => `\t\t{\n\t\t\t"name": ${jsonString(c.name)},\n\t\t\t"type": ${jsonString(typeToString(c.type))}\n\t\t}`).join(',\n')}\n\t],\n\n`
 
@@ -148,8 +146,6 @@ Object.assign(FORMATS, {
   JSONCompactStringsEachRowWithNamesAndTypes: { write: (o, p) => compactEachRow(o, p, true, true, true), contentType: TEXT_CT },
   JSONColumns: { write: jsonColumns, contentType: (p: FormatProfile) => (p.quote64 ? TEXT_CT : JSON_CT) },
 } satisfies Record<string, FormatDef>)
-
-// ---------------------------------------------------------------- text formats
 
 /** Header names; 26.x names tuple elements `t.1`, `t.2` in CSV/TSV headers. */
 function headerCols(o: Output, p: FormatProfile, flatten: boolean): { name: string; type: CHType }[] {
@@ -260,8 +256,6 @@ Object.assign(FORMATS, {
   RowBinaryWithNamesAndTypes: { write: (o) => rowBinary(o, true, true), contentType: BINARY_CT, binary: true },
   Native: { write: native, contentType: BINARY_CT, binary: true },
 } satisfies Record<string, FormatDef>)
-
-// ---------------------------------------------------------------- Pretty family
 
 /** Terminal width: tabs advance to the next multiple of 8, the widest line counts. */
 export function displayWidth(s: string): number {
