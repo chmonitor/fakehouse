@@ -86,7 +86,9 @@ function nameOf(e: Expr, sub: (e: Expr) => string): string {
         .concat(e.else ? [sub(e.else)] : ['NULL'])
         .join(', ')})`
     case 'fn': {
-      const name = e.distinct ? (/^count$/i.test(e.name) ? 'countDistinct' : `${e.name}Distinct`) : e.name
+      let name = e.distinct ? (/^count$/i.test(e.name) ? 'countDistinct' : `${e.name}Distinct`) : e.name
+      // The old planner shows globalIn as in(), but keeps the name of the *IgnoreSet variants.
+      if (!aliasNames && /^global(In|NotIn|NullIn|NotNullIn)$/i.test(name)) name = name.slice(6, 7).toLowerCase() + name.slice(7)
       const params = e.params ? `(${e.params.map(sub).join(', ')})` : ''
       const args = e.args.map(sub).join(', ')
       // The analyzer names array()/tuple() like their literals; the old planner folds literal arguments only.

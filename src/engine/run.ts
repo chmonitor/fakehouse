@@ -247,7 +247,8 @@ function canonicalNames(node: unknown): void {
         .map(([k, d]) => [d, k])
     )
     const def = lookupFunction(f.name)
-    f.name = (def && canon.get(def)) ?? f.name
+    // toTimeZone and toTimezone are two registered names of one function; keep the one written.
+    if (def && !/^totimezone$/i.test(f.name)) f.name = canon.get(def) ?? f.name
   }
   for (const v of Object.values(node)) canonicalNames(v)
 }

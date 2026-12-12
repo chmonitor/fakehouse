@@ -941,6 +941,20 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     ret: fixed(S),
     run: (v, a) => hexText(v[0], (a[0] as Arg).type),
   },
+  ULIDStringToDateTime: {
+    args: [1, 2],
+    ret: (a) => {
+      if (a.length < 1 || a.length > 2) throw new CHError(42, `Number of arguments for function ULIDStringToDateTime doesn't match: passed ${a.length}`)
+      return typeof (a[1] as Arg | undefined)?.value === 'string' ? T(`DateTime64(3, '${(a[1] as Arg).value}')`) : T('DateTime64(3)')
+    },
+    run: (v) => {
+      const s = String(v[0]).toUpperCase()
+      const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+      let n = 0n
+      for (let i = 0; i < 10; i++) n = (n << 5n) | BigInt(Math.max(0, alphabet.indexOf(s[i] ?? '')))
+      return Number(n & ((1n << 48n) - 1n)) / 1000
+    },
+  },
   normalizeQuery: {
     ret: fixed(S),
     run: (v) =>

@@ -586,6 +586,39 @@ function simpleJson(json: string, field: string): string | undefined {
 }
 const simpleJsonDef = (kind: string, ret: CHType, conv: (raw: string | undefined) => unknown) =>
   def(`simpleJSONExtract${kind}`, 'ss', ret, (v) => conv(simpleJson(v[0] as string, v[1] as string)))
+const visitParamDef = (kind: string, ret: CHType, conv: (raw: string | undefined) => unknown) =>
+  def(`visitParamExtract${kind}`, 'ss', ret, (v) => conv(simpleJson(v[0] as string, v[1] as string)))
+
+/** The raw JSON value after a field, keeping its leading whitespace; scan past strings and nesting. */
+function rawJsonValue(json: string, field: string): string {
+  const m = new RegExp(`"${field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"\\s*:`).exec(json)
+  if (!m) return ''
+  const s = json.slice(m.index + m[0].length)
+  let i = 0
+  while (i < s.length && /\s/.test(s[i] as string)) i++
+  if (s[i] === '"') {
+    for (i++; i < s.length; ) {
+      if (s[i] === '\\') i += 2
+      else if (s[i++] === '"') break
+    }
+    return s.slice(0, i)
+  }
+  if (s[i] === '{' || s[i] === '[') {
+    let depth = 0
+    let quote: string | null = null
+    for (; i < s.length; i++) {
+      const c = s[i] as string
+      if (quote) {
+        if (c === '\\') i++
+        else if (c === quote) quote = null
+      } else if (c === '"') quote = c
+      else if (c === '{' || c === '[') depth++
+      else if ((c === '}' || c === ']') && --depth === 0) return s.slice(0, i + 1)
+    }
+    return s
+  }
+  return s.slice(0, i + (/^[^,}\]\s]*/.exec(s.slice(i))?.[0].length ?? 0))
+}
 const JSON_ENUM = T("Enum8('Null' = 0, 'String' = 34, 'Array' = 91, 'Bool' = 98, 'Double' = 100, 'Int64' = 105, 'UInt64' = 117, 'Object' = 123)")
 
 const ipv4 = (s: string) => /^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)$/.test(s)
@@ -784,6 +817,12 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   isValidJSON: def('isValidJSON', 's', U8, (v) => (jsonAt(v[0] as string, []) === undefined ? 0 : 1)),
   simpleJSONExtractString: simpleJsonDef('String', S, (r) => (r?.startsWith('"') ? (JSON.parse(r) as string) : '')),
   simpleJSONExtractRaw: simpleJsonDef('Raw', S, (r) => r ?? ''),
+  visitParamExtractRaw: def('visitParamExtractRaw', 'ss', S, (v) => rawJsonValue(v[0] as string, v[1] as string)),
+  visitParamExtractString: visitParamDef('String', S, (r) => (r?.startsWith('"') ? (JSON.parse(r) as string) : '')),
+  visitParamExtractFloat: visitParamDef('Float', F64, (r) => (r && /^-?\d/.test(r) ? Number.parseFloat(r) : 0)),
+  visitParamExtractInt: visitParamDef('Int', T('Int64'), (r) => (r && /^-?\d/.test(r) ? Math.trunc(Number.parseFloat(r)) : 0)),
+  visitParamExtractUInt: visitParamDef('UInt', U64, (r) => (r && /^\d/.test(r) ? Math.trunc(Number.parseFloat(r)) : 0)),
+  visitParamExtractBool: visitParamDef('Bool', U8, (r) => (r === 'true' ? 1 : 0)),
   simpleJSONExtractFloat: simpleJsonDef('Float', F64, (r) => (r && /^-?\d/.test(r) ? Number.parseFloat(r) : 0)),
   simpleJSONExtractInt: simpleJsonDef('Int', T('Int64'), (r) => (r && /^-?\d/.test(r) ? Math.trunc(Number.parseFloat(r)) : 0)),
   simpleJSONExtractUInt: simpleJsonDef('UInt', U64, (r) => (r && /^\d/.test(r) ? Math.trunc(Number.parseFloat(r)) : 0)),
@@ -843,6 +882,10 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
       return outer && locate(x, y, outer) && holes.every((h) => locate(x, y, h) !== 1) ? 1 : 0
     },
   },
+  pointInEllipses: def('pointInEllipses', 'nnnnnn', U8, (v) => {
+    const [x, y, x1, y1, rx, ry] = v.map(toNumber) as [number, number, number, number, number, number]
+    return ((x - x1) / rx) ** 2 + ((y - y1) / ry) ** 2 <= 1 ? 1 : 0
+  }),
   extractTextFromHTML: def('extractTextFromHTML', 's', S, (v) =>
     decodeHtml((v[0] as string).replace(/<(script|style)\b[\s\S]*?<\/\1\s*>|<!--[\s\S]*?-->|<[^>]*>/gi, ' '))
       .replace(/\s+/g, ' ')

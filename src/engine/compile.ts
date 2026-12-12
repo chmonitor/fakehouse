@@ -610,7 +610,27 @@ function compileHigherOrder(e: Expr & { k: 'fn' }, sc: Scope): Compiled | null {
   }
 }
 
-function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean): Compiled {
+/** The in() family: name → [negate, nullSafe]. The *IgnoreSet variants of notIn do not negate, as on the server. */
+const IN_FAMILY: Record<string, [boolean, boolean]> = {
+  in: [false, false],
+  globalin: [false, false],
+  notin: [true, false],
+  globalnotin: [true, false],
+  nullin: [false, true],
+  globalnullin: [false, true],
+  notnullin: [true, true],
+  globalnotnullin: [true, true],
+  inignoreset: [false, false],
+  globalinignoreset: [false, false],
+  notinignoreset: [false, false],
+  globalnotinignoreset: [false, false],
+  nullinignoreset: [false, true],
+  globalnullinignoreset: [false, true],
+  notnullinignoreset: [false, true],
+  globalnotnullinignoreset: [false, true],
+}
+
+function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe = false): Compiled {
   if (e.args.length !== 2) throw new CHError(42, `Number of arguments for function ${e.name} doesn't match: passed ${e.args.length}, should be 2`)
   const left = compile(e.args[0] as Expr, sc)
   const rhs = e.args[1] as Expr
@@ -636,10 +656,10 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean): Compiled 
   const leftTime = isDate(left.type) || isDateTime(left.type)
   const norm = (v: unknown) => (leftTime && typeof v === 'string' ? toNumber(v) : v)
   return {
-    type: U8,
+    type: nullSafe ? U8 : isNothing(bare(left.type)) ? T('Nullable(Nothing)') : hasNullable(left.type) ? makeNullable(U8) : U8,
     ev: (c) => {
       const v = left.ev(c)
-      if (v === null) return negate ? 1 : 0
+      if (v === null) return nullSafe ? (negate ? 1 : 0) : null
       const set = keys ?? new Set(((dynamic as Compiled).ev(c) as unknown[]).map(toKey))
       const hit = set.has(toKey(norm(v)))
       return hit !== negate ? 1 : 0
@@ -930,8 +950,8 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     return { type, ev: (c) => runAggregate(st.r, stateRows(a.ev(c)), st.params, st.args, type, env) }
   }
   if (name === 'and' || name === 'or') return compileLogical(e, sc, name)
-  if (name === 'in' || name === 'globalIn') return compileIn(e, sc, false)
-  if (name === 'notIn' || name === 'globalNotIn') return compileIn(e, sc, true)
+  const inKind = IN_FAMILY[name.toLowerCase()]
+  if (inKind) return compileIn(e, sc, inKind[0], inKind[1])
   if (name === 'exists' && e.args[0]?.k === 'subq') {
     const rel = sc.run(e.args[0].q, sc.ctes)
     return konst(U8, rel.rows.length ? 1 : 0)
