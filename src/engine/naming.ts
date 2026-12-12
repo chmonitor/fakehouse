@@ -9,8 +9,16 @@ function lit(v: unknown, raw?: string): string {
   if (typeof v === 'boolean') return v ? 'true' : 'false'
   if (typeof v === 'number' && Number.isNaN(v)) return 'nan'
   if (typeof v === 'number' && !Number.isFinite(v)) return v > 0 ? 'inf' : '-inf'
-  if (raw !== undefined && /^-?\d+$/.test(raw)) return raw
-  return typeof v === 'number' ? floatText(v) : String(v)
+  if (typeof v === 'number') {
+    // An integer literal keeps its text; a float one prints with a decimal point (0.0 is 0., 1e8 is 100000000.).
+    if (raw !== undefined && /^-?\d+$/.test(raw)) return raw
+    if (raw !== undefined && /[.eE]/.test(raw)) {
+      const t = floatText(v)
+      return /[.eE]/.test(t) ? t : `${t}.`
+    }
+    return floatText(v)
+  }
+  return String(v)
 }
 
 let aliasNames = true
@@ -31,6 +39,12 @@ export function exprNameInlined(e: Expr, aliases: Map<string, Expr>): string {
   const seen = new Set<string>()
   const shadow = new Set<string>()
   const go = (x: Expr): string => {
+    // A constant condition is folded before the column is named.
+    if (x.k === 'fn' && /^if$/i.test(x.name) && x.args.length === 3 && x.args[0]?.k === 'lit') {
+      const c = x.args[0].v
+      const chosen = c && c !== 0 && c !== '' ? x.args[1] : x.args[2]
+      if (chosen) return go(chosen)
+    }
     if (x.k === 'lambda') {
       const saved = x.params.map((p) => [p, shadow.has(p)] as const)
       for (const p of x.params) shadow.add(p)
@@ -91,7 +105,8 @@ function nameOf(e: Expr, sub: (e: Expr) => string): string {
       if (!aliasNames && /^global(In|NotIn|NullIn|NotNullIn)$/i.test(name)) name = name.slice(6, 7).toLowerCase() + name.slice(7)
       const params = e.params ? `(${e.params.map(sub).join(', ')})` : ''
       const args = e.args.map(sub).join(', ')
-      // The analyzer names array()/tuple() like their literals; the old planner folds literal arguments only.
+      if (!aliasNames && /^ln$/i.test(name)) name = 'log'
+      // array()/tuple() like their literals; the old planner folds literal arguments only.
       const lit = (x: Expr): boolean => x.k === 'lit' || ((x.k === 'array' || x.k === 'tuple') && x.items.every(lit))
       if (!params && /^array$/i.test(name) && (aliasNames || e.args.every(lit))) return `[${args}]`
       if (!params && /^tuple$/i.test(name) && (aliasNames || (e.args.length !== 1 && e.args.every(lit)))) return `(${args})`

@@ -158,7 +158,7 @@ export const CONVERT_FUNCTIONS: Record<string, ScalarDef> = {
       const t = bare((a[0] as Arg).type)
       let bytes: number[]
       if (typeof x === 'string' && t.base === 'IPv4') bytes = x.split('.').map(Number)
-      else if (typeof x === 'string' && t.base !== 'UUID' && t.base !== 'IPv6') bytes = [...new TextEncoder().encode(x)]
+      else if (typeof x === 'string' && t.base !== 'UUID' && t.base !== 'IPv6') bytes = [...fixedBytes(x, t)]
       else if (typeof x === 'string') bytes = [...x.replace(/-/g, '').matchAll(/../g)].map((m) => Number.parseInt(m[0], 16))
       else {
         const dec = t.base.startsWith('Decimal')
@@ -211,6 +211,13 @@ CONVERT_FUNCTIONS.unbin = {
     return bytesText([...padded.matchAll(/.{8}/g)].map((m) => Number.parseInt(m[0], 2)))
   },
 }
+/** UTF-8 bytes of a string value, NUL-padded to its FixedString width. */
+function fixedBytes(x: string, t: CHType): Uint8Array {
+  const o = new TextEncoder().encode(x)
+  if (t.base !== 'FixedString') return o
+  const n = Number((t.args[0] as { lit: string }).lit)
+  return n === o.length ? o : Uint8Array.from({ length: n }, (_, i) => o[i] ?? 0)
+}
 CONVERT_FUNCTIONS.bitSlice = {
   ret: (a) => {
     need(a, 2)
@@ -218,8 +225,8 @@ CONVERT_FUNCTIONS.bitSlice = {
     if (!/String$/.test(bare((a[0] as Arg).type).base)) throw bad('bitSlice', (a[0] as Arg).type)
     return S
   },
-  run: (v) => {
-    const bits = [...new TextEncoder().encode(String(v[0]))].map((b) => b.toString(2).padStart(8, '0')).join('')
+  run: (v, a) => {
+    const bits = [...fixedBytes(String(v[0]), bare((a[0] as Arg).type))].map((b) => b.toString(2).padStart(8, '0')).join('')
     const off = Number(v[1])
     const from = off > 0 ? off - 1 : bits.length + off
     const to = v.length > 2 ? (Number(v[2]) >= 0 ? from + Number(v[2]) : bits.length + Number(v[2])) : bits.length

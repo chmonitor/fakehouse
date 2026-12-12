@@ -255,7 +255,23 @@ export const AGGREGATES: Record<string, AggDef> = {
   max: minmax(1),
   any: { ret: (args) => args[0] as CHType, run: (rows, _p, args) => (rows.length ? rows[0]?.[0] : defaultOf(args[0] as CHType)) },
   anyLast: { ret: (args) => args[0] as CHType, run: (rows, _p, args) => (rows.length ? rows[rows.length - 1]?.[0] : defaultOf(args[0] as CHType)) },
-  anyHeavy: { ret: (args) => args[0] as CHType, run: (rows, _p, args) => (rows.length ? rows[0]?.[0] : defaultOf(args[0] as CHType)) },
+  anyHeavy: {
+    ret: (args) => args[0] as CHType,
+    run: (rows, _p, args) => {
+      if (!rows.length) return defaultOf(args[0] as CHType)
+      const counts = new Map<unknown, [unknown, number]>()
+      for (const r of rows) {
+        const v = r[0]
+        const k = typeof v === 'object' && v !== null ? JSON.stringify(v) : v
+        const hit = counts.get(k)
+        if (hit) hit[1]++
+        else counts.set(k, [v, 1])
+      }
+      let best: [unknown, number] | undefined
+      for (const c of counts.values()) if (!best || c[1] > best[1]) best = c
+      return best?.[0]
+    },
+  },
   argMax: {
     a: 'xx',
     ret: (args) => args[0] as CHType,
