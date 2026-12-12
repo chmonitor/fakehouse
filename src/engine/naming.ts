@@ -23,6 +23,42 @@ export const setAliasNames = (on: boolean): void => {
 const sub = (e: Expr): string => (aliasNames ? e.alias : undefined) ?? exprName(e)
 
 export function exprName(e: Expr): string {
+  return nameOf(e, sub)
+}
+
+/** The old planner names a column by the expression with its aliases inlined. */
+export function exprNameInlined(e: Expr, aliases: Map<string, Expr>): string {
+  const seen = new Set<string>()
+  const shadow = new Set<string>()
+  const go = (x: Expr): string => {
+    if (x.k === 'lambda') {
+      const saved = x.params.map((p) => [p, shadow.has(p)] as const)
+      for (const p of x.params) shadow.add(p)
+      try {
+        return nameOf(x, go)
+      } finally {
+        for (const [p, had] of saved) if (!had) shadow.delete(p)
+      }
+    }
+    if (x.k === 'id' && x.parts.length === 1) {
+      const name = x.parts[0] as string
+      const a = aliases.get(name)
+      // A subquery alias keeps its name: the old planner names it after the alias.
+      if (a && a.k !== 'subq' && !seen.has(name) && !shadow.has(name)) {
+        seen.add(name)
+        try {
+          return go(a)
+        } finally {
+          seen.delete(name)
+        }
+      }
+    }
+    return nameOf(x, go)
+  }
+  return nameOf(e, go)
+}
+
+function nameOf(e: Expr, sub: (e: Expr) => string): string {
   switch (e.k) {
     case 'lit':
       return lit(e.v, e.raw)

@@ -35,7 +35,7 @@ import {
   type TaggedRow,
   type WindowSlot,
 } from './compile'
-import { exprName } from './naming'
+import { exprName, exprNameInlined } from './naming'
 import { compareValues, DAY, rowKey, toNumber, truthy } from './values'
 
 const ONE: Relation = { cols: [{ name: 'dummy', type: T('UInt8'), quals: ['one', 'system.one'] }], rows: [[0]] }
@@ -522,7 +522,7 @@ function arrayJoin(rel: Relation, items: Expr[], left: boolean, s: Session, alia
     const e = items[i] as Expr
     const t = bare(c.type)
     const elType = isArray(t) ? inner(t) : isMap(t) ? ({ base: 'Tuple', args: [inner(t, 0), inner(t, 1)] } as CHType) : c.type
-    const name = e.alias ?? (e.k === 'id' ? e.parts.join('.') : exprName(e))
+    const name = e.alias ?? (e.k === 'id' ? e.parts.join('.') : s.analyzer ? exprName(e) : exprNameInlined(e, aliases))
     const existing = e.alias ? -1 : cols.findIndex((x) => x.name === name)
     if (existing >= 0) {
       cols[existing] = { ...(cols[existing] as Col), type: elType }
@@ -703,6 +703,9 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   const s = withAliasesOf(sel, outerSession)
   const aliases = new Map<string, Expr>()
   collectAliases([...sel.with, ...sel.columns, sel.where, sel.prewhere, sel.having, ...(Array.isArray(sel.groupBy) ? sel.groupBy : [])], aliases)
+  // The old planner inlines SELECT-list aliases in column names, but not WITH aliases.
+  const selectAliases = new Map<string, Expr>()
+  collectAliases(sel.columns, selectAliases)
 
   let rel = sel.from ? resolveTable(sel.from, s, ctes, limitHint(sel)) : ONE
   for (const j of sel.joins) {
@@ -797,7 +800,7 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
       const clash = s.analyzer && own > rel.cols.findIndex((c) => c.name === field)
       if (!clash && rel.cols.some((c) => c.quals.includes(qual))) return field
     }
-    return exprName(e)
+    return s.analyzer ? exprName(e) : exprNameInlined(e, selectAliases)
   }
   const outputs = selectItems.map((e) => ({ name: outputName(e), c: compile(e, final) }))
   if (sel.groupMod && Array.isArray(groupExprs))
