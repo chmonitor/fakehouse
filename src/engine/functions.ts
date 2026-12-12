@@ -974,8 +974,31 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       return v.length % 2 === 0 ? v[v.length - 1] : null
     },
   },
+  MACNumToString: {
+    args: [1, 1],
+    ret: fixed(S),
+    run: (v) => {
+      let n = BigInt(v[0] as number) & 0xffffffffffffn
+      const bytes: number[] = []
+      for (let i = 0; i < 6; i++, n >>= 8n) bytes.unshift(Number(n & 255n))
+      return bytes.map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join(':')
+    },
+  },
   normalizeQuery: {
     ret: fixed(S),
+    run: (v) =>
+      str(v[0])
+        .replace(/'(?:[^'\\]|\\.)*'/g, '?')
+        .replace(/\b\d+(\.\d+)?\b/g, '?')
+        .replace(/\(\s*\?(\s*,\s*\?)+\s*\)/g, '(?..)')
+        .replace(/\s+/g, ' ')
+        .trim(),
+  },
+  normalizeQueryKeepNames: {
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function normalizeQueryKeepNames doesn't match: passed 0")
+      return S
+    },
     run: (v) =>
       str(v[0])
         .replace(/'(?:[^'\\]|\\.)*'/g, '?')
