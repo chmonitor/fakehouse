@@ -956,6 +956,24 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       return Number(n & ((1n << 48n) - 1n)) / 1000
     },
   },
+  caseWithExpression: {
+    nulls: 'skip',
+    ret: (a) => {
+      if (!a.length) throw new CHError(35, "Number of arguments for function caseWithExpression doesn't match: passed 0")
+      if (a.length === 1) return (a[0] as Arg).type
+      const results: CHType[] = []
+      for (let i = 2; i < a.length; i += 2) results.push((a[i] as Arg).type)
+      if (a.length % 2 === 0) results.push((a[a.length - 1] as Arg).type)
+      const out = supertype(results)
+      if (!out) throw new CHError(386, 'There is no supertype for types of caseWithExpression results')
+      return a.length % 2 === 0 ? out : makeNullable(out)
+    },
+    run: (v) => {
+      if (v.length === 1) return v[0]
+      for (let i = 1; i + 1 < v.length; i += 2) if (compareValues(v[0], v[i]) === 0) return v[i + 1]
+      return v.length % 2 === 0 ? v[v.length - 1] : null
+    },
+  },
   normalizeQuery: {
     ret: fixed(S),
     run: (v) =>

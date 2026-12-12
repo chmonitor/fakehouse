@@ -422,6 +422,11 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     value: a.konst ? evalConst(a) : undefined,
   }))
   if (!skip && onlyNull) return konst(T('Nullable(Nothing)'), null)
+  if (args.length && def.args && (args.length < def.args[0] || args.length > def.args[1]))
+    throw new CHError(
+      42,
+      `Number of arguments for function ${name} doesn't match: passed ${args.length}, should be ${def.args[0] === def.args[1] ? def.args[0] : `${def.args[0]} to ${def.args[1]}`}`
+    )
   let ret = guarded(name, args.length, () => def.ret(plain, sc.s.env))
   const tz = typeTimezone(ret)
   if (tz && !validZone(tz)) throw new CHError(36, `Invalid time zone: ${tz}`)
