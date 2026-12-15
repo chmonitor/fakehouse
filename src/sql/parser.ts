@@ -1,4 +1,5 @@
 import { CHError } from '../errors'
+import { type ClickHouseVersion, compareVersions, parseVersion } from '../versions'
 import type { ArrayJoin, Expr, FrameBound, Join, OrderItem, Query, Select, Statement, TableRef, WindowSpec } from './ast'
 import { syntaxError, type Token, tokenize } from './lexer'
 
@@ -42,7 +43,10 @@ const COMPARISON: Record<string, string> = {
 export class Parser {
   private t: Token[]
   private i = 0
-  constructor(private readonly sql: string) {
+  constructor(
+    private readonly sql: string,
+    private readonly version?: ClickHouseVersion
+  ) {
     this.t = tokenize(sql)
   }
 
@@ -361,7 +365,10 @@ export class Parser {
       const start = this.i
       if (this.acceptKw('LEFT', 'ARRAY', 'JOIN') || this.acceptKw('ARRAY', 'JOIN')) {
         const left = this.isKw('LEFT', this.t[start])
+        if (this.cur.kind === 'eof' && !(this.version && compareVersions(this.version, parseVersion('26')) >= 0))
+          throw new CHError(42, "Number of arguments for function arrayJoin doesn't match: passed 0")
         const items = this.exprList()
+        if (!items.length) throw new CHError(42, "Number of arguments for function arrayJoin doesn't match: passed 0")
         const aj: ArrayJoin = { left, items }
         s.joins.push({ arrayJoin: aj })
         continue
@@ -887,8 +894,8 @@ export class Parser {
   }
 }
 
-export function parse(sql: string): Statement {
-  return new Parser(sql).statement()
+export function parse(sql: string, version?: ClickHouseVersion): Statement {
+  return new Parser(sql, version).statement()
 }
 
 export type { Query, Select }
