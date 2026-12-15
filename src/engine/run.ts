@@ -246,8 +246,12 @@ function parseFor(sql: string, v: ClickHouseVersion): Statement {
 }
 
 let canon: Map<ScalarDef, string> | undefined
-/** The old planner names a call by the function's own name, not the alias or letter case it was written with (date_trunc is dateTrunc). */
-function canonicalNames(node: unknown): void {
+/**
+ * The old planner names a call by the function's own name, not the alias or letter case it was
+ * written with (date_trunc is dateTrunc). The analyzer keeps the written spelling, except for the
+ * SQL-standard SUBSTRING family, which the parser always names `substring`.
+ */
+function canonicalNames(node: unknown, oldPlanner: boolean): void {
   if (!node || typeof node !== 'object') return
   const f = node as Expr
   if (f.k === 'fn') {
@@ -258,9 +262,12 @@ function canonicalNames(node: unknown): void {
     )
     const def = lookupFunction(f.name)
     // toTimeZone and toTimezone are two registered names of one function; keep the one written.
-    if (def && !/^totimezone$/i.test(f.name)) f.name = canon.get(def) ?? f.name
+    if (def && !/^totimezone$/i.test(f.name)) {
+      if (oldPlanner) f.name = canon.get(def) ?? f.name
+      else if (/^substring$/i.test(f.name)) f.name = 'substring'
+    }
   }
-  for (const v of Object.values(node)) canonicalNames(v)
+  for (const v of Object.values(node)) canonicalNames(v, oldPlanner)
 }
 
 export function runSql(sql: string, opts: RunOptions): RunResult {
@@ -276,7 +283,7 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
   const analyzer = analyzerOn(version, merged)
   setAliasNames(analyzer)
   setDateTime64Clamped(compareVersions(version, parseVersion('26')) < 0)
-  if (!analyzer) canonicalNames(statement.query)
+  canonicalNames(statement.query, !analyzer)
   const session: Session = {
     env: {
       tz: merged.session_timezone || 'UTC',

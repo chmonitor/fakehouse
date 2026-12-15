@@ -1421,7 +1421,9 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     const bytes = new TextEncoder().encode(s)
     let off = toNumber(v[1])
     const len = v[2] === undefined ? undefined : toNumber(v[2])
-    off = off > 0 ? off - 1 : off < 0 ? bytes.length + off : 0
+    // An offset of 0 selects nothing, whatever the length.
+    if (off === 0) return ''
+    off = off > 0 ? off - 1 : bytes.length + off
     const end = len === undefined ? bytes.length : len >= 0 ? off + len : bytes.length + len
     return new TextDecoder().decode(bytes.slice(Math.max(off, 0), Math.max(end, 0)))
   }),

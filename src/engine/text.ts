@@ -102,6 +102,56 @@ export const INVALID_BYTES = /[\uDC80-\uDCFF]+/g
 /** A string as the server renders it: runs of invalid bytes become one U+FFFD each. */
 export const validText = (s: string) => s.replace(INVALID_BYTES, String.fromCharCode(0xfffd))
 
+/**
+ * Bytes of a string: UTF-8, with lone low surrogates U+DC80-U+DCFF written back as the raw
+ * byte they stand for, so a string that came from bytes round-trips unchanged.
+ */
+export function stringBytes(s: string): Uint8Array {
+  const enc = new TextEncoder()
+  const out: number[] = []
+  for (const ch of s) {
+    const c = ch.codePointAt(0) as number
+    if (c >= 0xdc80 && c <= 0xdcff) out.push(c - 0xdc00)
+    else out.push(...enc.encode(ch))
+  }
+  return Uint8Array.from(out)
+}
+
+/** The inverse of stringBytes: bytes as text, invalid UTF-8 bytes kept as lone low surrogates. */
+export function bytesString(bytes: Uint8Array): string {
+  let text = ''
+  for (let i = 0; i < bytes.length; ) {
+    const b = bytes[i] as number
+    if (b < 0x80) {
+      text += String.fromCharCode(b)
+      i++
+      continue
+    }
+    const extra = b >= 0xc2 && b <= 0xdf ? 1 : b >= 0xe0 && b <= 0xef ? 2 : b >= 0xf0 && b <= 0xf4 ? 3 : -1
+    if (extra > 0 && i + extra < bytes.length) {
+      let cp = b & (0xff >> (extra + 2))
+      let ok = true
+      for (let j = 1; j <= extra; j++) {
+        const c = bytes[i + j] as number
+        if (c < 0x80 || c > 0xbf) {
+          ok = false
+          break
+        }
+        cp = (cp << 6) | (c & 0x3f)
+      }
+      const min = extra === 1 ? 0x80 : extra === 2 ? 0x800 : 0x10000
+      if (ok && cp >= min && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
+        text += String.fromCodePoint(cp)
+        i += extra + 1
+        continue
+      }
+    }
+    text += String.fromCharCode(0xdc00 + b)
+    i++
+  }
+  return text
+}
+
 /** Bytes in a string, counting each surrogate-escaped raw byte as one. */
 export function byteLength(s: string): number {
   let n = 0

@@ -25,7 +25,7 @@ import {
   typeToString,
 } from '../../types'
 import type { Arg, Env, ScalarDef } from '../functions'
-import { byteLength, valueText } from '../text'
+import { byteLength, bytesString, stringBytes, valueText } from '../text'
 import { DAY, parseDate, parseDateTime, scaleRound, toNumber, tzOffset } from '../values'
 import { enc, narrow, S } from './util'
 
@@ -232,7 +232,7 @@ CONVERT_FUNCTIONS.unbin = {
 }
 /** UTF-8 bytes of a string value, NUL-padded to its FixedString width. */
 function fixedBytes(x: string, t: CHType): Uint8Array {
-  const o = new TextEncoder().encode(x)
+  const o = stringBytes(x)
   if (t.base !== 'FixedString') return o
   const n = Number((t.args[0] as { lit: string }).lit)
   return n === o.length ? o : Uint8Array.from({ length: n }, (_, i) => o[i] ?? 0)
@@ -250,7 +250,7 @@ CONVERT_FUNCTIONS.bitSlice = {
     const from = off > 0 ? off - 1 : bits.length + off
     const to = v.length > 2 ? (Number(v[2]) >= 0 ? from + Number(v[2]) : bits.length + Number(v[2])) : bits.length
     const part = bits.slice(Math.max(from, 0), Math.max(to, 0))
-    return bytesText([...part.padEnd(Math.ceil(part.length / 8) * 8, '0').matchAll(/.{8}/g)].map((m) => Number.parseInt(m[0], 2)))
+    return bytesString(Uint8Array.from([...part.padEnd(Math.ceil(part.length / 8) * 8, '0').matchAll(/.{8}/g)].map((m) => Number.parseInt(m[0], 2))))
   },
 }
 CONVERT_FUNCTIONS.toDecimalString = {
