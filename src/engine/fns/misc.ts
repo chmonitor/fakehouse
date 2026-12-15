@@ -6,11 +6,14 @@ import {
   type CHType,
   dt64Precision,
   enumValues,
+  hasNullable,
   INT_BITS,
   inner,
   intType,
   isArray,
   isDate,
+  isDecimal,
+  isFloat,
   isInt,
   isNothing,
   isNumber,
@@ -18,6 +21,7 @@ import {
   isTimeLike,
   isTuple,
   isUnsigned,
+  makeNullable,
   stripLC,
   T,
   tupleElements,
@@ -35,6 +39,7 @@ const KINDS: Record<string, (t: CHType) => boolean> = {
   s: isStringType,
   n: isNumber,
   a: isArray,
+  v: (t) => isArray(t) || isTuple(t),
   t: isTimeLike,
   T: (t) => isTimeLike(t) || isStringType(t),
 }
@@ -658,31 +663,111 @@ function jump(key: bigint, n: number): number {
   return b
 }
 
-/** Vector arguments are arrays of numbers (tuples are not supported); a norm and a distance exist for each of the norms above. */
-function vecDef(name: string, arrays: number, ret: CHType, run: (v: number[][], p: number) => unknown, extra: boolean): ScalarDef {
-  return def(name, 'a'.repeat(arrays) + (extra ? 'n' : ''), ret, (v) => {
-    const x = v.slice(0, arrays).map(vecOf)
-    if (arrays === 2 && x[0]!.length !== x[1]!.length)
-      throw new CHError(190, `Arguments of function ${name} have different array sizes: ${x[0]!.length} and ${x[1]!.length}`)
-    return run(x, toNumber(v[arrays]))
-  })
+/** Vector arguments are arrays or tuples of numbers; a norm and a distance exist for each of the norms above. */
+const vecEls = (t: CHType): CHType[] => {
+  const b = bare(t)
+  if (b.base === 'Tuple') return tupleElements(b).map((e) => e.type)
+  if (b.base === 'Array') return [inner(b)]
+  return []
 }
-const NORM_FUNCTIONS: Record<string, ScalarDef> = {
-  cosineDistance: vecDef(
-    'cosineDistance',
-    2,
-    F64,
-    ([x, y]) => 1 - (x as number[]).reduce((s, e, i) => s + e * (y as number[])[i]!, 0) / (NORMS.L2!(x as number[], 0) * NORMS.L2!(y as number[], 0)),
-    false
-  ),
+const vecBits = (t: CHType) => {
+  const b = bare(t)
+  if (b.base === 'Bool') return 8
+  if (isFloat(b)) return b.base === 'Float32' ? 32 : 64
+  return INT_BITS[b.base] ?? 64
 }
+const vecAbsT = (t: CHType) => {
+  const b = bare(t)
+  return b.base === 'Bool' ? T('UInt8') : isInt(b) ? intType(false, vecBits(b)) : b
+}
+const vecSqrT = (t: CHType) => {
+  const b = bare(t)
+  if (isFloat(b)) return F64
+  return isInt(b) ? intType(!isUnsigned(b), Math.min(vecBits(b) * 2, Math.max(vecBits(b), 64))) : b
+}
+const vecPlusT = (x: CHType, y: CHType) => {
+  if (isFloat(x) || isFloat(y)) return F64
+  const sx = !isUnsigned(x) && bare(x).base !== 'Bool'
+  const sy = !isUnsigned(y) && bare(y).base !== 'Bool'
+  const n = Math.max(vecBits(x), vecBits(y))
+  return intType(sx || sy, n >= 64 ? 64 : n * 2)
+}
+const vecMinusT = (x: CHType, y: CHType) => {
+  if (isFloat(x) || isFloat(y)) return F64
+  const n = Math.max(vecBits(x), vecBits(y))
+  return intType(true, n >= 64 ? 64 : n * 2)
+}
+const foldVecT = (els: CHType[], f: (e: CHType) => CHType, g: (x: CHType, y: CHType) => CHType): CHType => {
+  const first = els[0]
+  return first ? els.slice(1).reduce((acc, e) => g(acc, f(e)), f(first)) : T('UInt8')
+}
+const vecNothing = (els: CHType[]) => els.some((e) => bare(e).base === 'Nothing')
+const vecNullable = (els: CHType[]) => els.some((e) => hasNullable(e) || bare(e).base === 'Nothing')
+
+function vecDef(name: string, arrays: number, run: (v: number[][], p: number) => unknown, extra: boolean): ScalarDef {
+  const normalize = /Normalize$/.test(name)
+  const wholeNull = name === 'cosineDistance'
+  return def(
+    name,
+    'v'.repeat(arrays) + (extra ? 'n' : ''),
+    (a) => {
+      const vecs = a.slice(0, arrays)
+      const els = vecs.map((x) => vecEls(x.type))
+      const flat = els.flat()
+      if (extra && a[arrays]) {
+        const p = a[arrays] as Arg
+        if (!p.konst) throw new CHError(44, `Illegal column ${typeToString(p.type)} of argument #${arrays + 1} of function ${name}`)
+        if (isDecimal(p.type)) throw new CHError(43, `Illegal type ${typeToString(p.type)} of argument #${arrays + 1} of function ${name}`)
+        const pv = Number(p.value)
+        if (!Number.isFinite(pv) || pv < 1) throw new CHError(69, `Argument \`p\` of function ${name} must be at least 1 and finite`)
+      }
+      if (vecs.some((x) => isTuple(x.type))) {
+        if (arrays === 2 && els[0]!.length !== els[1]!.length)
+          throw new CHError(43, `Illegal type ${typeToString(vecs[1]!.type)} of argument #2 of function ${name}`)
+        const base = /Distance$/.test(name)
+          ? name.startsWith('L2Squared')
+            ? foldVecT(
+                els[0]!.map((x, i) => vecMinusT(x, els[1]![i] as CHType)),
+                vecSqrT,
+                vecPlusT
+              )
+            : name.startsWith('L1')
+              ? foldVecT(
+                  els[0]!.map((x, i) => vecMinusT(x, els[1]![i] as CHType)),
+                  vecAbsT,
+                  vecPlusT
+                )
+              : F64
+          : name.startsWith('L1')
+            ? foldVecT(els[0]!, vecAbsT, vecPlusT)
+            : name.startsWith('L2Squared')
+              ? foldVecT(els[0]!, vecSqrT, vecPlusT)
+              : F64
+        if (normalize) return { base: 'Tuple', args: els[0]!.map(() => (vecNothing(flat) ? T('Nullable(Nothing)') : F64)) }
+        if (wholeNull) return vecNothing(flat) ? T('Nullable(Nothing)') : vecNullable(flat) ? makeNullable(base) : base
+        return vecNothing(flat) ? T('Nullable(Nothing)') : vecNullable(flat) ? makeNullable(base) : base
+      }
+      return normalize ? AF : F64
+    },
+    (v, a) => {
+      const x = v.slice(0, arrays).map(vecOf)
+      if (a.slice(0, arrays).some((arg) => isTuple(arg.type))) {
+        const hasNull = v.slice(0, arrays).some((arg) => (arg as unknown[]).some((e) => e === null || e === undefined))
+        if (hasNull) return normalize ? (v[0] as unknown[]).map(() => null) : null
+      }
+      if (arrays === 2 && x[0]!.length !== x[1]!.length)
+        throw new CHError(190, `Arguments of function ${name} have different array sizes: ${x[0]!.length} and ${x[1]!.length}`)
+      return run(x, toNumber(v[arrays]))
+    }
+  )
+}
+const NORM_FUNCTIONS: Record<string, ScalarDef> = {}
 for (const [n, f] of Object.entries(NORMS)) {
   const p = n === 'Lp'
-  NORM_FUNCTIONS[`${n}Norm`] = vecDef(`${n}Norm`, 1, F64, ([x], q) => f(x as number[], q), p)
+  NORM_FUNCTIONS[`${n}Norm`] = vecDef(`${n}Norm`, 1, ([x], q) => f(x as number[], q), p)
   NORM_FUNCTIONS[`${n}Distance`] = vecDef(
     `${n}Distance`,
     2,
-    F64,
     ([x, y], q) =>
       f(
         (x as number[]).map((e, i) => e - (y as number[])[i]!),
@@ -690,8 +775,18 @@ for (const [n, f] of Object.entries(NORMS)) {
       ),
     p
   )
-  if (n !== 'L2Squared') NORM_FUNCTIONS[`${n}Normalize`] = vecDef(`${n}Normalize`, 1, AF, ([x], q) => (x as number[]).map((e) => e / f(x as number[], q)), p)
+  if (n !== 'L2Squared') NORM_FUNCTIONS[`${n}Normalize`] = vecDef(`${n}Normalize`, 1, ([x], q) => (x as number[]).map((e) => e / f(x as number[], q)), p)
+  // The older lowercase names are aliases of the same function.
+  NORM_FUNCTIONS[`norm${n}`] = NORM_FUNCTIONS[`${n}Norm`] as ScalarDef
+  NORM_FUNCTIONS[`distance${n}`] = NORM_FUNCTIONS[`${n}Distance`] as ScalarDef
+  if (n !== 'L2Squared') NORM_FUNCTIONS[`normalize${n}`] = NORM_FUNCTIONS[`${n}Normalize`] as ScalarDef
 }
+NORM_FUNCTIONS.cosineDistance = vecDef(
+  'cosineDistance',
+  2,
+  ([x, y]) => 1 - (x as number[]).reduce((s, e, i) => s + e * (y as number[])[i]!, 0) / (NORMS.L2!(x as number[], 0) * NORMS.L2!(y as number[], 0)),
+  false
+)
 
 /** mortonEncode (bits of the arguments interleaved, the first argument lowest) and hilbertEncode (one coordinate as is, two along the Hilbert curve of 2^32 cells per side). */
 const curve = (name: string, since: number, max: number, f: (v: bigint[]) => bigint): ScalarDef => ({

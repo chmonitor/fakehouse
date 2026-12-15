@@ -107,6 +107,8 @@ const DECIMAL_PRECISION: Record<string, string> = { Decimal32: '9', Decimal64: '
 function canonType(base: string, args: TypeArg[]): CHType {
   const alias = TYPE_ALIASES[base.toUpperCase()]
   if (alias) return { base: alias, args: [] }
+  // DateTime64's precision defaults to 3, and the type always prints with it.
+  if (base === 'DateTime64' && args.length === 0) return { base, args: [{ lit: '3' }] }
   const p = DECIMAL_PRECISION[base]
   if (p) return { base: 'Decimal', args: [{ lit: p }, args[0] ?? { lit: '0' }] }
   // Enum values print as 'a' = 1.

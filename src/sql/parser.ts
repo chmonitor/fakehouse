@@ -747,9 +747,17 @@ export class Parser {
       this.i++
       const v = this.additive()
       if (v.k === 'lit' && typeof v.v === 'string') {
-        const m = /^\s*(-?\d+)\s+([A-Za-z]+)\s*$/.exec(v.v)
-        if (m)
-          return { k: 'fn', name: `toInterval${INTERVAL_UNITS[(m[2] as string).toUpperCase()] ?? 'Second'}`, args: [{ k: 'lit', v: Number(m[1]), raw: m[1] }] }
+        // A string interval may hold several signed value/unit pairs.
+        const parts = [...v.v.matchAll(/(-?\d+)\s+([A-Za-z]+)/g)].map(
+          (m) =>
+            ({
+              k: 'fn',
+              name: `toInterval${INTERVAL_UNITS[(m[2] as string).toUpperCase()] ?? 'Second'}`,
+              args: [{ k: 'lit', v: Number(m[1]), raw: m[1] }],
+            }) as Expr
+        )
+        if (parts.length === 1) return parts[0] as Expr
+        if (parts.length > 1) return { k: 'tuple', items: parts }
       }
       const unitTok = this.ident().toUpperCase()
       const unit = INTERVAL_UNITS[unitTok]

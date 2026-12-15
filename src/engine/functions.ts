@@ -25,6 +25,7 @@ import {
   isInt,
   isMap,
   isNothing,
+  isNumber,
   isStringType,
   isTimeLike,
   isTuple,
@@ -107,6 +108,23 @@ function bits(t: CHType): number {
   return INT_BITS[b.base] ?? 64
 }
 
+/** toTypeName() of 24.1+ prints a named tuple one element per line; the wire type name stays single-line. */
+function typeNameMultiline(t: CHType): string {
+  if (!t.args.length) return t.base === 'Tuple' ? 'Tuple()' : t.base
+  const arg = (a: (typeof t.args)[number]): string => ('base' in a ? typeNameMultiline(a) : 'lit' in a ? a.lit : `${a.field} ${typeNameMultiline(a.type)}`)
+  if (t.base === 'Tuple' && t.args.some((a) => !('base' in a) && 'field' in a)) return `Tuple(\n${t.args.map((a) => `    ${arg(a)}`).join(',\n')})`
+  return `${t.base}(${t.args.map(arg).join(', ')})`
+}
+
+/** The type of -x: floats, decimals and intervals keep theirs, integers widen to signed. */
+function negateType(t: CHType): CHType {
+  const b = bare(t)
+  if (b.base === 'Nothing') return T('Nullable(Nothing)')
+  if (isFloat(b) || isDecimal(b)) return b
+  if (b.base.startsWith('Interval')) return b
+  return intType(true, isUnsigned(b) ? Math.min(bits(b) * 2, 64) : bits(b))
+}
+
 /** Storage width in bits of a Decimal type (its precision picks Decimal32/64/128/256). */
 const decimalStorageBits = (t: CHType) => {
   const p = Number((bare(t).args[0] as { lit: string }).lit)
@@ -118,6 +136,7 @@ const decimalPrecision = (t: CHType) => Number((bare(t).args[0] as { lit: string
 export function arithmeticType(op: string, a: CHType, b: CHType, major = 99): CHType {
   const x = bare(a)
   const y = bare(b)
+  if (x.base === 'Nothing' || y.base === 'Nothing') return T('Nullable(Nothing)')
   const isIv = (t: CHType) => t.base.startsWith('Interval')
   if (op === 'plus' || op === 'minus') {
     if (isTimeLike(x) && (isIv(y) || isInt(y))) {
@@ -127,8 +146,47 @@ export function arithmeticType(op: string, a: CHType, b: CHType, major = 99): CH
     if (op === 'plus' && isTimeLike(y) && (isIv(x) || isInt(x))) return y
     if (op === 'minus' && isTimeLike(x) && isTimeLike(y)) return isDate(x) && isDate(y) ? T('Int32') : T('Int32')
     if (isIv(x) && isIv(y) && x.base === y.base) return x
+    if (isIv(x) && isIv(y)) return { base: 'Tuple', args: [x, y] }
   }
   if (op === 'multiply' && (isIv(x) || isIv(y))) return isIv(x) ? x : y
+  if (x.base === 'Tuple' || y.base === 'Tuple') {
+    // Tuple modulo only exists from 24.1 on.
+    if (op === 'modulo' && major < 24) throw illegal(op, b, 2)
+    const tx = x.base === 'Tuple' ? tupleElements(x) : null
+    const ty = y.base === 'Tuple' ? tupleElements(y) : null
+    if (tx && ty && tx.length !== ty.length) throw illegal(op, b, 2)
+    // Two tuples multiplied are their dot product; every other tuple case is element-wise.
+    if (op === 'multiply' && tx && ty)
+      return tx
+        .slice(1)
+        .reduce(
+          (acc, e, i) => arithmeticType('plus', acc, arithmeticType('multiply', e.type, (ty[i + 1] as { type: CHType }).type, major), major),
+          arithmeticType('multiply', (tx[0] as { type: CHType }).type, (ty[0] as { type: CHType }).type, major)
+        )
+    if (op === 'divide' && !tx) throw illegal(op, a, 1)
+    // A tuple plus an interval merges into its last matching element, or appends one.
+    if (tx && !ty && isIv(y) && (op === 'plus' || op === 'minus')) {
+      const last = tx[tx.length - 1]
+      const args = tx.map((e) => e.type)
+      if (!last || bare(last.type).base !== y.base) args.push(y)
+      return { base: 'Tuple', args }
+    }
+    // A date with a tuple of intervals: every interval is applied in turn.
+    if (tx && !ty && isTimeLike(y) && (op === 'plus' || op === 'minus')) {
+      if (op === 'minus') throw illegal(op, a, 1)
+      return tx.reduce((acc, e) => arithmeticType(op, acc, e.type, major), y)
+    }
+    if (ty && !tx && isTimeLike(x) && (op === 'plus' || op === 'minus')) return ty.reduce((acc, e) => arithmeticType(op, acc, e.type, major), x)
+    // plus and minus take a tuple only as the first argument, except for the date cases above.
+    if (ty && !tx && op !== 'multiply') throw illegal(op, a, 1)
+    const n = (tx ?? ty)?.length ?? 0
+    return {
+      base: 'Tuple',
+      args: Array.from({ length: n }, (_, i) =>
+        arithmeticType(op, tx ? (tx[i] as { type: CHType }).type : x, ty ? (ty[i] as { type: CHType }).type : y, major)
+      ),
+    }
+  }
   if (isDecimal(x) || isDecimal(y)) {
     // intDiv keeps the first argument's integer width (a Decimal's storage width); before 24.8 decimals kept the old type.
     if (op === 'intDiv' && major >= 24) {
@@ -202,65 +260,242 @@ function addInterval(v: number, vt: CHType, n: number, it: CHType, sign: number,
   return base + n * sign * intervalSeconds(it)
 }
 
+function arithOne(op: string, x: unknown, xt: CHType, y: unknown, yt: CHType, ret: CHType, env: Env, a: Arg[]): unknown {
+  if (x === null || y === null) return null
+  if (op === 'plus' || op === 'minus') {
+    if (isTimeLike(xt) && yt.base.startsWith('Interval')) return addInterval(Number(x), xt, toNumber(y), yt, op === 'plus' ? 1 : -1, ret, env.tz)
+    if (isTimeLike(yt) && xt.base.startsWith('Interval')) return addInterval(Number(y), yt, toNumber(x), xt, 1, ret, env.tz)
+    if (isTimeLike(xt) && isInt(yt)) return Number(x) + (op === 'plus' ? 1 : -1) * toNumber(y)
+    if (op === 'minus' && isTimeLike(xt) && isTimeLike(yt)) return toNumber(x) - toNumber(y)
+  }
+  // Exact 64-bit integer arithmetic when doubles would round.
+  if (isInt(ret) && isIntegral(x) && isIntegral(y) && (op === 'plus' || op === 'minus' || op === 'multiply')) {
+    const approx = op === 'plus' ? toNumber(x) + toNumber(y) : op === 'minus' ? toNumber(x) - toNumber(y) : toNumber(x) * toNumber(y)
+    if (typeof x === 'bigint' || typeof y === 'bigint' || !Number.isSafeInteger(approx)) {
+      const bx = BigInt(x as number | bigint)
+      const by = BigInt(y as number | bigint)
+      return wrapBig(op === 'plus' ? bx + by : op === 'minus' ? bx - by : bx * by, ret)
+    }
+  }
+  const p = toNumber(x)
+  const q = toNumber(y)
+  let r: number
+  switch (op) {
+    case 'plus':
+      r = p + q
+      break
+    case 'minus':
+      r = p - q
+      break
+    case 'multiply':
+      r = p * q
+      break
+    case 'divide':
+      // Decimal division keeps exactly the result scale, truncating the rest.
+      if (isDecimal(ret)) {
+        const f = 10 ** decimalScale(ret)
+        return Math.trunc((p / q) * f) / f
+      }
+      return p / q
+    case 'intDiv':
+      if (q === 0) throw new CHError(153, 'Division by zero')
+      // Before 24.8 a Decimal intDiv result is a truncated decimal division, or a plain one with a float.
+      if (isDecimal(ret)) {
+        const f = 10 ** decimalScale(ret)
+        return Math.trunc((p / q) * f) / f
+      }
+      if (Number.parseInt(env.version, 10) < 24 && a.some((t) => isDecimal(t.type))) return p / q
+      return Math.trunc(p / q)
+    case 'modulo':
+      if (q === 0 && !isFloat(ret)) throw new CHError(153, 'Division by zero')
+      return p % q
+    default:
+      r = Number.NaN
+  }
+  if (isInt(ret)) return wrapInt(r, ret)
+  return r
+}
+
+/** A tuple function that applies `op` element-wise, broadcasting a scalar second argument. */
+function tupleElementwise(op: string, fn: string): ScalarDef {
+  return {
+    ret: (a, env) => {
+      const major = Number.parseInt(env?.version ?? '', 10)
+      const tx = bare(a[0]?.type as CHType)
+      const ty = bare(a[1]?.type as CHType)
+      if (tx.base !== 'Tuple') throw illegal(fn, tx, 1)
+      const ex = tupleElements(tx)
+      const ey = ty.base === 'Tuple' ? tupleElements(ty) : null
+      if (ey && ey.length !== ex.length) throw illegal(fn, ty, 2)
+      return { base: 'Tuple', args: ex.map((e, i) => arithmeticType(op, e.type, ey ? (ey[i] as { type: CHType }).type : ty, major)) }
+    },
+    run: (v, a, ret, env) => {
+      const tx = bare((a[0] as Arg).type)
+      const ty = bare((a[1] as Arg).type)
+      const xs = v[0] as unknown[]
+      const ys = ty.base === 'Tuple' ? (v[1] as unknown[]) : null
+      const ex = tupleElements(tx)
+      const ey = ys ? tupleElements(ty) : null
+      const els = tupleElements(ret)
+      return ex.map((e, i) =>
+        arithOne(op, xs[i], bare(e.type), ys ? ys[i] : v[1], bare(ey ? (ey[i] as { type: CHType }).type : ty), (els[i] as { type: CHType }).type, env, a)
+      )
+    },
+  }
+}
+
+/** dotProduct/scalarProduct: the sum of the element-wise products of two tuples. */
+function dotProductDef(name: string): ScalarDef {
+  return {
+    ret: (a, env) => {
+      const major = Number.parseInt(env?.version ?? '', 10)
+      const tx = bare(a[0]?.type as CHType)
+      const ty = bare(a[1]?.type as CHType)
+      if (tx.base !== 'Tuple') throw illegal(name, tx, 1)
+      if (ty.base !== 'Tuple') throw illegal(name, ty, 2)
+      const ex = tupleElements(tx)
+      const ey = tupleElements(ty)
+      if (ex.length !== ey.length) throw illegal(name, ty, 2)
+      return ex
+        .slice(1)
+        .reduce(
+          (acc, e, i) => arithmeticType('plus', acc, arithmeticType('multiply', e.type, (ey[i + 1] as { type: CHType }).type, major), major),
+          arithmeticType('multiply', (ex[0] as { type: CHType }).type, (ey[0] as { type: CHType }).type, major)
+        )
+    },
+    run: (v) => {
+      const xs = v[0] as unknown[]
+      const ys = v[1] as unknown[]
+      if (xs.some((e) => e === null) || ys.some((e) => e === null)) return null
+      return xs.reduce((s: number, e, i) => s + toNumber(e) * toNumber(ys[i]), 0)
+    },
+  }
+}
+
+/** addInterval/subtractInterval: a time plus an interval, or a tuple with the interval added to matching elements. */
+function intervalTupleDef(name: string, sign: number): ScalarDef {
+  return {
+    args: [2, 2],
+    ret: (a) => {
+      const xt = bare((a[0] as Arg).type)
+      const yt = bare((a[1] as Arg).type)
+      if (!yt.base.startsWith('Interval')) throw new CHError(43, `Illegal types of arguments of function ${name}`)
+      if (xt.base === 'Tuple') return { base: 'Tuple', args: tupleElements(xt).map((e) => (bare(e.type).base === yt.base ? yt : e.type)) }
+      if (!isTimeLike(xt)) throw new CHError(43, `Illegal types of arguments of function ${name}`)
+      return xt
+    },
+    run: (v, a, r, env) => {
+      const xt = bare((a[0] as Arg).type)
+      const yt = bare((a[1] as Arg).type)
+      if (xt.base === 'Tuple') {
+        const els = tupleElements(xt)
+        const out = tupleElements(r)
+        return (v[0] as unknown[]).map((x, i) => {
+          const et = bare((els[i] as { type: CHType }).type)
+          if (et.base !== yt.base) return x
+          return arithOne(sign > 0 ? 'plus' : 'minus', x, et, v[1], yt, (out[i] as { type: CHType }).type, env, a)
+        })
+      }
+      return addInterval(Number(toNumber(v[0])), xt, toNumber(v[1]), yt, sign, r, env.tz)
+    },
+  }
+}
+
+/** addTupleOfIntervals/subtractTupleOfIntervals: fold every interval of a tuple into a time value. */
+function tupleOfIntervalsDef(name: string, sign: number): ScalarDef {
+  return {
+    args: [2, 2],
+    ret: (a) => {
+      const xt = bare((a[0] as Arg).type)
+      const yt = bare((a[1] as Arg).type)
+      if (!isTimeLike(xt) || yt.base !== 'Tuple') throw new CHError(43, `Illegal types of arguments of function ${name}`)
+      let cur = xt
+      for (const e of tupleElements(yt)) {
+        const et = bare(e.type)
+        if (!et.base.startsWith('Interval')) throw new CHError(43, `Illegal types of arguments of function ${name}`)
+        cur = arithmeticType(sign > 0 ? 'plus' : 'minus', cur, et)
+      }
+      return cur
+    },
+    run: (v, a, _r, env) => {
+      let cur = v[0]
+      let curT = bare((a[0] as Arg).type)
+      const ys = v[1] as unknown[]
+      tupleElements(bare((a[1] as Arg).type)).forEach((e, i) => {
+        const et = bare(e.type)
+        const nt = arithmeticType(sign > 0 ? 'plus' : 'minus', curT, et)
+        cur = addInterval(Number(cur), curT, toNumber(ys[i]), et, sign, nt, env.tz)
+        curT = nt
+      })
+      return cur
+    },
+  }
+}
+
 function arith(op: string): ScalarDef {
   return {
     ret: (a, env) => arithmeticType(op, a[0]?.type as CHType, a[1]?.type as CHType, Number.parseInt(env?.version ?? '', 10)),
     run: (v, a, ret, env) => {
-      const [x, y] = v as [unknown, unknown]
       const xt = bare((a[0] as Arg).type)
       const yt = bare((a[1] as Arg).type)
-      if (op === 'plus' || op === 'minus') {
-        if (isTimeLike(xt) && yt.base.startsWith('Interval')) return addInterval(Number(x), xt, toNumber(y), yt, op === 'plus' ? 1 : -1, ret, env.tz)
-        if (isTimeLike(yt) && xt.base.startsWith('Interval')) return addInterval(Number(y), yt, toNumber(x), xt, 1, ret, env.tz)
-        if (isTimeLike(xt) && isInt(yt)) return Number(x) + (op === 'plus' ? 1 : -1) * toNumber(y)
-        if (op === 'minus' && isTimeLike(xt) && isTimeLike(yt)) return toNumber(x) - toNumber(y)
-      }
-      // Exact 64-bit integer arithmetic when doubles would round.
-      if (isInt(ret) && isIntegral(x) && isIntegral(y) && (op === 'plus' || op === 'minus' || op === 'multiply')) {
-        const approx = op === 'plus' ? toNumber(x) + toNumber(y) : op === 'minus' ? toNumber(x) - toNumber(y) : toNumber(x) * toNumber(y)
-        if (typeof x === 'bigint' || typeof y === 'bigint' || !Number.isSafeInteger(approx)) {
-          const bx = BigInt(x as number | bigint)
-          const by = BigInt(y as number | bigint)
-          return wrapBig(op === 'plus' ? bx + by : op === 'minus' ? bx - by : bx * by, ret)
+      const isTup = (t: CHType) => t.base === 'Tuple'
+      if (xt.base.startsWith('Interval') && yt.base.startsWith('Interval') && xt.base !== yt.base && ret.base === 'Tuple')
+        return op === 'minus' ? [v[0], -toNumber(v[1])] : [v[0], v[1]]
+      if (isTup(xt) || isTup(yt)) {
+        const xs = isTup(xt) ? (v[0] as unknown[]) : null
+        const ys = isTup(yt) ? (v[1] as unknown[]) : null
+        const ex = xs ? tupleElements(xt) : null
+        const ey = ys ? tupleElements(yt) : null
+        // A tuple with an interval merges into its last matching element, or appends one.
+        if (ex && !ey && yt.base.startsWith('Interval') && (op === 'plus' || op === 'minus')) {
+          const vals = [...xs!]
+          const last = ex[ex.length - 1]
+          const els = ret.base === 'Tuple' ? tupleElements(ret) : ex
+          if (!last || bare(last.type).base !== yt.base) {
+            if (vals.length < els.length) vals.push(op === 'minus' ? -toNumber(v[1]) : v[1])
+          } else vals[vals.length - 1] = arithOne(op, vals[vals.length - 1], bare(last.type), v[1], yt, (els[vals.length - 1] as { type: CHType }).type, env, a)
+          return vals
         }
-      }
-      const p = toNumber(x)
-      const q = toNumber(y)
-      let r: number
-      switch (op) {
-        case 'plus':
-          r = p + q
-          break
-        case 'minus':
-          r = p - q
-          break
-        case 'multiply':
-          r = p * q
-          break
-        case 'divide':
-          // Decimal division keeps exactly the result scale, truncating the rest.
-          if (isDecimal(ret)) {
-            const f = 10 ** decimalScale(ret)
-            return Math.trunc((p / q) * f) / f
+        // A date folds a tuple of intervals into itself.
+        if (ex && !ey && isTimeLike(yt) && (op === 'plus' || op === 'minus')) {
+          let cur = v[1]
+          let curT = yt
+          for (let i = 0; i < ex.length; i++) {
+            const et = bare((ex[i] as { type: CHType }).type)
+            const nt = arithmeticType(op, curT, et)
+            cur = addInterval(Number(cur), curT, toNumber(xs![i]), et, op === 'plus' ? 1 : -1, nt, env.tz)
+            curT = nt
           }
-          return p / q
-        case 'intDiv':
-          if (q === 0) throw new CHError(153, 'Division by zero')
-          // Before 24.8 a Decimal intDiv result is a truncated decimal division, or a plain one with a float.
-          if (isDecimal(ret)) {
-            const f = 10 ** decimalScale(ret)
-            return Math.trunc((p / q) * f) / f
+          return cur
+        }
+        if (ey && !ex && isTimeLike(xt) && (op === 'plus' || op === 'minus')) {
+          let cur = v[0]
+          let curT = xt
+          for (let i = 0; i < ey.length; i++) {
+            const et = bare((ey[i] as { type: CHType }).type)
+            const nt = arithmeticType(op, curT, et)
+            cur = addInterval(Number(cur), curT, toNumber(ys![i]), et, op === 'plus' ? 1 : -1, nt, env.tz)
+            curT = nt
           }
-          if (Number.parseInt(env.version, 10) < 24 && a.some((t) => isDecimal(t.type))) return p / q
-          return Math.trunc(p / q)
-        case 'modulo':
-          if (q === 0 && !isFloat(ret)) throw new CHError(153, 'Division by zero')
-          return p % q
-        default:
-          r = Number.NaN
+          return cur
+        }
+        if (op === 'multiply' && ex && ey && ret.base !== 'Tuple') {
+          // Dot product; a NULL element makes it NULL.
+          if (xs!.some((e) => e === null) || ys!.some((e) => e === null)) return null
+          return xs!.reduce((s: number, e, i) => s + toNumber(e) * toNumber(ys![i]), 0)
+        }
+        const n = (ex ?? ey)!.length
+        const els = ret.base === 'Tuple' ? tupleElements(ret) : null
+        return Array.from({ length: n }, (_, i) => {
+          const xi = xs ? xs[i] : v[0]
+          const yi = ys ? ys[i] : v[1]
+          const xti = ex ? (ex[i] as { type: CHType }).type : xt
+          const yti = ey ? (ey[i] as { type: CHType }).type : yt
+          const r = els ? (els[i] as { type: CHType }).type : ret
+          return arithOne(op, xi, bare(xti), yi, bare(yti), r, env, a)
+        })
       }
-      if (isInt(ret)) return wrapInt(r, ret)
-      return r
+      return arithOne(op, v[0], xt, v[1], yt, ret, env, a)
     },
   }
 }
@@ -301,13 +536,99 @@ function comparable(a: unknown, at: CHType, b: unknown, bt: CHType, tz: string):
   return [a, b]
 }
 
+/** Comparison of a tuple pair: lexicographic, and NULL when an element pair compared is NULL. */
+function tupleCompare(x: unknown, xt: CHType, y: unknown, yt: CHType, tz: string): number | null {
+  const xtb = bare(xt)
+  const ytb = bare(yt)
+  if (xtb.base === 'Tuple' && ytb.base === 'Tuple') {
+    const ex = tupleElements(xtb)
+    const ey = tupleElements(ytb)
+    const ax = x as unknown[]
+    const ay = y as unknown[]
+    for (let i = 0; i < Math.min(ex.length, ey.length); i++) {
+      const r = tupleCompare(ax[i], (ex[i] as { type: CHType }).type, ay[i], (ey[i] as { type: CHType }).type, tz)
+      if (r === null || r !== 0) return r
+    }
+    return 0
+  }
+  if (x === null || y === null) return null
+  const [cx, cy] = comparable(x, xt, y, yt, tz)
+  return compareValues(cx, cy)
+}
+
+/** A comparison of these types is NULL-able: a Nullable argument, or a Tuple holding one. */
+function cmpNullable(t: CHType): boolean {
+  const b = bare(t)
+  return hasNullable(t) || (b.base === 'Tuple' && tupleElements(b).some((e) => cmpNullable(e.type)))
+}
+
+/** `(1, 3)` or `(1, 'a')` as a tuple value; null when the text is not one. */
+function parseTupleText(s: string): unknown[] | null {
+  const t = s.trim()
+  if (!/^\(.*\)$/s.test(t)) return null
+  const body = t.slice(1, -1).trim()
+  if (!body) return []
+  const out: unknown[] = []
+  let cur = ''
+  let depth = 0
+  let quote: string | null = null
+  for (const c of `${body},`) {
+    if (quote) {
+      cur += c
+      if (c === quote) quote = null
+      continue
+    }
+    if (c === "'" || c === '"') {
+      quote = c
+      cur += c
+      continue
+    }
+    if (c === '(' || c === '[') depth++
+    else if (c === ')' || c === ']') depth--
+    if (c === ',' && depth === 0) {
+      const e = cur.trim()
+      if (/^'.*'$/s.test(e) || /^".*"$/s.test(e)) out.push(e.slice(1, -1))
+      else if (/^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(e)) out.push(Number(e))
+      else if (/^NULL$/i.test(e)) out.push(null)
+      else {
+        const nested = parseTupleText(e)
+        if (!nested) return null
+        out.push(nested)
+      }
+      cur = ''
+    } else cur += c
+  }
+  return out
+}
+
 function cmp(pred: (c: number) => boolean): ScalarDef {
   return {
-    ret: fixed(U8),
+    ret: (a) => {
+      const ta = bare((a[0] as Arg).type)
+      const tb = bare((a[1] as Arg).type)
+      const strIdx = isStringType(ta) ? 0 : isStringType(tb) ? 1 : -1
+      if (isTuple(ta) !== isTuple(tb) && strIdx >= 0) {
+        const s = a[strIdx] as Arg
+        // A non-constant string has no common type with a tuple; a constant one must parse.
+        if (!s.konst) throw new CHError(386, `There is no supertype for types ${typeToString(a[0]!.type)}, ${typeToString(a[1]!.type)}`)
+        if (!parseTupleText(String(s.value))) throw new CHError(27, `Cannot parse tuple from string ${String(s.value)}`)
+      }
+      return a.some((x) => cmpNullable(x.type)) ? makeNullable(U8) : U8
+    },
     run: (v, a, _r, env) => {
-      const [x, y] = comparable(v[0], (a[0] as Arg).type, v[1], (a[1] as Arg).type, env.tz)
-      if (typeof x === 'number' && typeof y === 'number' && (Number.isNaN(x) || Number.isNaN(y))) return pred(Number.NaN) ? 1 : 0
-      return pred(compareValues(x, y)) ? 1 : 0
+      const ta = (a[0] as Arg).type
+      const tb = (a[1] as Arg).type
+      let x = v[0]
+      let y = v[1]
+      if (isTuple(ta) && isStringType(tb)) y = parseTupleText(String(y)) ?? y
+      else if (isStringType(ta) && isTuple(tb)) x = parseTupleText(String(x)) ?? x
+      if (isTuple(ta) || isTuple(tb)) {
+        const c = tupleCompare(x, ta, y, tb, env.tz)
+        return c === null ? null : pred(c) ? 1 : 0
+      }
+      const [cx, cy] = comparable(x, ta, y, tb, env.tz)
+      if (typeof cx === 'number' && typeof cy === 'number' && (Number.isNaN(cx) || Number.isNaN(cy))) return pred(Number.NaN) ? 1 : 0
+      return pred(compareValues(cx, cy)) ? 1 : 0
     },
   }
 }
@@ -719,11 +1040,21 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   negate: {
     ret: (a) => {
       const t = bare((a[0] as Arg).type)
-      if (isFloat(t) || isDecimal(t)) return t
-      if (t.base.startsWith('Interval')) return t
-      return intType(true, isUnsigned(t) ? Math.min(bits(t) * 2, 64) : bits(t))
+      if (t.base === 'Tuple')
+        return {
+          base: 'Tuple',
+          args: tupleElements(t).map((e) => {
+            const b = bare(e.type)
+            if (!(isNumber(b) || b.base.startsWith('Interval') || b.base === 'Nothing')) throw illegal('negate', e.type, 1)
+            return negateType(e.type)
+          }),
+        }
+      return negateType(t)
     },
-    run: (v) => -toNumber(v[0]),
+    run: (v, a) => {
+      if (bare((a[0] as Arg).type).base === 'Tuple') return (v[0] as unknown[]).map((x) => (x === null ? null : -toNumber(x)))
+      return -toNumber(v[0])
+    },
   },
   abs: {
     ret: (a) => {
@@ -1141,19 +1472,10 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   positiveModulo: positiveModulo('positiveModulo'),
   positive_modulo: positiveModulo('positive_modulo'),
-  subtractInterval: {
-    args: [2, 2],
-    ret: (a) => {
-      if (a.length < 2) throw new CHError(42, `Number of arguments for function subtractInterval doesn't match: passed ${a.length}`)
-      return (a[0] as Arg).type
-    },
-    run: (v, a, r, env) => {
-      const xt = bare((a[0] as Arg).type)
-      const yt = bare((a[1] as Arg).type)
-      if (!isTimeLike(xt) || !yt.base.startsWith('Interval')) throw new CHError(43, 'Illegal types of arguments of function subtractInterval')
-      return addInterval(Number(toNumber(v[0])), xt, toNumber(v[1]), yt, -1, r, env.tz)
-    },
-  },
+  addInterval: intervalTupleDef('addInterval', 1),
+  subtractInterval: intervalTupleDef('subtractInterval', -1),
+  addTupleOfIntervals: tupleOfIntervalsDef('addTupleOfIntervals', 1),
+  subtractTupleOfIntervals: tupleOfIntervalsDef('subtractTupleOfIntervals', -1),
   normalizeQuery: {
     ret: fixed(S),
     run: (v) =>
@@ -1275,16 +1597,33 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     ret: (a) => {
       const t = bare((a[0] as Arg).type)
       const idx = (a[1] as Arg).value
-      const els = tupleElements(t)
-      const el = typeof idx === 'number' ? els[idx - 1] : els.find((e) => e.name === idx)
+      const pick = (els: { name?: string; type: CHType }[]) => (typeof idx === 'number' ? els[idx - 1] : els.find((e) => e.name === idx))
+      if (a.length >= 3) {
+        if (isArray(t)) {
+          const el = pick(tupleElements(inner(t)))
+          return el ? { base: 'Array', args: [el.type] } : (a[2] as Arg).type
+        }
+        const el = pick(tupleElements(t))
+        return el ? el.type : (a[2] as Arg).type
+      }
+      const el = pick(tupleElements(t))
       if (!el) throw new CHError(10, `Tuple doesn't have element ${String(idx)}`)
       return el.type
     },
-    run: (v, a) => {
-      const els = tupleElements(bare((a[0] as Arg).type))
+    run: (v, a, ret) => {
+      const t = bare((a[0] as Arg).type)
       const idx = v[1]
-      const i = typeof idx === 'number' ? idx - 1 : els.findIndex((e) => e.name === idx)
-      return (v[0] as unknown[])[i]
+      const pick = (els: { name?: string; type: CHType }[]) => (typeof idx === 'number' ? idx - 1 : els.findIndex((e) => e.name === idx))
+      if (a.length >= 3) {
+        if (isArray(t)) {
+          const i = pick(tupleElements(inner(t)))
+          if (i < 0 || bare(ret).base !== 'Array') return v[2]
+          return (v[0] as unknown[][]).map((tt) => tt[i])
+        }
+        const i = pick(tupleElements(t))
+        return i < 0 || i >= (v[0] as unknown[]).length ? v[2] : (v[0] as unknown[])[i]
+      }
+      return (v[0] as unknown[])[pick(tupleElements(t))]
     },
   },
   has: {
@@ -1358,6 +1697,31 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   tuple: { ret: (a) => ({ base: 'Tuple', args: a.map((x) => x.type) }), run: (v) => v, nulls: 'skip' },
+  tuplePlus: tupleElementwise('plus', 'tuplePlus'),
+  tupleMinus: tupleElementwise('minus', 'tupleMinus'),
+  tupleMultiply: tupleElementwise('multiply', 'tupleMultiply'),
+  tupleDivide: tupleElementwise('divide', 'tupleDivide'),
+  tupleMultiplyByNumber: tupleElementwise('multiply', 'tupleMultiplyByNumber'),
+  tupleDivideByNumber: tupleElementwise('divide', 'tupleDivideByNumber'),
+  vectorSum: tupleElementwise('plus', 'vectorSum'),
+  vectorDifference: tupleElementwise('minus', 'vectorDifference'),
+  dotProduct: dotProductDef('dotProduct'),
+  scalarProduct: dotProductDef('scalarProduct'),
+  tupleNegate: {
+    ret: (a) => {
+      const t = bare((a[0] as Arg).type)
+      if (t.base !== 'Tuple') throw illegal('tupleNegate', t, 1)
+      return {
+        base: 'Tuple',
+        args: tupleElements(t).map((e) => {
+          const b = bare(e.type)
+          if (!(isNumber(b) || b.base.startsWith('Interval') || b.base === 'Nothing')) throw illegal('tupleNegate', e.type, 1)
+          return negateType(e.type)
+        }),
+      }
+    },
+    run: (v) => (v[0] as unknown[]).map((x) => (x === null ? null : -toNumber(x))),
+  },
   array: { ret: (a) => ({ base: 'Array', args: [supertype(a.map((x) => x.type)) ?? S] }), run: (v) => v, nulls: 'skip' },
   map: {
     ret: (a) => ({
@@ -1372,7 +1736,11 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   mapKeys: { ret: (a) => ({ base: 'Array', args: [inner(bare((a[0] as Arg).type), 0)] }), run: (v) => [...(v[0] as Map<unknown, unknown>).keys()] },
   mapValues: { ret: (a) => ({ base: 'Array', args: [inner(bare((a[0] as Arg).type), 1)] }), run: (v) => [...(v[0] as Map<unknown, unknown>).values()] },
-  toTypeName: { ret: fixed(S), run: (_v, a) => typeToString((a[0] as Arg).type), nulls: 'skip' },
+  toTypeName: {
+    ret: fixed(S),
+    run: (_v, a, _r, env) => (Number.parseInt(env.version, 10) >= 24 ? typeNameMultiline((a[0] as Arg).type) : typeToString((a[0] as Arg).type)),
+    nulls: 'skip',
+  },
   toLowCardinality: { ret: (a) => ({ base: 'LowCardinality', args: [(a[0] as Arg).type] }), run: (v) => v[0] },
   toUUID: { ret: fixed(T('UUID')), run: (v) => str(v[0]) },
   toIPv4: { ret: fixed(T('IPv4')), run: (v) => str(v[0]) },
@@ -1395,6 +1763,31 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   identity: { ret: (a) => (a[0] as Arg).type, run: (v) => v[0], nulls: 'skip' },
   char: { ret: fixed(S), run: (v) => String.fromCharCode(...v.map((x) => toNumber(x) & 0xff)) },
   materialize: { ret: (a) => (a[0] as Arg).type, run: (v) => v[0], nulls: 'skip' },
+}
+
+// The old planner names these aliases after the function they share, not the name written.
+FUNCTIONS.vectorSum = FUNCTIONS.tuplePlus as ScalarDef
+FUNCTIONS.vectorDifference = FUNCTIONS.tupleMinus as ScalarDef
+FUNCTIONS.scalarProduct = FUNCTIONS.dotProduct as ScalarDef
+
+// intDivOrZero gains tuple support; before 24.1 a tuple argument divides as Float64 (or NULL by zero).
+const intDivOrZeroBase = TEXT_FUNCTIONS.intDivOrZero as ScalarDef
+FUNCTIONS.intDivOrZero = {
+  ret: (a, env) => {
+    if (!isTuple(a[0]?.type as CHType)) return intDivOrZeroBase.ret(a, env)
+    if (Number.parseInt(env?.version ?? '', 10) < 24) return { base: 'Tuple', args: tupleElements(bare((a[0] as Arg).type)).map(() => F64) }
+    return tupleElementwise('intDiv', 'intDivOrZero').ret(a, env)
+  },
+  run: (v, a, r, env) => {
+    if (!isTuple((a[0] as Arg).type)) return intDivOrZeroBase.run(v, a, r, env)
+    const xs = v[0] as unknown[]
+    const y = v[1]
+    return xs.map((x, i) => {
+      const n = toNumber(Array.isArray(y) ? y[i] : y)
+      if (Number.parseInt(env.version, 10) < 24) return n === 0 ? null : toNumber(x) / n
+      return n === 0 ? 0 : Math.trunc(toNumber(x) / n)
+    })
+  },
 }
 
 /**

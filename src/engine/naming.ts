@@ -78,7 +78,7 @@ export function exprNameInlined(e: Expr, aliases: Map<string, Expr>): string {
 function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
   // What the old planner treats as a literal inside an array: literals, tuple constructors and text that renders as one.
   const litEl = (x: Expr): boolean =>
-    x.k === 'tuple' || isLit(x) || (x.k === 'fn' && /^tuple$/i.test(x.name)) || /^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(sub(x)) || /^'.*'$/s.test(sub(x))
+    isLit(x) || (x.k === 'fn' && /^tuple$/i.test(x.name)) || /^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(sub(x)) || /^'.*'$/s.test(sub(x))
   switch (e.k) {
     case 'lit':
       return lit(e.v, e.raw)
@@ -95,8 +95,11 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
       // The old planner writes a non-literal array as the array() call.
       return old && !e.items.every(litEl) ? `array(${items})` : `[${items}]`
     }
-    case 'tuple':
-      return `(${e.items.map(sub).join(', ')})`
+    case 'tuple': {
+      const items = e.items.map(sub).join(', ')
+      // The old planner writes a non-literal tuple as the tuple() call.
+      return old && !e.items.every(isLit) ? `tuple(${items})` : `(${items})`
+    }
     case 'subq':
       return '_subquery'
     case 'cast': {

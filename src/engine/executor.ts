@@ -584,8 +584,28 @@ function expandStar(e: Expr, cols: Col[]): Expr[] {
       .filter(({ c }) => re.test(c.name) && !e.except?.includes(c.name))
       .map(({ c, i }) => ({ k: 'id', parts: [`__col${i}`], alias: c.name }) as Expr)
   }
-  if (e.k === 'fn' && e.args.some((a) => a.k === 'star'))
-    return [{ ...e, args: e.args.flatMap((a) => (a.k === 'star' ? visible.map(({ c }) => ({ k: 'id', parts: [c.name] }) as Expr) : [a])) }]
+  if (e.k === 'tuple' || e.k === 'array') {
+    let changed = false
+    const items = e.items.flatMap((a) => {
+      const r = expandStar(a, cols)
+      if (r.length !== 1 || r[0] !== a) changed = true
+      return r
+    })
+    return changed ? [{ ...e, items }] : [e]
+  }
+  if (e.k === 'fn') {
+    let changed = false
+    const args = e.args.flatMap((a) => {
+      if (a.k === 'star') {
+        changed = true
+        return visible.map(({ c }) => ({ k: 'id', parts: [c.name] }) as Expr)
+      }
+      const r = expandStar(a, cols)
+      if (r.length !== 1 || r[0] !== a) changed = true
+      return r
+    })
+    return changed ? [{ ...e, args }] : [e]
+  }
   return [e]
 }
 

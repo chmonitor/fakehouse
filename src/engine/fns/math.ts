@@ -5,6 +5,7 @@ import {
   type CHType,
   decimalScale,
   defaultValue,
+  hasNullable,
   INT_BITS,
   intType,
   isDecimal,
@@ -16,10 +17,11 @@ import {
   makeNullable,
   supertype,
   T,
+  tupleElements,
   typeToString,
 } from '../../types'
 import type { Arg, ScalarDef } from '../functions'
-import { toNumber } from '../values'
+import { compareValues, toNumber } from '../values'
 import { chars, ip6Bytes, ip6Text, latin1 } from './convert'
 import { F64, narrow } from './util'
 
@@ -398,9 +400,31 @@ MATH_FUNCTIONS.tupleHammingDistance = {
     a.forEach((x, i) => {
       if (!isTuple(x.type)) throw new CHError(43, `Illegal type ${typeToString(x.type)} of argument #${i + 1} of function tupleHammingDistance`)
     })
-    return T('UInt8')
+    const xs = tupleElements(bare(a[0]!.type))
+    const ys = tupleElements(bare(a[1]!.type))
+    if (xs.length !== ys.length) throw new CHError(43, `Illegal type ${typeToString(a[0]!.type)} of argument #1 of function tupleHammingDistance`)
+    let nullable = false
+    let nothing = false
+    xs.forEach((x, i) => {
+      const y = ys[i]!.type
+      if (!supertype([x.type, y])) throw new CHError(386, `There is no supertype for types ${typeToString(x.type)}, ${typeToString(y)}`)
+      if (hasNullable(x.type) || hasNullable(y)) nullable = true
+      if (bare(x.type).base === 'Nothing' || bare(y).base === 'Nothing') nothing = true
+    })
+    // One UInt8 per element, summed: n elements give UInt8, UInt16, UInt32, then UInt64.
+    const sum = T(xs.length <= 1 ? 'UInt8' : xs.length === 2 ? 'UInt16' : xs.length === 3 ? 'UInt32' : 'UInt64')
+    return nothing ? T('Nullable(Nothing)') : nullable ? makeNullable(sum) : sum
   },
-  run: (v) => (v[0] as unknown[]).filter((x, i) => x !== (v[1] as unknown[])[i]).length,
+  run: (v) => {
+    const xs = v[0] as unknown[]
+    const ys = v[1] as unknown[]
+    let n = 0
+    for (let i = 0; i < xs.length; i++) {
+      if (xs[i] === null || xs[i] === undefined || ys[i] === null || ys[i] === undefined) return null
+      if (compareValues(xs[i], ys[i]) !== 0) n++
+    }
+    return n
+  },
 }
 
 /** The first argument that is not its type's default; the default when all are. */

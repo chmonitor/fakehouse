@@ -455,7 +455,7 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     return run(vals, plain, ret, (perInstance && rowEnv(c)) || env)
   }
   if (perInstance) return { type: ret, ev }
-  if (!def.stateful && args.every((a) => a.konst) && !/^(now|now64|rand|rowNumberInAllBlocks|rowNumberInBlock)$/.test(name)) {
+  if (!def.stateful && args.every((a) => a.konst) && !/^(now|now64|rand|rowNumberInAllBlocks|rowNumberInBlock|materialize)$/.test(name)) {
     let value: unknown
     try {
       // Constant calls are checked here, like ClickHouse's analysis; per-row failures stay loud.
@@ -473,7 +473,18 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
   return { type: ret, ev }
 }
 
-function lambdaTypes(fnName: string, lam: Expr & { k: 'lambda' }, arrays: Compiled[]): CHType[] {
+function lambdaTypes(fnName: string, lam: Expr & { k: 'lambda' }, arrays: Compiled[], unpackTuple = false): CHType[] {
+  // More parameters than arrays: a Tuple element fills several parameters, in order (24.1+).
+  if (unpackTuple && lam.params.length > arrays.length) {
+    const out: CHType[] = []
+    for (const a of arrays) {
+      if (!isArray(a.type)) throw new CHError(43, `Illegal type of argument of function ${fnName}`)
+      const el = inner(bare(a.type))
+      if (isTuple(el)) out.push(...tupleElements(el).map((e) => e.type))
+      else out.push(el)
+    }
+    return out.slice(0, lam.params.length)
+  }
   return lam.params.map((_, i) => {
     const t = arrays[i]?.type
     if (!t || !isArray(t)) throw new CHError(43, `Illegal type of argument of function ${fnName}`)
@@ -574,7 +585,8 @@ function compileHigherOrder(e: Expr & { k: 'fn' }, sc: Scope): Compiled | null {
   const rest = e.args.slice(/^arrayPartial/.test(name) ? 2 : 1).map((a) => compile(a, sc))
   const init = fold ? rest.pop() : undefined
   const arrays = rest
-  const types = init ? [init.type, ...lambdaTypes(name, { ...lam, params: lam.params.slice(1) }, arrays)] : lambdaTypes(name, lam, arrays)
+  const unpack = meetsMinVersion(sc.s.version, 24)
+  const types = init ? [init.type, ...lambdaTypes(name, { ...lam, params: lam.params.slice(1) }, arrays, unpack)] : lambdaTypes(name, lam, arrays, unpack)
   if (lam.params.length !== types.length || arrays.length === 0) throw new CHError(43, `Illegal type of argument of function ${name}`)
   const inner2: Scope = { ...sc, lambda: new Map([...(sc.lambda ?? []), ...lam.params.map((p, i) => [p, types[i] as CHType] as const)]) }
   const body = compile(lam.body, inner2)
@@ -591,6 +603,18 @@ function compileHigherOrder(e: Expr & { k: 'fn' }, sc: Scope): Compiled | null {
     if (arrs.some((x) => x.length !== (arrs[0] as unknown[]).length)) throw new CHError(190, `Arrays passed to ${name} must have equal size`)
     return arrs
   }
+  const paramValues = (arrs: unknown[][], i: number): unknown[] => {
+    if (unpack && lam.params.length > arrays.length) {
+      const out: unknown[] = []
+      for (const arr of arrs) {
+        const v = arr[i]
+        if (Array.isArray(v)) out.push(...v)
+        else out.push(v)
+      }
+      return out.slice(0, lam.params.length)
+    }
+    return arrs.map((x) => x[i])
+  }
   if (init) {
     if (typeToString(body.type) !== typeToString(init.type)) throw new CHError(43, `Illegal type of argument of function ${name}`)
     return {
@@ -598,18 +622,12 @@ function compileHigherOrder(e: Expr & { k: 'fn' }, sc: Scope): Compiled | null {
       ev: (c) => {
         const arrs = read(c)
         let acc = init.ev(c)
-        for (let i = 0; i < (arrs[0] as unknown[]).length; i++) acc = call(c, [acc, ...arrs.map((x) => x[i])])
+        for (let i = 0; i < (arrs[0] as unknown[]).length; i++) acc = call(c, [acc, ...paramValues(arrs, i)])
         return acc
       },
     }
   }
-  const keys = (c: Ctx, arrs: unknown[][]) =>
-    (arrs[0] as unknown[]).map((_, i) =>
-      call(
-        c,
-        arrs.map((x) => x[i])
-      )
-    )
+  const keys = (c: Ctx, arrs: unknown[][]) => (arrs[0] as unknown[]).map((_, i) => call(c, paramValues(arrs, i)))
   const mapped: Compiled = { type: { base: 'Array', args: [body.type] }, ev: (c) => keys(c, read(c)) }
   if (MAPPED.has(name)) return compileScalar(name, [mapped], sc, exprName(e))
   const kt = bare(body.type)
@@ -675,7 +693,10 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
     if (r.konst) {
       const v = evalConst(r)
       const t = bare(r.type)
-      keys = new Set((isArray(t) || isTuple(t) ? (v as unknown[]) : [v]).map(toKey))
+      const rows = isArray(t) || isTuple(t) ? (v as unknown[]) : [v]
+      keys = new Set(rows.map(toKey))
+      // A tuple of plain values is also one row: (1, 2) IN tuple(1, 2).
+      if (isTuple(t) && rows.every((x) => !Array.isArray(x))) keys.add(toKey(v))
     } else dynamic = r
   }
   return {
@@ -684,10 +705,14 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
       const v = left.ev(c)
       if (v === null) return nullSafe ? (negate ? 1 : 0) : null
       const set = keys ?? new Set(((dynamic as Compiled).ev(c) as unknown[]).map(toKey))
-      const hit = set.has(toKey(v))
+      const hit = !nullSafe && hasNullValue(v) ? false : set.has(toKey(v))
       return hit !== negate ? 1 : 0
     },
   }
+}
+
+function hasNullValue(v: unknown): boolean {
+  return v === null || (Array.isArray(v) && v.some(hasNullValue))
 }
 
 function normalizeForKey(v: unknown): unknown {

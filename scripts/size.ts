@@ -14,8 +14,8 @@ import { join } from 'node:path'
 
 const SCRIPT_GZIP_KIB = 270
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
-// Raised to 691 KiB for the surrogateescape strings, alias-aware CAST parsing and window-function state.
-const SOURCE_KIB = 691
+// Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
+const SOURCE_KIB = 715
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))
