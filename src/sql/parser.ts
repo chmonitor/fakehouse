@@ -625,6 +625,11 @@ export class Parser {
         const n = Number(this.cur.value)
         this.i++
         e = { k: 'fn', name: 'tupleElement', args: [e, { k: 'lit', v: n, raw: String(n) }], op: true }
+      } else if (this.cur.kind === 'number' && /^\.\d+$/.test(String(this.cur.value))) {
+        // `t.1` lexes the `.1` as a number.
+        const n = Number(String(this.cur.value).slice(1))
+        this.i++
+        e = { k: 'fn', name: 'tupleElement', args: [e, { k: 'lit', v: n, raw: String(n) }], op: true }
       } else return e
     }
   }
