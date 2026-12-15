@@ -812,10 +812,24 @@ export class Parser {
     this.expectOp('(')
     if (upper === 'CAST') {
       const e = this.expr()
-      if (this.acceptKw('AS')) {
+      let alias: string | undefined
+      // cast(x lhs AS T): the pre-AS name is an alias of the argument.
+      if (this.cur.kind === 'ident' && this.isKw('AS', this.peek())) {
+        alias = this.ident()
+        this.expectKw('AS')
         const type = this.typeText()
         this.expectOp(')')
-        return { k: 'cast', e, type }
+        return { k: 'cast', e: { ...e, alias }, type }
+      }
+      if (this.acceptKw('AS')) {
+        let type = this.typeText()
+        // cast(x AS lhs AS T): the first name was an alias.
+        if (this.acceptKw('AS')) {
+          alias = type
+          type = this.typeText()
+        }
+        this.expectOp(')')
+        return { k: 'cast', e: alias ? { ...e, alias } : e, type }
       }
       this.expectOp(',')
       const t = this.expr()
