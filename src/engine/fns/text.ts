@@ -271,6 +271,11 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
     run: (v) => str(v[0]).replace(rx(str(v[1]), 'gu'), (...m) => str(v[2]).replace(/\\(\d)/g, (_x, d: string) => str(m[Number(d)]))),
     lc: true,
   },
+  REGEXP_MATCHES: {
+    args: [2, 2],
+    ret: strs('REGEXP_MATCHES', U8, 0, 1),
+    run: (v) => (rx(str(v[1])).test(str(v[0])) ? 1 : 0),
+  },
   splitByRegexp: {
     args: [2, 3],
     ret: (a) => typed('splitByRegexp', strs('splitByRegexp', AS, 0, 1)(a), isInt, 2)(a),

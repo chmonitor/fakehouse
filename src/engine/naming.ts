@@ -22,6 +22,7 @@ function lit(v: unknown, raw?: string): string {
 }
 
 let aliasNames = true
+const OLD_PLANNER_NAMES: Record<string, string> = { ln: 'log', regexp_matches: 'match', regexp_replace: 'replaceRegexpAll' }
 
 /** The analyzer names a nested alias by its name; the old planner inlines the expression. */
 export const setAliasNames = (on: boolean): void => {
@@ -105,7 +106,8 @@ function nameOf(e: Expr, sub: (e: Expr) => string): string {
       if (!aliasNames && /^global(In|NotIn|NullIn|NotNullIn)$/i.test(name)) name = name.slice(6, 7).toLowerCase() + name.slice(7)
       const params = e.params ? `(${e.params.map(sub).join(', ')})` : ''
       const args = e.args.map(sub).join(', ')
-      if (!aliasNames && /^ln$/i.test(name)) name = 'log'
+      // The old planner shows a few functions under their ClickHouse name, not the alias written.
+      if (!aliasNames) name = OLD_PLANNER_NAMES[name.toLowerCase()] ?? name
       // array()/tuple() like their literals; the old planner folds literal arguments only.
       const lit = (x: Expr): boolean => x.k === 'lit' || ((x.k === 'array' || x.k === 'tuple') && x.items.every(lit))
       if (!params && /^array$/i.test(name) && (aliasNames || e.args.every(lit))) return `[${args}]`
