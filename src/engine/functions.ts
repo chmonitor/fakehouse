@@ -997,6 +997,14 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       return bytes.map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join(':')
     },
   },
+  __scalarSubqueryResult: {
+    args: [1, 1],
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function __scalarSubqueryResult doesn't match: passed 0")
+      return (a[0] as Arg).type
+    },
+    run: (v) => v[0],
+  },
   normalizeQuery: {
     ret: fixed(S),
     run: (v) =>
