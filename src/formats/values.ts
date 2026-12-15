@@ -1,6 +1,6 @@
 /** Per-format value serialisation. Values follow src/engine/values.ts conventions. */
 
-import { decimalText, floatText, valueText } from '../engine/text'
+import { byteLength, decimalText, floatText, validText, valueText } from '../engine/text'
 import { bare, type CHType, decimalScale, inner, isDecimal, isFloat, isInt, tupleElements, typeTimezone } from '../types'
 
 export const NULL_GLYPH = 'ᴺᵁᴸᴸ'
@@ -9,6 +9,7 @@ const SIXTY_FOUR = /^U?Int(64|128|256)$/
 
 /** JSON string literal as ClickHouse writes it (escapes `/`, control characters as \uXXXX). */
 export function jsonString(s: string): string {
+  s = validText(s)
   if (!needsJsonEscape(s)) return `"${s}"`
   let out = '"'
   for (const ch of s) {
@@ -67,9 +68,8 @@ export function jsonValue(v: unknown, t: CHType, o: JsonOpts): string {
 function fixedPad(b: CHType): (s: string) => string {
   if (b.base !== 'FixedString') return (s) => s
   const n = Number((b.args[0] as { lit: string }).lit)
-  const enc = new TextEncoder()
   return (s) => {
-    const k = n - enc.encode(s).length
+    const k = n - byteLength(s)
     return k > 0 ? s + '\0'.repeat(k) : s
   }
 }

@@ -25,7 +25,7 @@ import {
   typeToString,
 } from '../../types'
 import type { Arg, Env, ScalarDef } from '../functions'
-import { valueText } from '../text'
+import { byteLength, valueText } from '../text'
 import { DAY, parseDate, parseDateTime, scaleRound, toNumber, tzOffset } from '../values'
 import { enc, narrow, S } from './util'
 
@@ -151,7 +151,7 @@ export const CONVERT_FUNCTIONS: Record<string, ScalarDef> = {
     },
     // Values stay unpadded, like CAST to FixedString.
     run: (v) => {
-      if (new TextEncoder().encode(v[0] as string).length > (v[1] as number)) throw new CHError(131, `String too long for type FixedString(${v[1]})`)
+      if (byteLength(v[0] as string) > (v[1] as number)) throw new CHError(131, `String too long for type FixedString(${v[1]})`)
       return v[0]
     },
   },

@@ -1,11 +1,11 @@
 /** Column names for unaliased expressions, as ClickHouse derives them. */
 
 import type { Expr } from '../sql/ast'
-import { floatText } from './text'
+import { floatText, validText } from './text'
 
 function lit(v: unknown, raw?: string): string {
   if (v === null) return 'NULL'
-  if (typeof v === 'string') return `'${v.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\0/g, '\\0')}'`
+  if (typeof v === 'string') return `'${validText(v).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\0/g, '\\0')}'`
   if (typeof v === 'boolean') return v ? 'true' : 'false'
   if (typeof v === 'number' && Number.isNaN(v)) return 'nan'
   if (typeof v === 'number' && !Number.isFinite(v)) return v > 0 ? 'inf' : '-inf'

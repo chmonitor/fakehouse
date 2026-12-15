@@ -25,7 +25,7 @@ import {
 } from '../../types'
 import { aggregateType, resolveAggregate, runAggregate } from '../aggregates'
 import type { Arg, Env, ScalarDef } from '../functions'
-import { valueText } from '../text'
+import { validText, valueText } from '../text'
 import { compareValues, roundDecimal, toNumber, valueKey } from '../values'
 import { AS, enc, F64, narrow, S, U32, U64 } from './util'
 
@@ -257,11 +257,20 @@ const WIDE = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f
 const XML_ENTITIES: Record<string, string> = { quot: '"', apos: "'", amp: '&', gt: '>', lt: '<' }
 
 export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
-  toValidUTF8: { args: [1, 1], ret: strs('toValidUTF8', S, 0), run: (v) => (str(v[0]) as unknown as { toWellFormed(): string }).toWellFormed(), lc: true },
+  // Invalid byte runs are kept as surrogate escapes, which is exactly what toValidUTF8 replaces.
+  toValidUTF8: {
+    args: [1, 1],
+    ret: strs('toValidUTF8', S, 0),
+    run: (v) => (validText(str(v[0])) as unknown as { toWellFormed(): string }).toWellFormed(),
+    lc: true,
+  },
   isValidUTF8: {
     args: [1, 1],
     ret: strs('isValidUTF8', U8, 0),
-    run: (v) => (str(v[0]) === (str(v[0]) as unknown as { toWellFormed(): string }).toWellFormed() ? 1 : 0),
+    run: (v) => {
+      const s = str(v[0])
+      return /[\uDC80-\uDCFF]/.test(s) || s !== (s as unknown as { toWellFormed(): string }).toWellFormed() ? 0 : 1
+    },
   },
   regexpExtract: {
     args: [2, 3],

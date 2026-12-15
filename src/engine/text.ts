@@ -92,3 +92,22 @@ function quoteIf(s: string, nested: boolean): string {
 }
 
 export const isNullableType = isNullable
+
+/**
+ * Raw bytes that were not valid UTF-8 live as lone low surrogates U+DC80-U+DCFF (surrogateescape,
+ * set by the lexer). The server renders each such run as one replacement character.
+ */
+export const INVALID_BYTES = /[\uDC80-\uDCFF]+/g
+
+/** A string as the server renders it: runs of invalid bytes become one U+FFFD each. */
+export const validText = (s: string) => s.replace(INVALID_BYTES, String.fromCharCode(0xfffd))
+
+/** Bytes in a string, counting each surrogate-escaped raw byte as one. */
+export function byteLength(s: string): number {
+  let n = 0
+  for (const ch of s) {
+    const c = ch.codePointAt(0) as number
+    n += c >= 0xdc80 && c <= 0xdcff ? 1 : c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4
+  }
+  return n
+}

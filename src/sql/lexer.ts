@@ -58,7 +58,11 @@ function syntaxError(sql: string, pos: number): CHError {
   return new SyntaxFailure(pos + 1, near.split(/\s/)[0] || 'end of query', near)
 }
 
-/** Text with \\xNN escapes at the given offsets: the server reads the bytes as UTF-8, so a valid sequence is one character. */
+/**
+ * Text with \\xNN escapes at the given offsets: the server holds raw bytes, valid UTF-8 sequences
+ * become characters and every other byte a lone low surrogate U+DC00+b (surrogateescape), so bytes
+ * survive unchanged and stay distinct from real characters such as U+00F1.
+ */
 function utf8Escapes(out: string, at: Set<number>): string {
   const enc = new TextEncoder()
   const bytes: number[] = []
@@ -71,11 +75,37 @@ function utf8Escapes(out: string, at: Set<number>): string {
       j += ch.length - 1
     }
   }
-  try {
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(new Uint8Array(bytes))
-  } catch {
-    return out
+  let text = ''
+  for (let i = 0; i < bytes.length; ) {
+    const b = bytes[i] as number
+    if (b < 0x80) {
+      text += String.fromCharCode(b)
+      i++
+      continue
+    }
+    const extra = b >= 0xc2 && b <= 0xdf ? 1 : b >= 0xe0 && b <= 0xef ? 2 : b >= 0xf0 && b <= 0xf4 ? 3 : -1
+    if (extra > 0 && i + extra < bytes.length) {
+      let cp = b & (0xff >> (extra + 2))
+      let ok = true
+      for (let j = 1; j <= extra; j++) {
+        const c = bytes[i + j] as number
+        if (c < 0x80 || c > 0xbf) {
+          ok = false
+          break
+        }
+        cp = (cp << 6) | (c & 0x3f)
+      }
+      const min = extra === 1 ? 0x80 : extra === 2 ? 0x800 : 0x10000
+      if (ok && cp >= min && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
+        text += String.fromCodePoint(cp)
+        i += extra + 1
+        continue
+      }
+    }
+    text += String.fromCharCode(0xdc00 + b)
+    i++
   }
+  return text
 }
 
 function decodeString(sql: string, start: number, quote: string): { value: string; end: number } {
