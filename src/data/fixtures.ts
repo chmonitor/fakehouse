@@ -539,17 +539,19 @@ function queryLog(ctx: FixtureCtx): Row[] {
 
 function processes(ctx: FixtureCtx): Row[] {
   const r = rng(hashString(`processes:${ctx.inst.index}`))
-  return [0, 1, 2, 3].map((i) => {
+  // A busy instance: a mix of short and long-running queries from several users.
+  return Array.from({ length: 28 }, (_, i) => {
     const sample = SAMPLE_QUERIES[(i * 3 + ctx.inst.index) % SAMPLE_QUERIES.length] as (typeof SAMPLE_QUERIES)[number]
-    const elapsed = Math.round((0.2 + r() * (i === 0 ? 95 : 12)) * 1e6) / 1e6
+    const elapsed = Math.round((0.05 + r() * (i % 7 === 0 ? 240 : 20)) * 1e6) / 1e6
     const read = Math.floor(r() * 3e8)
+    const user = USERS[i % USERS.length]
     return {
       is_initial_query: 1,
-      user: USERS[i % USERS.length],
+      user,
       query_id: uuid(`p:${ctx.inst.index}:${i}`),
-      address: '::ffff:10.0.1.21',
+      address: `::ffff:10.0.${ctx.inst.shard}.${20 + (i % 12)}`,
       port: 50000 + i,
-      initial_user: USERS[i % USERS.length],
+      initial_user: user,
       initial_query_id: uuid(`p:${ctx.inst.index}:${i}`),
       interface: 1 + (i % 2),
       elapsed,
@@ -565,8 +567,8 @@ function processes(ctx: FixtureCtx): Row[] {
       query_kind: sample.kind,
       current_database: sample.databases[0],
       thread_ids: [10 + i, 20 + i, 30 + i],
-      client_name: 'ClickHouse client',
-      client_hostname: 'app-1',
+      client_name: i % 3 === 0 ? 'ClickHouse client' : i % 3 === 1 ? 'chmonitor' : 'Grafana',
+      client_hostname: `app-${(i % 9) + 1}`,
       os_user: 'app',
       distributed_depth: 0,
     }
