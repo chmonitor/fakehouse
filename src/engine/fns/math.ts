@@ -218,6 +218,7 @@ for (const [name, base] of [
       return T('UInt64')
     },
     run: (v, _a, _r, env) => {
+      if (base === 10n && Number.isNaN(toNumber(v[0]))) return narrow(0n)
       const n = big(v[0])
       const major = Number.parseInt(env.version, 10)
       const max = 2n ** 64n - 1n

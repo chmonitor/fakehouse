@@ -205,7 +205,8 @@ function gcd(a: bigint, b: bigint): bigint {
 }
 
 /** ln|Gamma(x)|: reflection below 0.5, upward shift to 15, then the Stirling series. */
-function lgamma(x: number): number {
+function lgamma(x: number, strict = false): number {
+  if (strict && Number.isInteger(x) && x < 0) return Number.NaN
   if (x === 1 || x === 2) return 0
   if (Number.isNaN(x)) return x
   if (x <= 0 && Number.isInteger(x)) return Number.POSITIVE_INFINITY
@@ -460,7 +461,11 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
   defaultValueOfArgumentType: { args: [1, 1], nulls: 'skip', ret: (a) => (a[0] as Arg).type, run: (_v, a) => defaultValue((a[0] as Arg).type) },
   isInfinite: { args: [1, 1], ret: typed('isInfinite', U8, numericOnly, 0), run: (v) => (Math.abs(toNumber(v[0])) === Number.POSITIVE_INFINITY ? 1 : 0) },
   exp2: { args: [1, 1], ret: typed('exp2', F64, (t) => numericOnly(t) || isDecimal(t), 0), run: (v) => 2 ** toNumber(v[0]) },
-  lgamma: { args: [1, 1], ret: typed('lgamma', F64, (t) => numericOnly(t) || isDecimal(t), 0), run: (v) => lgamma(toNumber(v[0])) },
+  lgamma: {
+    args: [1, 1],
+    ret: typed('lgamma', F64, (t) => numericOnly(t) || isDecimal(t), 0),
+    run: (v, _a, _r, env) => lgamma(toNumber(v[0]), major(env) >= 25),
+  },
   gcd: {
     args: [2, 2],
     ret: intRet('gcd', false),
