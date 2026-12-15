@@ -577,6 +577,29 @@ function hexText(x: unknown, t: CHType): string {
 
 const argText = (a: Arg | undefined): string | undefined => (a && typeof a.value === 'string' ? a.value : undefined)
 
+/** Modulo whose result has the sign of the divisor. */
+function positiveModulo(name: string): ScalarDef {
+  const modRet = (t1: CHType, t2: CHType): CHType => {
+    const [x, y] = [bare(t1), bare(t2)]
+    if (x.base === 'Array') return { base: 'Array', args: [modRet(inner(x), y)] }
+    if (isFloat(x) || isFloat(y) || isDecimal(x) || isDecimal(y)) return F64
+    if (isDate(x) || isDateTime(x) || isDate(y) || isDateTime(y)) return U8
+    return intType(false, Math.max(INT_BITS[x.base] ?? 8, INT_BITS[y.base] ?? 8))
+  }
+  const mod = (x: number, y: number) => ((x % y) + y) % y
+  return {
+    args: [2, 2],
+    ret: (a) => {
+      if (a.length < 2) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
+      return modRet((a[0] as Arg).type, (a[1] as Arg).type)
+    },
+    run: (v) => {
+      const y = toNumber(v[1])
+      return Array.isArray(v[0]) ? (v[0] as unknown[]).map((x) => mod(toNumber(x), y)) : mod(toNumber(v[0]), y)
+    },
+  }
+}
+
 export const FUNCTIONS: Record<string, ScalarDef> = {
   // Families in their own modules; definitions below take precedence.
   ...CONSTANTS_FUNCTIONS,
@@ -1005,6 +1028,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
     run: (v) => v[0],
   },
+  positiveModulo: positiveModulo('positiveModulo'),
+  positive_modulo: positiveModulo('positive_modulo'),
   normalizeQuery: {
     ret: fixed(S),
     run: (v) =>
