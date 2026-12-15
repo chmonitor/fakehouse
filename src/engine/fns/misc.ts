@@ -42,6 +42,7 @@ const KINDS: Record<string, (t: CHType) => boolean> = {
 /** Wrong argument count is error 42; `kinds` has a letter per position (see KINDS, else any type), a wrong kind is error 43. */
 function def(name: string, kinds: string, ret: CHType | ((a: Arg[]) => CHType), run: ScalarDef['run'], lo = kinds.length, hi = kinds.length): ScalarDef {
   return {
+    args: [lo, hi],
     ret: (a) => {
       if (a.length < lo || a.length > hi) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
       a.forEach((x, i) => {

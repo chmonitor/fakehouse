@@ -37,6 +37,8 @@
 "ch:00041_aggregation_remap#1",
 "ch:00044_sorting_by_string_descending#1",
 "ch:00045_sorting_by_fixed_string_descending#1",
+"ch:00049_any_left_join#1",
+"ch:00052_all_left_join#1",
 "ch:00054_join_string#1",
 "ch:00055_join_two_numbers#1",
 "ch:00056_join_number_string#1",
