@@ -703,6 +703,16 @@ function levenshtein(a: unknown[], b: unknown[]): number {
 }
 
 const TOKEN_SEP = /[^A-Za-z0-9\u0080-\u{10ffff}]/u
+/** The last label of a host, '' when there is none. */
+function tldText(s: string): string {
+  const host = s
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+    .split(/[/?#]/)[0]
+    ?.replace(/^.*@/, '')
+    .split(':')[0]
+  const i = (host ?? '').lastIndexOf('.')
+  return i >= 0 ? (host as string).slice(i + 1) : ''
+}
 function hasToken(ci: boolean): ScalarDef['run'] {
   return (v, _a, _r, env) => {
     const n = lower(str(v[1]), ci)
@@ -740,15 +750,12 @@ define({
   topLevelDomain: {
     args: [1, 1],
     ret: strs('topLevelDomain', S, 0),
-    run: (v) => {
-      const host = String(v[0])
-        .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
-        .split(/[/?#]/)[0]
-        ?.replace(/^.*@/, '')
-        .split(':')[0]
-      const i = (host ?? '').lastIndexOf('.')
-      return i >= 0 ? (host as string).slice(i + 1) : ''
-    },
+    run: (v) => tldText(String(v[0])),
+  },
+  topLevelDomainRFC: {
+    args: [1, 1],
+    ret: strs('topLevelDomainRFC', S, 0),
+    run: (v) => tldText(String(v[0])),
   },
   hasToken: { args: [2, 2], ret: strs('hasToken', U8, 0, 1), run: hasToken(false) },
   hasTokenCaseInsensitive: { args: [2, 2], ret: strs('hasTokenCaseInsensitive', U8, 0, 1), run: hasToken(true) },
