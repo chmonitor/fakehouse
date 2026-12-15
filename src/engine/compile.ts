@@ -817,7 +817,7 @@ function compileWindow(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   else if (['percent_rank', 'cume_dist'].includes(lower)) ret = T('Float64')
   else if (['laginframe', 'leadinframe', 'first_value', 'last_value', 'nth_value', 'any', 'anylast'].includes(lower) && !agg?.combinators.length)
     ret = removeLowCardinality((args[0] as Compiled).type)
-  else if (agg) ret = guarded(name, args.length, () => aggregateType(agg, argTypes, params))
+  else if (agg) ret = guarded(name, args.length, () => aggregateType(agg, argTypes, params, agg.combinators.length, sc.s.env))
   else throw new CHError(63, `Unknown aggregate function ${name}`)
   const slot: WindowSlot = {
     name,
@@ -868,7 +868,7 @@ function compileAggregate(e: Expr & { k: 'fn' }, sc: Scope, agg: ResolvedAgg): C
   if (e.distinct)
     r = r.base === 'count' && !r.combinators.length ? (resolveAggregate('uniqExact') as ResolvedAgg) : { ...r, combinators: [...r.combinators, 'Distinct'] }
   const types = args.map((a) => removeLowCardinality(a.type))
-  const ret = guarded(e.name, args.length, () => aggregateType(r, types, params))
+  const ret = guarded(e.name, args.length, () => aggregateType(r, types, params, r.combinators.length, sc.s.env))
   const env = sc.s.env
   return {
     type: ret,
@@ -1023,8 +1023,8 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     const st = a && !extra ? stateOf(a.type) : null
     if (!a || extra) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${e.args.length}, should be 1`)
     if (!st) throw new CHError(43, `Argument for function ${name} must have type AggregateFunction - state of aggregate function.`)
-    const type = aggregateType(st.r, st.args, st.params)
     const env = sc.s.env
+    const type = aggregateType(st.r, st.args, st.params, st.r.combinators.length, env)
     return { type, ev: (c) => runAggregate(st.r, stateRows(a.ev(c)), st.params, st.args, type, env) }
   }
   if (name === 'and' || name === 'or') return compileLogical(e, sc, name)

@@ -42,6 +42,8 @@ export interface RunResult {
 }
 
 const NUMBERS_CAP = 100_000
+/** An explicit LIMIT may read more than the default cap, up to this many rows. */
+const NUMBERS_LIMIT_CAP = 1_000_000
 
 /** The analyzer is on by default from 24.3 and can be switched off per query. */
 function analyzerOn(v: ClickHouseVersion, settings: Record<string, string>): boolean {
@@ -71,7 +73,7 @@ class FixtureCatalog implements Catalog {
     const ctx = this.ctx(s)
     if (db === 'system') {
       if (name === 'numbers' || name === 'numbers_mt' || name === 'zeros') {
-        const n = Math.min(limitHint ?? NUMBERS_CAP, NUMBERS_CAP)
+        const n = limitHint === undefined ? NUMBERS_CAP : Math.min(limitHint, NUMBERS_LIMIT_CAP)
         const col = name === 'zeros' ? 'zero' : 'number'
         return relation(
           [[col, name === 'zeros' ? 'UInt8' : 'UInt64']],

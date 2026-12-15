@@ -11,7 +11,8 @@ function lit(v: unknown, raw?: string): string {
   if (typeof v === 'number' && !Number.isFinite(v)) return v > 0 ? 'inf' : '-inf'
   if (typeof v === 'number') {
     // An integer literal keeps its text; a float one prints with a decimal point (0.0 is 0., 1e8 is 100000000.).
-    if (raw !== undefined && /^-?\d+$/.test(raw)) return raw
+    // A negative zero prints as 0: the server keeps the integer value, not the sign.
+    if (raw !== undefined && /^-?\d+$/.test(raw)) return Number(raw) === 0 ? '0' : raw
     if (raw !== undefined && /[.eE]/.test(raw)) {
       const t = floatText(v)
       return /[.eE]/.test(t) ? t : `${t}.`

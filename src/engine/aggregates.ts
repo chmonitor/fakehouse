@@ -41,7 +41,7 @@ export interface WindowState {
 }
 
 export interface AggDef {
-  ret: (args: CHType[], params: unknown[]) => CHType
+  ret: (args: CHType[], params: unknown[], env?: Env) => CHType
   run: (rows: unknown[][], params: unknown[], args: CHType[], env: Env) => unknown
   /**
    * Sliding-window state: when present, a frame that only moves forward reuses
@@ -246,6 +246,66 @@ function defaultOf(t: CHType): unknown {
   return 0
 }
 
+const M64 = (1n << 64n) - 1n
+
+/** ClickHouse's intHash64, the 64-bit MurmurHash3 finalizer. */
+function intHash64(x: bigint): bigint {
+  x ^= x >> 33n
+  x = (x * 0xff51afd7ed558ccdn) & M64
+  x ^= x >> 33n
+  x = (x * 0xc4ceb9fe1a85ec53n) & M64
+  x ^= x >> 33n
+  return x
+}
+
+/** The 32-bit hash a uniq sketch counts, or null for a value it hashes another way (floats, strings...). */
+function uniqHash(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isSafeInteger(v)) return null
+  return Number(intHash64(BigInt.asUintN(64, BigInt(v))) & 0xffffffffn) >>> 0
+}
+
+/** uniqCombined's HyperLogLogCounter estimate over 32-bit hashes, at precision K. */
+function hllEstimate(hashes: number[], K: number): number {
+  const m = 1 << K
+  const maxRank = 32 - K + 1
+  const regs = new Uint8Array(m)
+  for (const h of hashes) {
+    const rest = h >>> K
+    const rank = rest === 0 ? maxRank : Math.min(maxRank, 32 - Math.clz32(rest & -rest))
+    const b = h & (m - 1)
+    if (rank > (regs[b] as number)) regs[b] = rank
+  }
+  let sum = 0
+  let zeros = 0
+  for (const r of regs) {
+    sum += 2 ** -r
+    if (r === 0) zeros++
+  }
+  let e = ((0.7213 / (1 + 1.079 / m)) * m * m) / sum
+  if (e <= 2.5 * m) {
+    if (zeros) e = m * Math.log(m / zeros)
+  } else if (e > (1 / 30) * 2 ** 32) e = -(2 ** 32) * Math.log(1 - e / 2 ** 32)
+  return Math.round(e)
+}
+
+/** uniqCombined: exact distinct 32-bit hashes while the sketch is small, then HLL. */
+function uniqCombinedCount(rows: unknown[][], params: unknown[], args: CHType[]): number {
+  const exact = () => new Set(rows.map((r) => rowKey(r))).size
+  const t = args.length === 1 ? bare(args[0] as CHType) : null
+  if (!t || (t.base !== 'UInt64' && t.base !== 'Int64')) return exact()
+  const hashes: number[] = []
+  for (const r of rows) {
+    const h = uniqHash(r[0])
+    if (h === null) return exact()
+    hashes.push(h)
+  }
+  const K = params.length ? toNumber(params[0]) : 17
+  if (!(Number.isInteger(K) && K >= 1 && K <= 32)) return exact()
+  const distinct = new Set(hashes).size
+  // The sketch keeps an exact set until it holds 2^(K-4) distinct hashes.
+  return K >= 4 && distinct <= 2 ** (K - 4) ? distinct : hllEstimate(hashes, K)
+}
+
 export const AGGREGATES: Record<string, AggDef> = {
   count: { a: '?x', ret: () => U64, run: (rows) => rows.length, notNullable: true },
   sum: {
@@ -304,10 +364,18 @@ export const AGGREGATES: Record<string, AggDef> = {
   },
   uniq: { a: 'xx*', ret: () => U64, run: (rows) => new Set(rows.map((r) => rowKey(r))).size, notNullable: true },
   uniqExact: { a: 'xx*', ret: () => U64, run: (rows) => new Set(rows.map((r) => rowKey(r))).size, notNullable: true },
-  uniqCombined: { a: 'xx*', ret: () => U64, run: (rows) => new Set(rows.map((r) => rowKey(r))).size, notNullable: true },
+  uniqCombined: {
+    a: 'xx*',
+    ret: () => U64,
+    run: (rows, params, args) => uniqCombinedCount(rows, params, args),
+    notNullable: true,
+  },
   uniqHLL12: { a: 'xx*', ret: () => U64, run: (rows) => new Set(rows.map((r) => rowKey(r))).size, notNullable: true },
   groupArray: {
-    ret: (args) => ({ base: 'Array', args: [stripNullable(args[0] as CHType)] }),
+    ret: (args, params, env) => {
+      positiveParam('groupArray', params, env)
+      return { base: 'Array', args: [stripNullable(args[0] as CHType)] }
+    },
     run: (rows, params) => {
       const all = rows.map((r) => r[0])
       return params.length ? all.slice(0, toNumber(params[0])) : all
@@ -315,7 +383,10 @@ export const AGGREGATES: Record<string, AggDef> = {
     notNullable: true,
   },
   groupUniqArray: {
-    ret: (args) => ({ base: 'Array', args: [stripNullable(args[0] as CHType)] }),
+    ret: (args, params, env) => {
+      positiveParam('groupUniqArray', params, env)
+      return { base: 'Array', args: [stripNullable(args[0] as CHType)] }
+    },
     run: (rows) => {
       const seen = new Map<string, unknown>()
       for (const r of rows) seen.set(valueKey(r[0]), r[0])
@@ -674,6 +745,16 @@ AGGREGATES.exponentialMovingAverage = {
   },
 }
 
+// groupArraySample is not computed, but its parameters are checked before the "not implemented" error.
+AGGREGATES.groupArraySample = {
+  a: 'x*:1',
+  ret: (_args, params, env) => {
+    positiveParam('groupArraySample', params, env)
+    throw new CHError(48, 'fakehouse does not implement aggregate function groupArraySample')
+  },
+  run: () => null,
+}
+
 // Aggregates fakehouse does not compute: the server's argument checks, then error 48 (or the code after =).
 for (const s of (
   'MVTEncode groupFormat hierarchicalKMeans groupArraySample histogram meanZTest sequenceCount sequenceMatch sequenceMatchEvents ' +
@@ -765,6 +846,11 @@ function moving(avg: boolean): AggDef {
 function positive(name: string, n: unknown): true {
   if (!(Number.isInteger(n) && (n as number) > 0)) throw new CHError(36, `Parameter for aggregate function ${name} should be a positive integer`)
   return true
+}
+
+/** A max_elements parameter: 25.8 and later reject a non-positive one whatever its type; older servers did not. */
+function positiveParam(name: string, params: unknown[], env?: Env): void {
+  if (params.length && !(Number.parseInt(env?.version ?? '', 10) < 25)) positive(name, params[0])
 }
 
 /** regr_*(y, x) from the sums n, Σx, Σy, Σxy, Σx², Σy². */
@@ -1050,9 +1136,9 @@ function mergeSource(r: ResolvedAgg, n: number, args: CHType[]) {
 }
 
 /** Return type of an aggregate call; combinators apply from the outermost (last) one in. */
-export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[], n = r.combinators.length): CHType {
+export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[], n = r.combinators.length, env?: Env): CHType {
   const outer = r.combinators[n - 1]
-  const next = (a: CHType[], p = params) => aggregateType(r, a, p, n - 1)
+  const next = (a: CHType[], p = params) => aggregateType(r, a, p, n - 1, env)
   switch (outer) {
     case undefined: {
       // An argument that is only NULL makes every aggregate but count and uniq NULL.
@@ -1060,7 +1146,8 @@ export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[],
       checkArgs(r.base, r.def.a ?? 'x', args.map(stripLC), params)
       const ret = r.def.ret(
         args.map((t) => (r.def.nullAware ? t : stripNullable(t))),
-        params
+        params,
+        env
       )
       if (args.some((t) => hasNullable(t)) && !r.def.notNullable && !r.def.nullAware && !r.combinators.includes('OrDefault')) return makeNullable(ret)
       return ret
@@ -1087,7 +1174,7 @@ export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[],
       return { base: 'SimpleAggregateFunction', args: [{ lit: stateName(r, n - 1, []) }, next(args)] }
     case 'Merge': {
       const st = mergeSource(r, n, args)
-      return aggregateType(st.r, st.args, st.params)
+      return aggregateType(st.r, st.args, st.params, st.r.combinators.length, env)
     }
     case 'Resample':
       if (params.length < 3 || args.length < 2)
@@ -1144,12 +1231,14 @@ export function runAggregate(r: ResolvedAgg, rows: unknown[][], params: unknown[
     case 'OrDefault':
       return rows.length ? next(rows) : defaultOf(ret)
     case 'Resample': {
-      // One result per key range [start + i * step, start + (i + 1) * step).
+      // One result per key range [start + i * step, min(start + (i + 1) * step, end)): the last range stops at end.
       const [start, end, step] = params.slice(-3).map(toNumber) as [number, number, number]
       const key = rows.map((row) => toNumber(row[row.length - 1]))
       return Array.from({ length: Math.max(0, Math.ceil((end - start) / step)) }, (_, i) =>
         next(
-          rows.filter((_, j) => (key[j] as number) >= start + i * step && (key[j] as number) < start + (i + 1) * step).map((row) => row.slice(0, -1)),
+          rows
+            .filter((_, j) => (key[j] as number) >= start + i * step && (key[j] as number) < Math.min(start + (i + 1) * step, end))
+            .map((row) => row.slice(0, -1)),
           args.slice(0, -1),
           inner(bare(ret)),
           params.slice(0, -3)

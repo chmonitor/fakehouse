@@ -255,7 +255,8 @@ export function arithmeticType(op: string, a: CHType, b: CHType, major = 99): CH
       return intType(signedX || signedY, bits(x))
     case 'modulo':
       if (anyFloat) return F64
-      return intType(signedX, Math.min(bits(x), bits(y)) === bits(y) ? bits(y) : bits(y))
+      // The result takes the right operand's width, doubled to keep the sign when the left one is signed.
+      return intType(signedX, Math.min(64, bits(y) * (signedX ? 2 : 1)))
     case 'minus':
       if (anyFloat) return T(size >= 64 || !(isFloat(x) && isFloat(y)) ? 'Float64' : 'Float64')
       return intType(true, next(size))

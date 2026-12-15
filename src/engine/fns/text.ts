@@ -411,7 +411,7 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
   },
   arrayReduce: {
     args: [1, Number.POSITIVE_INFINITY],
-    ret: (a) => {
+    ret: (a, env) => {
       const name = a[0]?.konst && typeof a[0].value === 'string' ? a[0].value : undefined
       if (name === undefined) throw new CHError(44, 'First argument for function arrayReduce must be constant string: name of aggregate function')
       arrs('arrayReduce', S, ...a.slice(1).map((_, i) => i + 1))(a)
@@ -421,7 +421,9 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
       return aggregateType(
         r,
         a.slice(1).map((x) => inner(bare(x.type))),
-        params
+        params,
+        r.combinators.length,
+        env
       )
     },
     run: (v, a, ret, env) => {
