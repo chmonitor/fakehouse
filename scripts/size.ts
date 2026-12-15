@@ -12,10 +12,11 @@ import { mkdtempSync, readdirSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const SCRIPT_GZIP_KIB = 270
+const SCRIPT_GZIP_KIB = 280
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
-const SOURCE_KIB = 715
+// Raised to 785 KiB for the H3 engine: the index/coordinate algorithms plus the H3 library's lookup tables.
+const SOURCE_KIB = 785
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

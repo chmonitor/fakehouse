@@ -1410,3 +1410,66 @@ for (const [name, def] of Object.entries(TEXT_FUNCTIONS)) {
     return ret(a, env)
   }
 }
+
+/** normalizeQuery[KeepNames]: literals become placeholders, a comma list of them collapses to `?..`, and (unless names are kept) generated-looking names become `` `?` ``. */
+export function normalizeQueryText(query: string, keepNames: boolean, absorbSign = true): string {
+  let out = ''
+  let i = 0
+  const ws = () => {
+    if (out && !out.endsWith(' ')) out += ' '
+  }
+  // A name with a three-digit run, or a quoted name longer than five bytes, is an auto-generated name.
+  const name = (text: string, quoted: boolean) => (!keepNames && (/\d{3}/.test(text) || (quoted && text.length > 5)) ? '`?`' : quoted ? `\`${text}\`` : text)
+  while (i < query.length) {
+    const c = query[i] as string
+    if (/\s/.test(c)) {
+      ws()
+      i++
+    } else if (c === '-' && query[i + 1] === '-') {
+      const end = query.indexOf('\n', i)
+      i = end < 0 ? query.length : end
+    } else if (c === '/' && query[i + 1] === '*') {
+      const end = query.indexOf('*/', i + 2)
+      i = end < 0 ? query.length : end + 2
+    } else if (c === "'") {
+      let j = i + 1
+      while (j < query.length && query[j] !== "'") j += query[j] === '\\' ? 2 : 1
+      out += '?'
+      i = j + 1
+    } else if (c === '`' || c === '"') {
+      let j = i + 1
+      let text = ''
+      while (j < query.length && query[j] !== c) {
+        if (query[j] === '\\' && j + 1 < query.length) {
+          text += query[j + 1]
+          j += 2
+        } else text += query[j++]
+      }
+      out += name(text, true)
+      i = j + 1
+    } else if (c === '$') {
+      const open = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(query.slice(i))
+      const close = open ? query.indexOf(open[0] as string, i + (open[0] as string).length) : -1
+      if (close < 0) {
+        out += c
+        i++
+      } else {
+        out += '?'
+        i = close + (open?.[0].length as number)
+      }
+    } else if (/[0-9]/.test(c) || (c === '.' && /[0-9]/.test(query[i + 1] ?? ''))) {
+      const m = /^(?:0[xX][0-9a-fA-F]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)/.exec(query.slice(i))
+      out += '?'
+      i += m ? (m[0] as string).length : 1
+    } else if (/[A-Za-z_]/.test(c)) {
+      const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(query.slice(i))
+      out += name(m?.[0] as string, false)
+      i += m ? (m[0] as string).length : 1
+    } else {
+      out += c
+      i++
+    }
+  }
+  // Before 24 a signed placeholder starts a new run instead of joining the previous one.
+  return absorbSign ? out.replace(/([+-]?\?)((?:\s*,\s*[+-]?\?)+)/g, '$1..') : out.replace(/([+-]?\?)((?:\s*,\s*\?)+)/g, '$1..')
+}

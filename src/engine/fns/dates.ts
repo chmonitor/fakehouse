@@ -95,7 +95,8 @@ const compact = (name: string, time: boolean): ScalarDef => ({
   },
   run: (v, a, _r, env) => {
     const tz = zone(a, 1, env)
-    const c = civil(toEpochSeconds(v[0], (a[0] as Arg).type, tz), tz)
+    // 23.3 rounds to the nearest second; later versions truncate.
+    const c = civil(major(env) < 24 && time ? Math.round(toEpochSeconds(v[0], (a[0] as Arg).type, tz)) : toEpochSeconds(v[0], (a[0] as Arg).type, tz), tz)
     const d = c.y * 10000 + c.m * 100 + c.d
     return time ? d * 1e6 + c.h * 1e4 + c.mi * 100 + c.s : d
   },
@@ -135,8 +136,12 @@ function fromCompact(name: string, kind: string): ScalarDef {
 
 /** makeDate and makeDate32: (year, month, day) or (year, day of year). */
 const makeDate = (name: string, wideDate: boolean): ScalarDef => ({
-  ret: (a) => {
-    sig(name, a, 2, 3)
+  ret: (a, env) => {
+    // Before 24 the (year, day of year) form does not exist, and arity is checked before types.
+    sig(name, a, env && major(env) < 24 ? 3 : 2, 3)
+    // 23.3 refuses NULL arguments as an arity error; later versions return NULL.
+    if (env && major(env) < 24 && a.some((x) => bare(x.type).base === 'Nullable'))
+      throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
     for (let i = 0; i < a.length; i++) check(name, a, i, 'num')
     return T(wideDate ? 'Date32' : 'Date')
   },
@@ -208,14 +213,18 @@ const age: ScalarDef = {
       const p = civil(x, tz)
       const q = civil(y, tz)
       let months = (q.y - p.y) * 12 + q.m - p.m
-      const rest = (q.d - p.d) * DAY + mod(q.local, DAY) - mod(p.local, DAY)
+      // From 24 the time of day is compared with its fraction: civil() drops sub-second parts.
+      const frac = major(env) >= 24
+      const rest = (q.d - p.d) * DAY + mod(q.local + (frac ? y - Math.floor(y) : 0), DAY) - mod(p.local + (frac ? x - Math.floor(x) : 0), DAY)
       if (months > 0 && rest < 0) months--
       else if (months < 0 && rest > 0) months++
       return Math.trunc(months / (unit === 'year' ? 12 : unit === 'quarter' ? 3 : 1))
     }
     const size = UNIT_SECONDS[unit]
     if (!size || (size < 1 && major(env) < 24)) throw new CHError(36, `Function age does not support '${unit}' unit`)
-    const q = (y - x) / size
+    // 23.3 drops the sub-second part of both values (truncating, not flooring) before subtracting.
+    const whole = major(env) < 24 ? Math.trunc : (n: number) => n
+    const q = (whole(y) - whole(x)) / size
     // DateTime64 values are floats: 5.1 s / 1 ms can come out as 5099.9999.
     return Math.trunc(size < 1 ? Math.round(q * 1e3) / 1e3 : q)
   },
@@ -230,6 +239,11 @@ const dateTrunc: ScalarDef = {
     check('dateTrunc', a, 1, 'time')
     const t = (a[1] as Arg).type
     const base = bare(t).base
+    // Date32 became an argument in 25.x; 23.3 reports it as a bad argument, 24.x as an illegal type.
+    if (base === 'Date32' && env) {
+      if (major(env) < 24) throw new CHError(36, 'Illegal type Date32 of argument of function dateTrunc')
+      if (major(env) < 25) throw wrong('dateTrunc', 1)
+    }
     // Before 25.x a DateTime64 truncates to Date or DateTime; from 25.x to Date32 or DateTime64(0).
     const old = env && major(env) < 25
     if (START[u[0]?.toUpperCase() + u.slice(1)]) return T(wide(t) && !(old && base === 'DateTime64') ? 'Date32' : 'Date')

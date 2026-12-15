@@ -45,7 +45,7 @@ import { DATES_FUNCTIONS } from './fns/dates'
 import { HASH_FUNCTIONS } from './fns/hash'
 import { MATH_FUNCTIONS } from './fns/math'
 import { MISC_FUNCTIONS } from './fns/misc'
-import { TEXT_FUNCTIONS } from './fns/text'
+import { normalizeQueryText, TEXT_FUNCTIONS } from './fns/text'
 import { floatText, valueText } from './text'
 import { civil, compareValues, DAY, parseDate, parseDateTime, roundDecimal, scaleRound, toEpochSeconds, toNumber, truthy, tzOffset } from './values'
 
@@ -241,6 +241,17 @@ function intervalSeconds(t: CHType): number {
     IntervalWeek: 7 * DAY,
   }
   return m[bare(t).base] ?? 0
+}
+
+const CAL_UNITS = new Set(['Year', 'Quarter', 'Month', 'Week'])
+const intervalKind = (a: Arg[]) => bare((a[1] as Arg).type).base.replace(/^Interval/, '')
+/** Start of the calendar unit containing day number d (weeks start on Monday). */
+function startOfCalendar(d: number, kind: string): number {
+  if (kind === 'Week') return d - ((((d + 3) % 7) + 7) % 7)
+  const t = new Date(d * DAY * 1000)
+  const y = t.getUTCFullYear()
+  const m = t.getUTCMonth()
+  return Date.UTC(y, kind === 'Year' ? 0 : kind === 'Quarter' ? m - (m % 3) : m, 1) / 1000 / DAY
 }
 
 function addInterval(v: number, vt: CHType, n: number, it: CHType, sign: number, rt: CHType, tz: string): number {
@@ -1257,15 +1268,39 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   toStartOfHour: startOf(3600),
   toStartOfDay: startOf(DAY),
   toStartOfInterval: {
-    ret: (a) => (isDate((a[0] as Arg).type) ? T('Date') : bare((a[0] as Arg).type)),
-    run: (v, a, _r, env) => {
-      const unit = bare((a[1] as Arg).type).base
-      const step = intervalSeconds((a[1] as Arg).type) * toNumber(v[1])
+    ret: (a, env) => {
       const t = (a[0] as Arg).type
+      if (!isDate(t)) {
+        // A sub-second interval truncates a DateTime64 to the interval's own precision.
+        const pm: Record<string, number> = { Nanosecond: 9, Microsecond: 6, Millisecond: 3 }
+        const p = pm[intervalKind(a)] ?? 0
+        if (p && bare(t).base === 'DateTime64') {
+          const tz = typeTimezone(t) ?? (a[2]?.value as string)
+          return T(`DateTime64(${p}${tz ? `, '${tz}'` : ''})`)
+        }
+        return bare(t)
+      }
+      const kind = intervalKind(a)
+      // Date32 became a toStartOfInterval argument in 25.x.
+      if (bare(t).base === 'Date32' && env && Number.parseInt(env.version, 10) < 25)
+        throw new CHError(43, 'Illegal type of argument #1 of function toStartOfInterval')
+      if (CAL_UNITS.has(kind)) return T('Date')
+      if (kind === 'Day') return T('DateTime')
+      throw new CHError(43, 'Illegal type of argument #2 of function toStartOfInterval')
+    },
+    run: (v, a, _r, env) => {
+      const t = (a[0] as Arg).type
+      const kind = intervalKind(a)
+      const count = toNumber(v[1])
       if (isDate(t)) {
         const d = toNumber(v[0])
+        if (count === 1) {
+          if (CAL_UNITS.has(kind)) return startOfCalendar(d, kind)
+          if (kind === 'Day') return d * DAY
+        }
+        const step = intervalSeconds((a[1] as Arg).type) * count
         // Weeks are Monday-anchored, unlike the epoch-day grid.
-        if (/Week$/.test(unit)) {
+        if (kind === 'Week') {
           const monday = d - ((((d + 3) % 7) + 7) % 7)
           return monday + Math.floor((d - monday) / (step / DAY)) * (step / DAY)
         }
@@ -1273,6 +1308,12 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       }
       const tz = argText(a[2]) ?? env.tz
       const secs = toEpochSeconds(v[0], t, tz)
+      const step = intervalSeconds((a[1] as Arg).type) * count
+      // Sub-second intervals truncate a DateTime64 to the interval's precision.
+      if (bare(t).base === 'DateTime64' && step < 1) {
+        const k = 10 ** (kind === 'Nanosecond' ? 9 : kind === 'Microsecond' ? 6 : 3)
+        return (Math.floor((secs * k) / count) * count) / k
+      }
       const off = tzOffset(secs, tz)
       return Math.floor((secs + off) / step) * step - off
     },
@@ -1301,20 +1342,49 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   dateDiff: {
     ret: fixed(I64),
     run: (v, a, _r, env) => {
-      const unit = str(v[0]).toLowerCase().replace(/s$/, '')
-      const x = toEpochSeconds(v[1], (a[1] as Arg).type, env.tz)
-      const y = toEpochSeconds(v[2], (a[2] as Arg).type, env.tz)
-      const sizes: Record<string, number> = { microsecond: 1e-6, millisecond: 1e-3, second: 1, minute: 60, hour: 3600, day: DAY, week: 7 * DAY }
+      const raw = str(v[0])
+      // 23.3 only knows the singular unit names.
+      if (env && Number.parseInt(env.version, 10) < 24 && raw.length > 1 && /s$/i.test(raw))
+        throw new CHError(36, `Function dateDiff does not support '${raw}' unit`)
+      const unit = raw.toLowerCase().replace(/s$/, '')
+      const xt = (a[1] as Arg).type
+      const yt = (a[2] as Arg).type
+      const tz = (a[3]?.value as string) ?? typeTimezone(xt) ?? env.tz
+      const x = toEpochSeconds(v[1], xt, tz)
+      const y = toEpochSeconds(v[2], yt, tz)
+      const sizes: Record<string, number> = {
+        nanosecond: 1e-9,
+        microsecond: 1e-6,
+        millisecond: 1e-3,
+        second: 1,
+        minute: 60,
+        hour: 3600,
+        day: DAY,
+        week: 7 * DAY,
+      }
       if (unit === 'month' || unit === 'year' || unit === 'quarter') {
-        const cx = civil(x, env.tz)
-        const cy = civil(y, env.tz)
-        const months = (cy.y - cx.y) * 12 + (cy.m - cx.m)
-        return unit === 'month' ? months : unit === 'quarter' ? Math.trunc(months / 3) : cy.y - cx.y
+        const cx = civil(x, tz)
+        const cy = civil(y, tz)
+        // Quarter counts quarter boundaries, like month counts month boundaries.
+        if (unit === 'quarter') return cy.y * 4 + Math.floor((cy.m - 1) / 3) - (cx.y * 4 + Math.floor((cx.m - 1) / 3))
+        const months = (cy.y - cx.y) * 12 + cy.m - cx.m
+        return unit === 'month' ? months : cy.y - cx.y
       }
       const size = sizes[unit]
-      if (!size) throw new CHError(36, `Function dateDiff does not support '${str(v[0])}' unit`)
-      if (size >= 1) return Math.floor((y + tzOffset(y, env.tz)) / size) - Math.floor((x + tzOffset(x, env.tz)) / size)
-      return Math.round((y - x) / size)
+      if (!size) throw new CHError(36, `Function dateDiff does not support '${raw}' unit`)
+      if (unit === 'week' || unit === 'day') {
+        const day = (s: number) => Math.floor((s + tzOffset(s, tz)) / DAY)
+        const dx = day(x)
+        const dy = day(y)
+        // Weeks start on Monday. Before 1970 the week counter behaves like the plain epoch grid.
+        if (unit === 'week')
+          return dx < 0 || dy < 0
+            ? Math.floor((y + tzOffset(y, tz)) / (7 * DAY)) - Math.floor((x + tzOffset(x, tz)) / (7 * DAY))
+            : Math.floor((dy + 3) / 7) - Math.floor((dx + 3) / 7)
+        return dy - dx
+      }
+      if (size >= 1) return Math.floor(y / size) - Math.floor(x / size)
+      return Math.round((y - x) * (unit === 'nanosecond' ? 1e9 : unit === 'microsecond' ? 1e6 : 1e3))
     },
   },
   timezone: { ret: fixed(S), run: (_v, _a, _r, env) => env.tz },
@@ -1478,26 +1548,14 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   subtractTupleOfIntervals: tupleOfIntervalsDef('subtractTupleOfIntervals', -1),
   normalizeQuery: {
     ret: fixed(S),
-    run: (v) =>
-      str(v[0])
-        .replace(/'(?:[^'\\]|\\.)*'/g, '?')
-        .replace(/\b\d+(\.\d+)?\b/g, '?')
-        .replace(/\(\s*\?(\s*,\s*\?)+\s*\)/g, '(?..)')
-        .replace(/\s+/g, ' ')
-        .trim(),
+    run: (v, _a, _r, env) => normalizeQueryText(str(v[0]), false, Number.parseInt(env.version, 10) >= 24),
   },
   normalizeQueryKeepNames: {
     ret: (a) => {
       if (!a.length) throw new CHError(42, "Number of arguments for function normalizeQueryKeepNames doesn't match: passed 0")
       return S
     },
-    run: (v) =>
-      str(v[0])
-        .replace(/'(?:[^'\\]|\\.)*'/g, '?')
-        .replace(/\b\d+(\.\d+)?\b/g, '?')
-        .replace(/\(\s*\?(\s*,\s*\?)+\s*\)/g, '(?..)')
-        .replace(/\s+/g, ' ')
-        .trim(),
+    run: (v) => normalizeQueryText(str(v[0]), true),
   },
   normalizedQueryHash: { ret: fixed(U64), run: (v) => hash64(str(v[0])) },
   demangle: { ret: fixed(S), run: (v) => str(v[0]) },

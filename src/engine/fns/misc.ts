@@ -31,6 +31,19 @@ import {
 import type { Arg, Env, ScalarDef } from '../functions'
 import { civil, DAY, formatDate, parseDate, parseDateTime, toEpochSeconds, toNumber, tzOffset } from '../values'
 import { DATES_FUNCTIONS } from './dates'
+import { H3_CORE } from './h3'
+import {
+  H3_AREA_KM2_V3,
+  H3_AREA_KM2_V4,
+  H3_AREA_M2_V3,
+  H3_AREA_M2_V4,
+  H3_EDGE_ANGLE_V3,
+  H3_EDGE_ANGLE_V4,
+  H3_EDGE_KM_V3,
+  H3_EDGE_KM_V4,
+  H3_EDGE_M_V3,
+  H3_EDGE_M_V4,
+} from './h3-tables'
 import { AS, F64, MONTHS, narrow, S, U32, U64 } from './util'
 
 const utcDay = (y: number, m = 0, d = 1) => Date.UTC(y, m, d) / 1000 / DAY
@@ -544,27 +557,6 @@ const isPrimeN = (n: bigint) => {
     : 0
 }
 
-// H3's average hexagon sizes per resolution, from the library constants: v3 until 26.x, v4 from 26.x (edge lengths in km, areas in km2).
-const H3_EDGE = [
-  [
-    1107.712591, 418.6760055, 158.2446558, 59.81085794, 22.6063794, 8.544408276, 3.229482772, 1.220629759, 0.461354684, 0.174375668, 0.065907807, 0.024910561,
-    0.009415526, 0.003559893, 0.001348575, 0.000509713,
-  ],
-  [
-    1281.256011, 483.0568391, 182.5129565, 68.97922179, 26.07175968, 9.85409099, 3.724532667, 1.406475763, 0.53141401, 0.200786148, 0.075863783, 0.028663897,
-    0.010830188, 0.00409201, 0.0015461, 0.000584169,
-  ],
-]
-const H3_AREA = [
-  [
-    4250546.848, 607220.9782, 86745.85403, 12392.26486, 1770.323552, 252.9033645, 36.1290521, 5.1612932, 0.7373276, 0.1053325, 0.0150475, 0.0021496, 0.0003071,
-    0.0000439, 0.0000063, 0.0000009,
-  ],
-  [
-    4357449.416078383, 609788.4417941332, 86801.78039899, 12393.43465509, 1770.347654491, 252.903858182, 36.12906216, 5.161293359717191, 0.737327598,
-    0.105332513, 0.015047502, 0.002149643, 0.000307092, 0.00004387, 0.000006267, 0.000000895,
-  ],
-]
 /** h3HexAreaKm2, h3EdgeLengthKm, ... : a per-resolution lookup, picking the table of the server version. */
 const h3Table = (name: string, ret: CHType, f: (res: number, v4: number) => number | bigint): ScalarDef =>
   def(name, 'n', ret, (v, _a, _r, env) => {
@@ -817,6 +809,13 @@ function hilbert(v: bigint[]): bigint {
 }
 
 /** An H3 index is 64 bits: mode and resolution and base cell, then 15 three-bit digits. */
+const h3v4 = (env: Env) => Number.parseInt(env.version, 10) >= 26
+const H3_DEG = 180 / Math.PI
+/** h3ToGeo returned (longitude, latitude) until 25.x, when it became (latitude, longitude). */
+const latFirst = (version: string) => {
+  const [major, minor] = version.split('.').map((x) => Number.parseInt(x, 10))
+  return (major as number) > 25 || ((major as number) === 25 && (minor as number) >= 8)
+}
 const h3Bits = (name: string, f: (i: bigint) => number): ScalarDef => ({
   ret: (a) => {
     if (a.length !== 1) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
@@ -826,12 +825,21 @@ const h3Bits = (name: string, f: (i: bigint) => number): ScalarDef => ({
   },
   run: (v) => f(BigInt(v[0] as number)),
 })
-const h3Res = (i: bigint) => Number((i >> 52n) & 15n)
-const h3Valid = (i: bigint) => {
-  const r = h3Res(i)
-  const digits = Array.from({ length: 15 }, (_, k) => Number((i >> BigInt(3 * (14 - k))) & 7n))
-  const head = i >> 56n === 8n // top bit and reserved bits clear, mode 1: 0b0000_1000 in the top byte
-  return head && ((i >> 45n) & 127n) < 122n && r < 16 && digits.every((d, k) => (k < r ? d < 7 : d === 7)) ? 1 : 0
+const h3Res = (i: bigint) => H3_CORE.getRes(i)
+const h3Valid = (i: bigint) => (H3_CORE.isValidCell(i) ? 1 : 0)
+/** A UInt64 H3 value: stay a bigint when it does not fit a double exactly. */
+const h3u = (x: bigint) => narrow(x)
+const h3uArray = (a: bigint[]) => a.map(h3u)
+/** index -> index function with one UInt64 argument. */
+const h3u64 = (f: (h: bigint, env: Env) => bigint): ScalarDef => ({
+  args: [1, 1],
+  nulls: 'skip',
+  ret: (a) => (isNothing((a[0] as Arg).type) ? T('Nullable(Nothing)') : U64),
+  run: (v, _a, _r, env) => (v[0] === null ? null : h3u(f(BigInt(v[0] as number), env))),
+})
+/** Object-style definitions still need the zero-argument case to be error 42. */
+const needArgs = (name: string, n: number) => (a: Arg[]) => {
+  if (a.length !== n) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
 }
 
 export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
@@ -852,16 +860,15 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
       return U8
     },
   },
-  h3HexAreaKm2: h3Table('h3HexAreaKm2', F64, (r, v) => H3_AREA[v]![r]!),
-  h3EdgeLengthKm: h3Table('h3EdgeLengthKm', F64, (r, v) => H3_EDGE[v]![r]!),
-  h3EdgeLengthM: h3Table('h3EdgeLengthM', F64, (r, v) => +((H3_EDGE[v]![r] as number) * 1000).toPrecision(15)),
-  h3HexAreaM2: h3Table('h3HexAreaM2', F64, (r, v) => (r < 2 && !v ? [4.25055e12, 6.07221e11][r]! : +((H3_AREA[v]![r] as number) * 1e6).toPrecision(15))),
-  h3EdgeAngle: h3Table('h3EdgeAngle', F64, (r, v) =>
-    v
-      ? (+((H3_EDGE[1]![r] as number) * 1000).toPrecision(15) * 180) / Math.PI / 6371007.180918475
-      : ((H3_EDGE[0]![r] as number) * 180) / Math.PI / 6371.007180918475
-  ),
-  h3NumHexagons: h3Table('h3NumHexagons', T('Int64'), (r) => 2 + 120 * 7 ** r),
+  h3HexAreaKm2: h3Table('h3HexAreaKm2', F64, (r, v) => (v ? H3_AREA_KM2_V4 : H3_AREA_KM2_V3)[r] as number),
+  h3EdgeLengthKm: h3Table('h3EdgeLengthKm', F64, (r, v) => (v ? H3_EDGE_KM_V4 : H3_EDGE_KM_V3)[r] as number),
+  h3EdgeLengthM: h3Table('h3EdgeLengthM', F64, (r, v) => (v ? H3_EDGE_M_V4 : H3_EDGE_M_V3)[r] as number),
+  h3HexAreaM2: h3Table('h3HexAreaM2', F64, (r, v) => (v ? H3_AREA_M2_V4 : H3_AREA_M2_V3)[r] as number),
+  h3EdgeAngle: h3Table('h3EdgeAngle', F64, (r, v) => (v ? H3_EDGE_ANGLE_V4 : H3_EDGE_ANGLE_V3)[r] as number),
+  h3NumHexagons: h3Table('h3NumHexagons', T('Int64'), (r) => {
+    if (r > 15) throw new CHError(69, 'Argument `resolution` of function h3NumHexagons must be in the range [0, 15]')
+    return 2 + 120 * 7 ** r
+  }),
   JSONLength: def(
     'JSONLength',
     's',
@@ -962,6 +969,142 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   h3GetBaseCell: h3Bits('h3GetBaseCell', (i) => Number((i >> 45n) & 127n)),
   h3IsResClassIII: h3Bits('h3IsResClassIII', (i) => h3Res(i) & 1),
   h3IsValid: h3Bits('h3IsValid', h3Valid),
+  h3IsPentagon: h3Bits('h3IsPentagon', (i) => (H3_CORE.isPentagon(i) ? 1 : 0)),
+  h3ToString: def('h3ToString', 'n', S, (v) => H3_CORE.h3ToString(BigInt(v[0] as number))),
+  stringToH3: def('stringToH3', 's', U64, (v) => h3u(H3_CORE.stringToH3(v[0] as string))),
+  h3ToParent: def('h3ToParent', 'nn', U64, (v) => h3u(H3_CORE.h3ToParent(BigInt(v[0] as number), toNumber(v[1])))),
+  h3ToChildren: {
+    args: [2, 2],
+    ret: (a) => {
+      needArgs('h3ToChildren', 2)(a)
+      return T('Array(UInt64)')
+    },
+    run: (v) => h3uArray(H3_CORE.h3ToChildren(BigInt(v[0] as number), toNumber(v[1]))),
+  },
+  h3ToCenterChild: def('h3ToCenterChild', 'nn', U64, (v) => h3u(H3_CORE.h3ToCenterChild(BigInt(v[0] as number), toNumber(v[1])))),
+  h3GetRes0Indexes: { args: [0, 0], ret: () => T('Array(UInt64)'), run: () => h3uArray(H3_CORE.res0Indexes()) },
+  h3GetPentagonIndexes: { args: [1, 1], ret: () => T('Array(UInt64)'), run: (v) => h3uArray(H3_CORE.pentagonIndexes(toNumber(v[0]))) },
+  h3IndexesAreNeighbors: def('h3IndexesAreNeighbors', 'nn', U8, (v) => H3_CORE.areNeighbors(BigInt(v[0] as number), BigInt(v[1] as number))),
+  geoToH3: def('geoToH3', 'nnn', U64, (v) => h3u(H3_CORE.geoToH3((toNumber(v[0]) * Math.PI) / 180, (toNumber(v[1]) * Math.PI) / 180, toNumber(v[2])))),
+  h3ToGeo: {
+    ret: (_a, env) => (latFirst(env?.version ?? '0') ? T('Tuple(latitude Float64, longitude Float64)') : T('Tuple(longitude Float64, latitude Float64)')),
+    run: (v, _a, _r, env) => {
+      const [lat, lng] = H3_CORE.h3ToGeo(BigInt(v[0] as number)).map((x) => (x * 180) / Math.PI)
+      return latFirst(env.version) ? [lat, lng] : [lng, lat]
+    },
+  },
+  h3GetDestinationIndexFromUnidirectionalEdge: h3u64((h, env) => {
+    if (h3v4(env) && !H3_CORE.isEdgeValid(h)) throw new CHError(117, `Invalid H3 edge index: ${h}`)
+    return H3_CORE.edgeDestination(h)
+  }),
+  h3GetOriginIndexFromUnidirectionalEdge: h3u64((h, env) => {
+    if (h3v4(env) && !H3_CORE.isEdgeValid(h)) throw new CHError(117, `Invalid H3 edge index: ${h}`)
+    return H3_CORE.edgeOrigin(h)
+  }),
+  h3GetIndexesFromUnidirectionalEdge: {
+    args: [1, 1],
+    ret: (a) => {
+      needArgs('h3GetIndexesFromUnidirectionalEdge', 1)(a)
+      return T('Tuple(origin UInt64, destination UInt64)')
+    },
+    run: (v, _a, _r, env) => {
+      const e = BigInt(v[0] as number)
+      if (h3v4(env) && !H3_CORE.isEdgeValid(e)) throw new CHError(117, `Invalid H3 edge index: ${e}`)
+      return [h3u(H3_CORE.edgeOrigin(e)), h3u(H3_CORE.edgeDestination(e))]
+    },
+  },
+  h3GetUnidirectionalEdgesFromHexagon: {
+    args: [1, 1],
+    ret: (a) => {
+      needArgs('h3GetUnidirectionalEdgesFromHexagon', 1)(a)
+      return T('Array(UInt64)')
+    },
+    run: (v, _a, _r, env) => {
+      const h = BigInt(v[0] as number)
+      if (h3v4(env) && !H3_CORE.isValidCell(h)) throw new CHError(117, `Invalid H3 cell index: ${h}`)
+      return h3uArray(H3_CORE.edgesFromHexagon(h))
+    },
+  },
+  h3GetUnidirectionalEdge: def('h3GetUnidirectionalEdge', 'nn', U64, (v, _a, _r, env) => {
+    const [o, d] = [BigInt(v[0] as number), BigInt(v[1] as number)]
+    if (!H3_CORE.isValidCell(o)) throw new CHError(h3v4(env) ? 117 : 43, `Invalid origin H3 index: ${o}`)
+    if (!H3_CORE.isValidCell(d)) throw new CHError(h3v4(env) ? 117 : 43, `Invalid destination H3 index: ${d}`)
+    return h3u(H3_CORE.h3UnidirectionalEdge(o, d))
+  }),
+  h3UnidirectionalEdgeIsValid: h3Bits('h3UnidirectionalEdgeIsValid', (i) => (H3_CORE.isEdgeValid(i) ? 1 : 0)),
+  h3Line: {
+    args: [2, 2],
+    ret: (a) => {
+      needArgs('h3Line', 2)(a)
+      return T('Array(UInt64)')
+    },
+    run: (v) => {
+      const [a, b] = [BigInt(v[0] as number), BigInt(v[1] as number)]
+      const line = H3_CORE.h3Line(a, b)
+      if (!line.length) throw new CHError(117, `Line cannot be computed between start H3 index ${a} and end H3 index ${b}`)
+      return h3uArray(line)
+    },
+  },
+  h3Distance: def('h3Distance', 'nn', T('Int64'), (v) => H3_CORE.h3Distance(BigInt(v[0] as number), BigInt(v[1] as number)) + 1 || -1),
+  h3GetFaces: {
+    args: [1, 1],
+    ret: (a) => {
+      needArgs('h3GetFaces', 1)(a)
+      return T('Array(UInt8)')
+    },
+    run: (v) => H3_CORE.getFaces(BigInt(v[0] as number)),
+  },
+  h3CellAreaRads2: def('h3CellAreaRads2', 'n', F64, (v) => H3_CORE.cellAreaRads2(BigInt(v[0] as number))),
+  h3CellAreaM2: def('h3CellAreaM2', 'n', F64, (v) => H3_CORE.cellAreaM2(BigInt(v[0] as number))),
+  h3ExactEdgeLengthRads: def('h3ExactEdgeLengthRads', 'n', F64, (v) => H3_CORE.exactEdgeLengthRads(BigInt(v[0] as number))),
+  h3ExactEdgeLengthKm: def('h3ExactEdgeLengthKm', 'n', F64, (v) => H3_CORE.exactEdgeLengthKm(BigInt(v[0] as number))),
+  h3ExactEdgeLengthM: def('h3ExactEdgeLengthM', 'n', F64, (v) => H3_CORE.exactEdgeLengthM(BigInt(v[0] as number))),
+  h3GetUnidirectionalEdgeBoundary: {
+    args: [1, 1],
+    ret: (a) => {
+      needArgs('h3GetUnidirectionalEdgeBoundary', 1)(a)
+      return T('Array(Tuple(Float64, Float64))')
+    },
+    run: (v, _a, _r, env) => {
+      const e = BigInt(v[0] as number)
+      if (h3v4(env) && !H3_CORE.isEdgeValid(e)) throw new CHError(117, `Invalid H3 edge index: ${e}`)
+      return H3_CORE.edgeBoundary(e).map(([lat, lng]) => [lat * H3_DEG, lng * H3_DEG])
+    },
+  },
+  h3ToGeoBoundary: {
+    args: [1, 1],
+    ret: (a) => {
+      needArgs('h3ToGeoBoundary', 1)(a)
+      return T('Array(Tuple(Float64, Float64))')
+    },
+    run: (v) => H3_CORE.cellBoundary(BigInt(v[0] as number)).map(([lat, lng]) => [lat * H3_DEG, lng * H3_DEG]),
+  },
+  h3kRing: {
+    args: [2, 2],
+    ret: (a) => {
+      needArgs('h3kRing', 2)(a)
+      return T('Array(UInt64)')
+    },
+    run: (v, _a, _r, env) => {
+      const k = toNumber(v[1])
+      if (!Number.isInteger(k) || k < 0) throw new CHError(43, 'Second argument of function h3kRing must be an unsigned integer')
+      const origin = BigInt(v[0] as number)
+      if (h3v4(env) && !H3_CORE.isValidCell(origin)) throw new CHError(117, `Invalid H3 cell index: ${origin}`)
+      return h3uArray(H3_CORE.kRing(origin, k))
+    },
+  },
+  h3HexRing: {
+    args: [2, 2],
+    ret: (a) => {
+      needArgs('h3HexRing', 2)(a)
+      return T('Array(UInt64)')
+    },
+    run: (v) => {
+      const k = toNumber(v[1])
+      if (!Number.isInteger(k) || k < 0) throw new CHError(43, 'Second argument of function h3HexRing must be an unsigned integer')
+      return h3uArray(H3_CORE.hexRing(BigInt(v[0] as number), k))
+    },
+  },
   pointInPolygon: {
     ret: (a) => {
       if (a.length < 2) throw new CHError(35, `Number of arguments for function pointInPolygon doesn't match: passed ${a.length}`)
