@@ -109,6 +109,23 @@ const F64 = T('Float64')
 
 const illegal = (fn: string, t: CHType, n = 1) => new CHError(43, `Illegal type ${typeToString(t)} of argument #${n} of function ${fn}`)
 
+/** splitByChar/splitByString: max_substrings keeps the first pieces; 0 or less keeps all. */
+const splitText = (fn: string, split: (s: string, sep: string) => string[]): ScalarDef => ({
+  args: [2, 3],
+  ret: (a) => {
+    a.forEach((x, i) => {
+      const ok = i < 2 ? isStringType : isInt
+      if (!isNothing(x.type) && !ok(x.type)) throw illegal(fn, x.type, i + 1)
+    })
+    return T('Array(String)')
+  },
+  run: (v) => {
+    const out = split(str(v[1]), str(v[0]))
+    const max = v[2] === undefined ? 0 : toNumber(v[2])
+    return max > 0 ? out.slice(0, max) : out
+  },
+})
+
 const fixed =
   (t: CHType): ScalarDef['ret'] =>
   () =>
@@ -150,6 +167,12 @@ export function arithmeticType(op: string, a: CHType, b: CHType, major = 99): CH
   const x = bare(a)
   const y = bare(b)
   if (x.base === 'Nothing' || y.base === 'Nothing') return T('Nullable(Nothing)')
+  // A date or time is modulo-ed as the unsigned integer it is stored as.
+  if (op === 'modulo' && (isTimeLike(x) || isTimeLike(y))) {
+    const asNum = (t: CHType) =>
+      t.base === 'Date' ? T('UInt16') : t.base === 'Date32' ? T('Int32') : t.base === 'DateTime' ? T('UInt32') : isTimeLike(t) ? T('Int64') : t
+    return arithmeticType(op, asNum(x), asNum(y), major)
+  }
   const isIv = (t: CHType) => t.base.startsWith('Interval')
   if (op === 'plus' || op === 'minus') {
     if (isTimeLike(x) && (isIv(y) || isInt(y))) {
@@ -1502,8 +1525,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     ret: fixed(T('Array(Array(String))')),
     run: (v) => [...str(v[0]).matchAll(re2(str(v[1]), true))].map((m) => m.slice(1).map((x) => x ?? '')),
   },
-  splitByChar: { ret: fixed(T('Array(String)')), run: (v) => str(v[1]).split(str(v[0])) },
-  splitByString: { ret: fixed(T('Array(String)')), run: (v) => (str(v[0]) ? str(v[1]).split(str(v[0])) : [...str(v[1])]) },
+  splitByChar: splitText('splitByChar', (s, sep) => s.split(sep)),
+  splitByString: splitText('splitByString', (s, sep) => (sep ? s.split(sep) : [...s])),
   arrayStringConcat: {
     ret: fixed(S),
     run: (v, a, _r, env) => {

@@ -122,7 +122,7 @@ const splitter = (name: string, sep: RegExp) =>
       (v[0] as string)
         .split(sep)
         .filter(Boolean)
-        .slice(0, v[1] === undefined ? undefined : toNumber(v[1]) || undefined),
+        .slice(0, v[1] === undefined || toNumber(v[1]) <= 0 ? undefined : toNumber(v[1])),
     1,
     2
   )

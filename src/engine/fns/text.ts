@@ -35,6 +35,11 @@ const AU64 = T('Array(UInt64)')
 const str = (v: unknown) => (v === null || v === undefined ? '' : String(v))
 const dec = new TextDecoder()
 const lower = (s: string, ci: boolean) => (ci ? s.toLowerCase() : s)
+/** max_substrings: keep the first n pieces; 0 or less keeps all. */
+const cut = (xs: string[], m: unknown) => {
+  const n = m === undefined ? 0 : toNumber(m)
+  return n > 0 ? xs.slice(0, n) : xs
+}
 
 const fixed =
   (t: CHType): ScalarDef['ret'] =>
@@ -787,8 +792,12 @@ define({
   hasTokenCaseInsensitive: { args: [2, 2], ret: strs('hasTokenCaseInsensitive', U8, 0, 1), run: hasToken(true) },
   hasTokenOrNull: { args: [2, 2], ret: strs('hasTokenOrNull', makeNullable(U8), 0, 1), run: hasToken(false) },
   hasTokenCaseInsensitiveOrNull: { args: [2, 2], ret: strs('hasTokenCaseInsensitiveOrNull', makeNullable(U8), 0, 1), run: hasToken(true) },
-  alphaTokens: { args: [1, 2], ret: fixed(T('Array(String)')), run: (v) => String(v[0]).match(/[A-Za-z]+/g) ?? [] },
-  splitByAlpha: { args: [1, 2], ret: fixed(T('Array(String)')), run: (v) => String(v[0]).split(/[^A-Za-z]+/) },
+  alphaTokens: {
+    args: [1, 2],
+    ret: (a) => typed('alphaTokens', T('Array(String)'), isInt, 1)(a),
+    run: (v) => cut(String(v[0]).match(/[A-Za-z]+/g) ?? [], v[1]),
+  },
+  splitByAlpha: { args: [1, 2], ret: (a) => typed('splitByAlpha', T('Array(String)'), isInt, 1)(a), run: (v) => cut(String(v[0]).split(/[^A-Za-z]+/), v[1]) },
   stringBytesUniq: sfn('stringBytesUniq', (s) => new Set(bytes(s)).size, U16),
   stringBytesEntropy: sfn(
     'stringBytesEntropy',

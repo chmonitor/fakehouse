@@ -93,6 +93,25 @@ export class Parser {
     const tok = this.cur
     return tok.kind === 'qident' || (tok.kind === 'ident' && !RESERVED.has(tok.value.toUpperCase()))
   }
+  /** Whether the server version is older than `ver`; no version means the newest. */
+  private before(ver: string): boolean {
+    return this.version !== undefined && compareVersions(this.version, parseVersion(ver)) < 0
+  }
+  /** The string value of a literal or a concat() of literals, when it is constant. */
+  private constString(e: Expr): string | undefined {
+    if (e.k === 'lit' && typeof e.v === 'string') return e.v
+    if (e.k === 'fn' && e.name.toLowerCase() === 'concat') {
+      const parts = e.args.map((a) => this.constString(a))
+      if (parts.every((p) => p !== undefined)) return parts.join('')
+    }
+    return undefined
+  }
+  /** Plural interval units (INTERVAL '2 days') came in 24.1. */
+  private supportsPluralUnit(unit: string): boolean {
+    const singular = unit.slice(0, -1)
+    const plural = unit.endsWith('S') && INTERVAL_UNITS[singular] !== undefined && INTERVAL_UNITS[singular] === INTERVAL_UNITS[unit]
+    return !plural || !this.version || compareVersions(this.version, parseVersion('24')) >= 0
+  }
 
   statement(): Statement {
     const query = this.union()
@@ -748,7 +767,10 @@ export class Parser {
       const v = this.additive()
       if (v.k === 'lit' && typeof v.v === 'string') {
         // A string interval may hold several signed value/unit pairs.
-        const parts = [...v.v.matchAll(/(-?\d+)\s+([A-Za-z]+)/g)].map(
+        const matches = [...v.v.matchAll(/(-?\d+)\s+([A-Za-z]+)/g)]
+        // Plural units (INTERVAL '2 days') came in 24.1.
+        if (matches.some((m) => !this.supportsPluralUnit((m[2] as string).toUpperCase()))) this.fail()
+        const parts = matches.map(
           (m) =>
             ({
               k: 'fn',
@@ -762,6 +784,7 @@ export class Parser {
       const unitTok = this.ident().toUpperCase()
       const unit = INTERVAL_UNITS[unitTok]
       if (!unit) this.fail()
+      if (!this.supportsPluralUnit(unitTok)) this.fail()
       return { k: 'fn', name: `toInterval${unit}`, args: [v] }
     }
     if ((upper === 'DATE' || upper === 'TIMESTAMP') && next.kind === 'string') {
@@ -814,6 +837,48 @@ export class Parser {
     return { k: 'case', base, whens, else: els }
   }
 
+  /**
+   * dateAdd/dateSub(unit, n, date) or (date, interval), and dateDiff(unit, a, b).
+   * The unit is a bare word, not an expression, so these have their own grammar.
+   */
+  private dateCall(upper: string): Expr {
+    const unitTok = this.cur.kind === 'ident' ? this.cur.value.toUpperCase() : ''
+    const unitForm = INTERVAL_UNITS[unitTok] !== undefined && this.isOp(',', this.peek())
+    if (upper.includes('DIFF')) {
+      // dateDiff(): the arity error comes from the function, not the parser.
+      if (this.isOp(')')) {
+        this.i++
+        return { k: 'fn', name: 'dateDiff', args: [] }
+      }
+      const args: Expr[] = []
+      if (this.cur.kind === 'ident' && INTERVAL_UNITS[unitTok] && this.supportsPluralUnit(unitTok)) args.push({ k: 'lit', v: this.ident().toLowerCase() })
+      else args.push(this.aliased(this.expr()))
+      while (this.acceptOp(',')) args.push(this.aliased(this.expr()))
+      this.expectOp(')')
+      return { k: 'fn', name: 'dateDiff', args }
+    }
+    const sub = upper.includes('SUB')
+    const op = sub ? 'minus' : 'plus'
+    if (!unitForm) {
+      const date = this.aliased(this.expr())
+      this.expectOp(',')
+      const interval = this.aliased(this.expr())
+      this.expectOp(')')
+      return { k: 'fn', name: op, args: [date, interval] }
+    }
+    const unit = this.ident().toUpperCase()
+    this.expectOp(',')
+    const n = this.aliased(this.expr())
+    this.expectOp(',')
+    const date = this.aliased(this.expr())
+    this.expectOp(')')
+    // An unknown plural unit in an old version stays an identifier, as the server saw it.
+    const interval: Expr = this.supportsPluralUnit(unit)
+      ? { k: 'fn', name: `toInterval${INTERVAL_UNITS[unit]}`, args: [n] }
+      : { k: 'id', parts: [unit.toLowerCase()] }
+    return { k: 'fn', name: op, args: [date, interval] }
+  }
+
   private functionCall(): Expr {
     const name = this.ident()
     const upper = name.toUpperCase()
@@ -830,7 +895,15 @@ export class Parser {
         return { k: 'cast', e: { ...e, alias }, type }
       }
       if (this.acceptKw('AS')) {
-        let type = this.typeText()
+        const first = this.typeText()
+        // cast(x AS lhs, T): the first name was an alias, not the type.
+        if (this.isOp(',')) {
+          this.expectOp(',')
+          const t = this.aliased(this.expr())
+          this.expectOp(')')
+          return { k: 'cast', e: { ...e, alias: first }, type: String((t as { v: unknown }).v), typeExpr: t }
+        }
+        let type = first
         // cast(x AS lhs AS T): the first name was an alias.
         if (this.acceptKw('AS')) {
           alias = type
@@ -839,10 +912,11 @@ export class Parser {
         this.expectOp(')')
         return { k: 'cast', e: alias ? { ...e, alias } : e, type }
       }
+      this.aliased(e)
       this.expectOp(',')
-      const t = this.expr()
+      const t = this.aliased(this.expr())
       this.expectOp(')')
-      return { k: 'cast', e, type: String((t as { v: unknown }).v) }
+      return { k: 'cast', e, type: String((t as { v: unknown }).v), typeExpr: t }
     }
     if (upper === 'EXTRACT' && this.cur.kind === 'ident' && INTERVAL_UNITS[this.cur.value.toUpperCase()] && this.isKw('FROM', this.peek())) {
       const unit = INTERVAL_UNITS[this.ident().toUpperCase()] as string
@@ -869,12 +943,52 @@ export class Parser {
     }
     if (upper === 'TRIM' && (this.isKw('BOTH') || this.isKw('LEADING') || this.isKw('TRAILING'))) {
       const mode = this.ident().toUpperCase()
-      const chars = this.expr()
+      const chars = this.aliased(this.expr())
       this.expectKw('FROM')
-      const e = this.expr()
+      const e = this.aliased(this.expr())
       this.expectOp(')')
-      return { k: 'fn', name: mode === 'BOTH' ? 'trimBoth' : mode === 'LEADING' ? 'trimLeft' : 'trimRight', args: [e, chars] }
+      // Before 25.8 trim() was rewritten to a regexp; afterwards the trim function itself is kept.
+      if (!this.before('25.8')) {
+        // 25.8 folds an empty character set to the input string.
+        if (this.before('26') && chars.k === 'lit' && chars.v === '') return e
+        return { k: 'fn', name: mode === 'BOTH' ? 'trimBoth' : mode === 'LEADING' ? 'trimLeft' : 'trimRight', args: [e, chars] }
+      }
+      if (this.constString(chars) === '' && mode !== 'BOTH') throw new CHError(chars.k !== 'lit' && this.before('24') ? 42 : 36, 'Empty character set for trim')
+      const lit = (s: string): Expr => ({ k: 'lit', v: s })
+      const quoted = (): Expr => ({ k: 'fn', name: 'regexpQuoteMeta', args: [chars] })
+      const pattern = (...parts: Expr[]): Expr => ({ k: 'fn', name: 'concat', args: parts })
+      if (mode === 'BOTH') return { k: 'fn', name: 'replaceRegexpAll', args: [e, pattern(lit('^['), quoted(), lit(']+|['), quoted(), lit(']+$')), lit('')] }
+      const lead = mode === 'LEADING'
+      return { k: 'fn', name: 'replaceRegexpOne', args: [e, pattern(lit(lead ? '^[' : '['), quoted(), lit(lead ? ']+' : ']+$')), lit('')] }
     }
+    // substring(s FROM pos [FOR len]): the FROM form spells the arguments differently.
+    if (upper === 'SUBSTRING' || upper === 'SUBSTR' || upper === 'MID') {
+      const first = this.aliased(this.expr())
+      if (this.acceptKw('FROM')) {
+        const args = [first, this.aliased(this.expr())]
+        if (this.acceptKw('FOR')) args.push(this.aliased(this.expr()))
+        this.expectOp(')')
+        return { k: 'fn', name: 'substring', args }
+      }
+      const fn: Expr & { k: 'fn' } = { k: 'fn', name, args: [first] }
+      while (this.acceptOp(',')) fn.args.push(this.aliased(this.expr()))
+      this.expectOp(')')
+      return fn
+    }
+    // position(needle IN haystack) is position(haystack, needle).
+    if (upper === 'POSITION') {
+      const first = this.aliased(this.expr())
+      // position(needle IN haystack) parses IN as an operator; the server reads it as position(haystack, needle).
+      if (first.k === 'fn' && first.name.toLowerCase() === 'in' && first.args.length === 2) {
+        this.expectOp(')')
+        return { k: 'fn', name: 'position', args: [first.args[1] as Expr, first.args[0] as Expr] }
+      }
+      const fn: Expr & { k: 'fn' } = { k: 'fn', name, args: [first] }
+      while (this.acceptOp(',')) fn.args.push(this.aliased(this.expr()))
+      this.expectOp(')')
+      return fn
+    }
+    if (/^(DATE|TIMESTAMP)_?(ADD|SUB|DIFF)$/.test(upper)) return this.dateCall(upper)
     const fn: Expr & { k: 'fn' } = { k: 'fn', name, args: [] }
     // f(DISTINCT) alone reads a column named DISTINCT.
     if (this.isKw('DISTINCT') && !this.isOp(')', this.peek())) {

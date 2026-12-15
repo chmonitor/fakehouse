@@ -21,7 +21,7 @@ export type Expr =
   | { k: 'tuple'; items: Expr[]; alias?: string }
   | { k: 'subq'; q: Query; alias?: string }
   | { k: 'param'; name: string; type: string; alias?: string }
-  | { k: 'cast'; e: Expr; type: string; op?: boolean; alias?: string }
+  | { k: 'cast'; e: Expr; type: string; op?: boolean; alias?: string; typeExpr?: Expr }
   | { k: 'case'; base?: Expr; whens: [Expr, Expr][]; else?: Expr; alias?: string }
 
 export interface WindowSpec {

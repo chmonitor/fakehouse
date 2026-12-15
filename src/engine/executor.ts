@@ -117,6 +117,7 @@ function collectAliases(exprs: (Expr | undefined)[], out: Map<string, Expr>): vo
         break
       case 'cast':
         walk(e.e, false)
+        walk(e.typeExpr, false)
         break
       case 'case':
         walk(e.base, false)

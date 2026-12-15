@@ -107,7 +107,9 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
       let inner = sub(e.e)
       if (e.op && (e.e.k === 'lit' || e.e.k === 'tuple') && inner !== 'NULL' && !/^'.*'$/s.test(inner))
         inner = `'${inner.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
-      return `CAST(${inner}, '${e.type.replace(/[\\']/g, '\\$&')}')`
+      // The old planner inlines the type argument; the analyzer names it by its alias.
+      const type = !old && e.typeExpr?.alias ? e.typeExpr.alias : `'${e.type.replace(/[\\']/g, '\\$&')}'`
+      return `CAST(${inner}, ${type})`
     }
     case 'lambda':
       return `lambda(tuple(${e.params.join(', ')}), ${sub(e.body)})`
