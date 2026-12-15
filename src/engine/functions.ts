@@ -47,7 +47,20 @@ import { MATH_FUNCTIONS } from './fns/math'
 import { MISC_FUNCTIONS } from './fns/misc'
 import { normalizeQueryText, TEXT_FUNCTIONS } from './fns/text'
 import { floatText, valueText } from './text'
-import { civil, compareValues, DAY, parseDate, parseDateTime, roundDecimal, scaleRound, toEpochSeconds, toNumber, truthy, tzOffset } from './values'
+import {
+  civil,
+  compareValues,
+  DAY,
+  parseDate,
+  parseDateTime,
+  parseDateTime64Text,
+  roundDecimal,
+  scaleRound,
+  toEpochSeconds,
+  toNumber,
+  truthy,
+  tzOffset,
+} from './values'
 
 export interface Arg {
   type: CHType
@@ -1080,7 +1093,13 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   greater: cmp((c) => c > 0),
   lessOrEquals: cmp((c) => c <= 0),
   greaterOrEquals: cmp((c) => c >= 0),
-  not: { ret: fixed(U8), run: (v) => (truthy(v[0]) ? 0 : 1) },
+  not: {
+    ret: (a) => (bare(a[0]?.type ?? U8).base === 'Bool' ? T('Bool') : U8),
+    run: (v, a) => {
+      const b = truthy(v[0])
+      return bare(a[0]?.type ?? U8).base === 'Bool' ? !b : b ? 0 : 1
+    },
+  },
   queryID: { ret: fixed(S), run: (_v, _a, _r, env) => env.queryId },
   revision: { ret: fixed(T('UInt32')), run: (_v, _a, _r, env) => env.revision },
   displayName: { ret: fixed(S), run: (_v, _a, _r, env) => env.hostName },
@@ -1209,7 +1228,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       return Number.isNaN(n) || str(v[0]).trim() === '' ? null : n
     },
   },
-  toBool: { ret: fixed(T('Bool')), run: (v) => truthy(v[0]) },
+  toBool: {
+    ret: fixed(T('Bool')),
+    run: (v) => {
+      if (typeof v[0] !== 'string') return truthy(v[0])
+      const s = v[0].trim().toLowerCase()
+      if (['false', 'no', 'disabled', 'disable', 'off', 'n', 'f', '0'].includes(s)) return false
+      return true
+    },
+  },
   toDate: {
     ret: fixed(T('Date')),
     run: (v, a, _r, env) => {
@@ -1239,8 +1266,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   toDateTime64: {
     ret: (a) => T(a[2]?.value ? `DateTime64(${a[1]?.value}, '${a[2].value}')` : `DateTime64(${a[1]?.value ?? 3})`),
-    run: (v, a, _r, env) =>
-      typeof v[0] === 'string' ? (parseDateTime(v[0], v[2] ? str(v[2]) : env.tz) ?? 0) : toEpochSeconds(v[0], (a[0] as Arg).type, env.tz),
+    run: (v, a, _r, env) => {
+      const precision = Number(v[1] ?? 3)
+      if (precision > 9) throw new CHError(69, `DateTime64 precision is too big: ${precision}`)
+      if (typeof v[0] !== 'string') return toEpochSeconds(v[0], (a[0] as Arg).type, env.tz)
+      const r = parseDateTime64Text(v[0], v[2] ? str(v[2]) : env.tz, Number.parseInt(env.version, 10) >= 26)
+      if ('secs' in r) return r.secs
+      if (r.code === 6) throw new CHError(6, `Cannot parse string '${v[0]}' as DateTime64`)
+      throw new CHError(41, `Cannot parse datetime '${v[0]}'`)
+    },
   },
   toUnixTimestamp: { ret: fixed(U32), run: (v, a, _r, env) => Math.floor(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz)) },
   toHour: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), typeTimezone((a[0] as Arg).type) ?? env.tz).h },

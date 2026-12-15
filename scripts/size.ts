@@ -15,8 +15,8 @@ import { join } from 'node:path'
 const SCRIPT_GZIP_KIB = 280
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
-// Raised to 785 KiB for the H3 engine: the index/coordinate algorithms plus the H3 library's lookup tables.
-const SOURCE_KIB = 785
+// Raised to 788 KiB for H3, then the Bool type rules and DateTime64 text parsing.
+const SOURCE_KIB = 788
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

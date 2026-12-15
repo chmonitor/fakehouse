@@ -724,9 +724,12 @@ function normalizeForKey(v: unknown): unknown {
 function compileLogical(e: Expr & { k: 'fn' }, sc: Scope, op: 'and' | 'or'): Compiled {
   const args = e.args.map((a) => compile(a, sc))
   const nullable = args.some((a) => hasNullable(a.type))
+  const bool = args.some((a) => bare(a.type).base === 'Bool')
+  const base = bool ? T('Bool') : U8
   return {
-    type: nullable ? makeNullable(U8) : U8,
+    type: nullable ? makeNullable(base) : base,
     ev: (c) => {
+      const out = (x: boolean): unknown => (bool ? x : x ? 1 : 0)
       let sawNull = false
       for (const a of args) {
         const v = a.ev(c)
@@ -735,11 +738,11 @@ function compileLogical(e: Expr & { k: 'fn' }, sc: Scope, op: 'and' | 'or'): Com
           continue
         }
         const t = truthy(v)
-        if (op === 'and' && !t) return 0
-        if (op === 'or' && t) return 1
+        if (op === 'and' && !t) return out(false)
+        if (op === 'or' && t) return out(true)
       }
       if (sawNull) return null
-      return op === 'and' ? 1 : 0
+      return out(op === 'and')
     },
   }
 }

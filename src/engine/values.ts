@@ -103,6 +103,36 @@ export function parseDate(text: string): number | null {
   return s === null ? null : Math.floor(s / DAY)
 }
 
+/**
+ * Text → epoch seconds for DateTime64. Besides plain digit fractions the server
+ * accepts a signed fraction: 26.x reads it as a timezone offset (`.+111` is
+ * +01:11), older versions reject it. The caller turns the code into an error.
+ */
+export function parseDateTime64Text(text: string, tz: string, modern: boolean): { secs: number } | { code: 6 | 41 } {
+  const m = /^\s*(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2}):(\d{2})\.(.*)$/s.exec(text)
+  if (!m) {
+    const secs = parseDateTime(text, tz)
+    return secs === null ? { code: 6 } : { secs }
+  }
+  const base = parseDateTime(`${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6]}`, tz)
+  if (base === null) return { code: 6 }
+  const frac = m[7] as string
+  if (/^\d+$/.test(frac)) {
+    // 26.x reads the fraction into a 64-bit integer, so it caps at 19 digits.
+    if (modern && frac.length > 19) return { code: 6 }
+    return { secs: base + Number(`0.${frac}`) }
+  }
+  if (!modern) return { code: 6 }
+  if (frac[0] !== '+' && frac[0] !== '-') return { code: 6 }
+  const digits = frac.slice(1)
+  if (!/^\d+$/.test(digits) || digits.length > 4) return { code: 41 }
+  const h = digits.length > 2 ? Number(digits.slice(0, -2)) : Number(digits)
+  const mi = digits.length > 2 ? Number(digits.slice(-2)) : 0
+  if (mi >= 60) return { code: 41 }
+  const off = (h * 60 + mi) * 60
+  return { secs: base - (frac[0] === '+' ? off : -off) }
+}
+
 export const timezoneOf = (t: CHType, fallback: string) => typeTimezone(t) ?? fallback
 
 /** Epoch seconds of any time-like value of type t. */

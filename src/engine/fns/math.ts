@@ -389,9 +389,12 @@ MATH_FUNCTIONS.xor = {
     a.forEach((x, i) => {
       if (!isNumber(x.type)) throw new CHError(43, `Illegal type ${typeToString(x.type)} of argument #${i + 1} of function xor`)
     })
-    return T('UInt8')
+    return a.some((x) => bare(x.type).base === 'Bool') ? T('Bool') : T('UInt8')
   },
-  run: (v) => v.reduce((n: number, x) => n ^ Number(toNumber(x) !== 0), 0),
+  run: (v, _a, ret) => {
+    const n = v.reduce((acc: number, x) => acc ^ Number(toNumber(x) !== 0), 0)
+    return ret.base === 'Bool' ? n !== 0 : n
+  },
 }
 
 MATH_FUNCTIONS.tupleHammingDistance = {
