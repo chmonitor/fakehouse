@@ -1,5 +1,6 @@
 import { CLUSTER_NAME, CLUSTER_NAMES, type ClusterConfig, clusterInstances } from '../cluster'
 import { type FixtureCtx, type InstanceInfo, systemTable, userTable } from '../data/fixtures'
+import { informationSchemaTable, informationSchemaTableNames } from '../data/informationSchema'
 import { DATABASES, USER_TABLES } from '../data/model'
 import { profileFor } from '../data/schema'
 import { CHError } from '../errors'
@@ -81,15 +82,22 @@ class FixtureCatalog implements Catalog {
       const t = systemTable(name, ctx, s.demand)
       return relation(t.cols, t.rows, ctx.profile.aliasColumns?.[`system.${name}`])
     }
-    // INFORMATION_SCHEMA is a virtual database with no tables here; the server reports unknown table, not unknown database.
-    if (!DATABASES.some((d) => d.name === db) && !/^information_schema$/i.test(db)) throw unknownDatabase(s, db)
+    // INFORMATION_SCHEMA is a virtual database: known names answer, unknown ones report unknown table, not unknown database.
+    if (/^information_schema$/i.test(db)) {
+      const t = informationSchemaTable(db, name, ctx.profile, limitHint)
+      if (!t) throw unknownTable(s, db, name)
+      return relation(t.cols, t.rows)
+    }
+    if (!DATABASES.some((d) => d.name === db)) throw unknownDatabase(s, db)
     const t = userTable(db, name, ctx)
     if (!t) throw unknownTable(s, db, name)
     return relation(t.cols, t.rows)
   }
 
   tableNames(db: string, s: Session): string[] {
-    if (db === 'system') return Object.keys(this.ctx(s).profile.columns).map((k) => k.slice('system.'.length))
+    const ctx = this.ctx(s)
+    if (db === 'system') return Object.keys(ctx.profile.columns).map((k) => k.slice('system.'.length))
+    if (/^information_schema$/i.test(db)) return informationSchemaTableNames(ctx.profile.version, db)
     return USER_TABLES.filter((t) => t.database === db).map((t) => t.name)
   }
 
@@ -230,7 +238,7 @@ const REVISIONS: Record<string, number> = { '23.3': 54472, '24.8': 54502, '25.8'
 
 function parseFor(sql: string, v: ClickHouseVersion): Statement {
   try {
-    return parse(rewriteShow(sql) ?? sql)
+    return parse(rewriteShow(sql) ?? sql, v)
   } catch (e) {
     if (e instanceof SyntaxFailure) throw syntaxError(v, e.position, e.token, e.near)
     throw e
