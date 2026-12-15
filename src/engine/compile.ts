@@ -639,9 +639,15 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
   if (e.args.length !== 2) throw new CHError(42, `Number of arguments for function ${e.name} doesn't match: passed ${e.args.length}, should be 2`)
   const left = compile(e.args[0] as Expr, sc)
   const rhs = e.args[1] as Expr
+  const leftTime = isDate(left.type) || isDateTime(left.type)
+  const norm = (v: unknown) => {
+    if (!leftTime || typeof v !== 'string') return v
+    if (isDate(left.type)) return parseDate(v) ?? 0
+    return parseDateTime(v, typeTimezone(bare(left.type)) ?? sc.s.env.tz) ?? 0
+  }
   let keys: Set<string> | null = null
   let dynamic: Compiled | null = null
-  const toKey = (v: unknown) => (Array.isArray(v) ? rowKey(v.map(normalizeForKey)) : valueKey(normalizeForKey(v)))
+  const toKey = (v: unknown) => (Array.isArray(v) ? rowKey(v.map(normalizeForKey)) : valueKey(normalizeForKey(norm(v))))
   const fromRelation = (rel: Relation) => new Set(rel.rows.map((r) => (r.length === 1 ? toKey(r[0]) : toKey(r))))
   if (rhs.k === 'subq') keys = fromRelation(sc.run(rhs.q, sc.ctes))
   else if (rhs.k === 'id' && rhs.parts.length === 1 && sc.ctes.has(rhs.parts[0] as string))
@@ -658,15 +664,13 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
       keys = new Set((isArray(t) || isTuple(t) ? (v as unknown[]) : [v]).map(toKey))
     } else dynamic = r
   }
-  const leftTime = isDate(left.type) || isDateTime(left.type)
-  const norm = (v: unknown) => (leftTime && typeof v === 'string' ? toNumber(v) : v)
   return {
     type: nullSafe ? U8 : isNothing(bare(left.type)) ? T('Nullable(Nothing)') : hasNullable(left.type) ? makeNullable(U8) : U8,
     ev: (c) => {
       const v = left.ev(c)
       if (v === null) return nullSafe ? (negate ? 1 : 0) : null
       const set = keys ?? new Set(((dynamic as Compiled).ev(c) as unknown[]).map(toKey))
-      const hit = set.has(toKey(norm(v)))
+      const hit = set.has(toKey(v))
       return hit !== negate ? 1 : 0
     },
   }
