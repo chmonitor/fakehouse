@@ -1030,6 +1030,19 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   positiveModulo: positiveModulo('positiveModulo'),
   positive_modulo: positiveModulo('positive_modulo'),
+  subtractInterval: {
+    args: [2, 2],
+    ret: (a) => {
+      if (a.length < 2) throw new CHError(42, `Number of arguments for function subtractInterval doesn't match: passed ${a.length}`)
+      return (a[0] as Arg).type
+    },
+    run: (v, a, r, env) => {
+      const xt = bare((a[0] as Arg).type)
+      const yt = bare((a[1] as Arg).type)
+      if (!isTimeLike(xt) || !yt.base.startsWith('Interval')) throw new CHError(43, 'Illegal types of arguments of function subtractInterval')
+      return addInterval(Number(toNumber(v[0])), xt, toNumber(v[1]), yt, -1, r, env.tz)
+    },
+  },
   normalizeQuery: {
     ret: fixed(S),
     run: (v) =>
