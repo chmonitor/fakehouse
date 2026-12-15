@@ -33,9 +33,21 @@ import { sumType } from './functions'
 import { valueText } from './text'
 import { compareValues, rowKey, toNumber, truthy, valueKey } from './values'
 
+/** Incremental state of an aggregate over a sliding window frame. */
+export interface WindowState {
+  add: (row: unknown[]) => void
+  remove: (row: unknown[]) => void
+  value: () => unknown
+}
+
 export interface AggDef {
   ret: (args: CHType[], params: unknown[]) => CHType
   run: (rows: unknown[][], params: unknown[], args: CHType[], env: Env) => unknown
+  /**
+   * Sliding-window state: when present, a frame that only moves forward reuses
+   * the state instead of recomputing the aggregate over every row of the frame.
+   */
+  window?: (params: unknown[], args: CHType[], ret: CHType) => WindowState
   /**
    * The server's argument checks, in its order: argument count (42), kinds (43), parameter count.
    * One letter per argument (see KINDS); `?` makes the rest optional, a letter before `*` repeats.
@@ -580,10 +592,92 @@ for (const s of (
   AGGREGATES[`quantiles${k}`] = quantileDef(PICKS[pick as string] as Pick, rt as string, second, MAPS[map], true)
 }
 
+/**
+ * exponentialTimeDecayedSum/Count/Avg/Max: a row's weight is exp(-(t_last - t) / alpha),
+ * so older rows fade by their time distance from the last one.
+ */
+function expDecayed(kind: 'sum' | 'count' | 'avg' | 'max'): AggDef {
+  const value = (r: unknown[]) => (kind === 'count' ? 1 : toNumber(r[0]))
+  const time = (r: unknown[]) => toNumber(kind === 'count' ? r[0] : r[1])
+  const fold = (rows: unknown[][], alpha: number) => {
+    let [sum, weight, max, last] = [0, 0, 0, 0]
+    rows.forEach((r, i) => {
+      const x = value(r)
+      const t = time(r)
+      const decay = i ? Math.exp(-(t - last) / alpha) : 0
+      sum = i ? sum * decay + x : x
+      weight = i ? weight * decay + 1 : 1
+      max = i ? Math.max(max * decay, x) : x
+      last = t
+    })
+    return kind === 'sum' ? sum : kind === 'count' ? weight : kind === 'avg' ? (weight ? sum / weight : Number.NaN) : max
+  }
+  const def: AggDef = {
+    a: kind === 'count' ? 'x:1' : 'xx:1',
+    ret: () => F64,
+    run: (rows, params) => fold(rows, toNumber(params[0])),
+  }
+  // Sum, count and average are plain add/remove terms; max has no cheap removal.
+  if (kind === 'max') return def
+  def.window = (params, _args, ret) => {
+    const alpha = toNumber(params[0])
+    let [sum, weight, last, n] = [0, 0, 0, 0]
+    const live = (r: unknown[]) => !r.some((x) => x === null)
+    return {
+      add: (r) => {
+        if (!live(r)) return
+        const t = time(r)
+        if (n) {
+          const decay = Math.exp(-(t - last) / alpha)
+          sum = sum * decay + value(r)
+          weight = weight * decay + 1
+        } else {
+          sum = value(r)
+          weight = 1
+        }
+        last = t
+        n++
+      },
+      // The frame only moves forward, so the row is always the oldest one.
+      remove: (r) => {
+        if (!live(r)) return
+        const decay = Math.exp(-(last - time(r)) / alpha)
+        sum -= value(r) * decay
+        weight -= decay
+        if (--n === 0) [sum, weight] = [0, 0]
+      },
+      value: () => (kind === 'sum' ? sum : kind === 'count' ? weight : n && weight ? sum / weight : hasNullable(ret) ? null : Number.NaN),
+    }
+  }
+  return def
+}
+AGGREGATES.exponentialTimeDecayedSum = expDecayed('sum')
+AGGREGATES.exponentialTimeDecayedCount = expDecayed('count')
+AGGREGATES.exponentialTimeDecayedAvg = expDecayed('avg')
+AGGREGATES.exponentialTimeDecayedMax = expDecayed('max')
+
+/** exponentialMovingAverage: y = d*y + (1-d)*x with half-life alpha per time unit (d = 2^(-dt/alpha)). */
+AGGREGATES.exponentialMovingAverage = {
+  a: 'xx:1',
+  ret: () => F64,
+  run: (rows, params) => {
+    const alpha = toNumber(params[0])
+    let y = 0
+    let last: number | undefined
+    for (const r of rows) {
+      const t = toNumber(r[1])
+      const d = 2 ** (-(last === undefined ? 1 : t - last) / alpha)
+      y = d * y + (1 - d) * toNumber(r[0])
+      last = t
+    }
+    return y
+  },
+}
+
 // Aggregates fakehouse does not compute: the server's argument checks, then error 48 (or the code after =).
 for (const s of (
-  'MVTEncode groupFormat hierarchicalKMeans exponentialMovingAverage groupArraySample histogram meanZTest sequenceCount sequenceMatch sequenceMatchEvents ' +
-  'sparkbar windowFunnel largestTriangleThreeBuckets exponentialTimeDecayedAvg exponentialTimeDecayedCount exponentialTimeDecayedMax exponentialTimeDecayedSum ' +
+  'MVTEncode groupFormat hierarchicalKMeans groupArraySample histogram meanZTest sequenceCount sequenceMatch sequenceMatchEvents ' +
+  'sparkbar windowFunnel largestTriangleThreeBuckets ' +
   'timeSeriesAvgToGrid timeSeriesChangesToGrid timeSeriesCountToGrid timeSeriesFirstToGrid timeSeriesIncreaseToGrid timeSeriesLinearRegressionToGrid ' +
   'timeSeriesMadToGrid timeSeriesMaxToGrid timeSeriesMinToGrid timeSeriesPresentToGrid timeSeriesQuantileToGrid timeSeriesResetsToGrid timeSeriesStddevToGrid ' +
   'timeSeriesStdvarToGrid timeSeriesSumToGrid timeSeriesTimestampOfFirstToGrid timeSeriesTimestampOfLastToGrid timeSeriesTimestampOfMaxToGrid ' +

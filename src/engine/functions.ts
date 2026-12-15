@@ -12,6 +12,7 @@ import {
   decimalScale,
   dt64Precision,
   enumValues,
+  hasNullable,
   INT_BITS,
   inner,
   intType,
@@ -72,6 +73,12 @@ export interface ScalarDef {
   /** The result type; env gives the server version for types that changed between releases. */
   ret: (a: Arg[], env?: Env) => CHType
   run: (v: unknown[], a: Arg[], ret: CHType, env: Env) => unknown
+  /**
+   * Builds the evaluator of one call site for a function that keeps state
+   * across rows (runningDifference): the state must not be shared with other
+   * call sites and never folded as a constant.
+   */
+  stateful?: () => (v: unknown[], a: Arg[], ret: CHType, env: Env) => unknown
   /** 'skip': the function handles NULL arguments itself. */
   nulls?: 'skip'
   /** Result is LowCardinality when every non-constant argument is. */
@@ -530,6 +537,60 @@ function cumSum(nonNeg: boolean): ScalarDef {
 
 function lcString(fn: (v: unknown[], a: Arg[], env: Env) => unknown): ScalarDef {
   return { ret: fixed(S), run: (v, a, _r, env) => fn(v, a, env), lc: true }
+}
+
+/**
+ * runningDifference(x) and runningDifferenceStartingWithFirstValue(x): the
+ * difference from the previous row, 0 on the first one (the server returns 0
+ * for both, whatever the docs say). The result widens to the next signed size:
+ * Int16 for 8-bit values, Int32 for 16-bit and Date, Int64 for 32/64-bit and
+ * DateTime, Float64 for floats. A Nullable argument gives NULL on the first row.
+ */
+function runningDifference(): ScalarDef {
+  // One state per call site; a stateless call sees a single row.
+  const step = () => {
+    let prev: unknown
+    let first = true
+    return (v: unknown[], a: Arg[]): unknown => {
+      const nullable = hasNullable((a[0] as Arg).type)
+      const x = v[0]
+      if (x === null) {
+        first = true
+        prev = undefined
+        return nullable ? null : 0
+      }
+      let out: unknown
+      if (first) {
+        first = false
+        out = nullable ? null : 0
+      } else out = toNumber(x) - toNumber(prev)
+      prev = x
+      return out
+    }
+  }
+  return {
+    args: [1, 1],
+    nulls: 'skip',
+    ret: (a) => {
+      const t = (a[0] as Arg).type
+      const b = bare(t)
+      const bits = INT_BITS[b.base] ?? 0
+      const r = isFloat(b)
+        ? T('Float64')
+        : isDate(b)
+          ? T('Int32')
+          : isDateTime(b) || isDateTime64(b)
+            ? T('Int64')
+            : b.base === 'Bool' || bits <= 8
+              ? T('Int16')
+              : bits <= 16
+                ? T('Int32')
+                : T('Int64')
+      return hasNullable(t) ? makeNullable(r) : r
+    },
+    stateful: step,
+    run: (v, a) => step()(v, a),
+  }
 }
 
 function jsonPath(json: unknown, keys: unknown[]): unknown {
@@ -1254,6 +1315,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   arraySum: { ret: (a) => sumType(inner(bare((a[0] as Arg).type))), run: (v) => (v[0] as unknown[]).reduce((s: number, x) => s + toNumber(x), 0) },
   arrayCumSum: cumSum(false),
   arrayCumSumNonNegative: cumSum(true),
+  runningDifference: runningDifference(),
+  runningDifferenceStartingWithFirstValue: runningDifference(),
   arraySort: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].sort(compareValues) },
   arrayReverseSort: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].sort((x, y) => compareValues(y, x)) },
   arrayReverse: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].reverse() },

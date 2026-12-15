@@ -135,5 +135,14 @@ function windowName(w: NonNullable<(Expr & { k: 'fn' })['over']>): string {
   if (w.ref) parts.push(w.ref)
   if (w.partitionBy.length) parts.push(`PARTITION BY ${w.partitionBy.map(sub).join(', ')}`)
   if (w.orderBy.length) parts.push(`ORDER BY ${w.orderBy.map((o) => `${sub(o.e)}${o.desc ? ' DESC' : ' ASC'}`).join(', ')}`)
+  if (w.frame) {
+    const bound = (b: NonNullable<typeof w.frame>['start'], start: boolean): string => {
+      if (b.kind === 'unbounded') return `UNBOUNDED ${start ? 'PRECEDING' : 'FOLLOWING'}`
+      if (b.kind === 'current') return 'CURRENT ROW'
+      const off = b as { kind: 'preceding' | 'following'; n: number }
+      return `${lit(off.n)} ${off.kind === 'preceding' ? 'PRECEDING' : 'FOLLOWING'}`
+    }
+    parts.push(`${w.frame.unit} BETWEEN ${bound(w.frame.start, true)} AND ${bound(w.frame.end, false)}`)
+  }
   return parts.join(' ')
 }

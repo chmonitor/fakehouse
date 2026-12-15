@@ -620,6 +620,9 @@ function computeWindows(slots: WindowSlot[], ctxs: Ctx[], s: Session): void {
       // Frames that repeat (`OVER ()` covers the whole partition) reuse the last aggregate.
       let lastFrame = ''
       let lastValue: unknown
+      // A sliding-window aggregate keeps its state as the frame moves forward.
+      const win = slot.agg && !slot.agg.combinators.length ? slot.agg.def.window?.(slot.params, slot.argTypes, slot.ret) : undefined
+      let [winLo, winHi] = [0, -1]
       for (let p = 0; p < n; p++) {
         const target = ctxs[sorted[p] as number] as Ctx
         const peerStart = p > 0 && sortedKeys[p] === sortedKeys[p - 1]
@@ -632,22 +635,42 @@ function computeWindows(slots: WindowSlot[], ctxs: Ctx[], s: Session): void {
         else if (lname === 'rank') value = rank
         else if (lname === 'dense_rank') value = dense
         else if (lname === 'percent_rank') value = n > 1 ? (rank - 1) / (n - 1) : 0
-        else {
+        else if (lname === 'ntile') {
+          // Buckets of the whole ordered partition: the first n % k buckets hold one row more.
+          const k = toNumber((argRows[p] as unknown[])[0])
+          const q = Math.floor(n / k)
+          const r = n % k
+          value = p < r * (q + 1) ? Math.floor(p / (q + 1)) + 1 : r + Math.floor((p - r * (q + 1)) / q) + 1
+        } else {
           const [lo, hi] = frameBounds(slot, p, n, sortedKeys)
           if (lname === 'laginframe' || lname === 'leadinframe') {
             const off = slot.args[1] ? toNumber((argRows[p] as unknown[])[1]) : 1
             const q = lname === 'laginframe' ? p - off : p + off
             value = q >= lo && q <= hi ? (argRows[q] as unknown[])[0] : slot.args[2] ? (argRows[p] as unknown[])[2] : defaultValue(slot.ret)
-          } else if (lname === 'first_value') value = (argRows[lo] as unknown[])?.[0]
-          else if (lname === 'last_value') value = (argRows[hi] as unknown[])?.[0]
-          else if (lname === 'nth_value') value = (argRows[lo + toNumber((argRows[p] as unknown[])[1]) - 1] as unknown[])?.[0] ?? defaultValue(slot.ret)
+          } else if (lname === 'first_value') value = lo <= hi ? (argRows[lo] as unknown[])?.[0] : defaultValue(slot.ret)
+          else if (lname === 'last_value') value = lo <= hi ? (argRows[hi] as unknown[])?.[0] : defaultValue(slot.ret)
+          else if (lname === 'nth_value')
+            value = lo <= hi ? ((argRows[lo + toNumber((argRows[p] as unknown[])[1]) - 1] as unknown[])?.[0] ?? defaultValue(slot.ret)) : defaultValue(slot.ret)
           else if (slot.agg) {
-            const frame = `${lo}:${hi}`
-            if (frame !== lastFrame) {
-              lastValue = runAggregate(slot.agg, argRows.slice(lo, hi + 1), slot.params, slot.argTypes, slot.ret, s.env)
-              lastFrame = frame
+            if (win) {
+              // Frames only move forward, so drop rows before the start and add rows up to the end.
+              if (hi < lo) {
+                while (winLo <= winHi) win.remove(argRows[winLo++] as unknown[])
+                ;[winLo, winHi] = [lo, hi]
+              } else {
+                while (winLo <= winHi && winLo < lo) win.remove(argRows[winLo++] as unknown[])
+                if (winHi < winLo) [winLo, winHi] = [lo, lo - 1]
+                while (winHi < hi) win.add(argRows[++winHi] as unknown[])
+              }
+              value = lo > hi ? defaultValue(slot.ret) : win.value()
+            } else {
+              const frame = `${lo}:${hi}`
+              if (frame !== lastFrame) {
+                lastValue = runAggregate(slot.agg, lo > hi ? [] : argRows.slice(lo, hi + 1), slot.params, slot.argTypes, slot.ret, s.env)
+                lastFrame = frame
+              }
+              value = lastValue
             }
-            value = lastValue
           }
         }
         ;(target.win as unknown[])[id] = value

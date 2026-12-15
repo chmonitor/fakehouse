@@ -447,13 +447,15 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
   if (def.lc !== false && lcAll && !isLowCardinality(ret) && canBeInsideLowCardinality(ret)) ret = { base: 'LowCardinality', args: [ret] }
   const env = sc.s.env
   const perInstance = PER_INSTANCE.has(name)
+  // A stateful function gets one state per call site, never a folded constant.
+  const run = (def.stateful ? def.stateful() : def.run) as NonNullable<typeof def.run>
   const ev = (c: Ctx) => {
     const vals = args.map((a) => a.ev(c))
     if (!skip && vals.some((v) => v === null)) return null
-    return def.run(vals, plain, ret, (perInstance && rowEnv(c)) || env)
+    return run(vals, plain, ret, (perInstance && rowEnv(c)) || env)
   }
   if (perInstance) return { type: ret, ev }
-  if (args.every((a) => a.konst) && !/^(now|now64|rand|rowNumberInAllBlocks|rowNumberInBlock)$/.test(name)) {
+  if (!def.stateful && args.every((a) => a.konst) && !/^(now|now64|rand|rowNumberInAllBlocks|rowNumberInBlock)$/.test(name)) {
     let value: unknown
     try {
       // Constant calls are checked here, like ClickHouse's analysis; per-row failures stay loud.
@@ -780,8 +782,9 @@ function compileWindow(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   const name = e.name
   const agg = serverAggregate(sc, name)
   const argTypes = args.map((a) => removeLowCardinality(a.type))
-  let ret: CHType
   const lower = name.toLowerCase()
+  if (lower === 'ntile') validateNtile(sc, args, spec)
+  let ret: CHType
   if (['row_number', 'rank', 'dense_rank', 'ntile'].includes(lower)) ret = T('UInt64')
   else if (['percent_rank', 'cume_dist'].includes(lower)) ret = T('Float64')
   else if (['laginframe', 'leadinframe', 'first_value', 'last_value', 'nth_value', 'any', 'anylast'].includes(lower) && !agg?.combinators.length)
@@ -806,6 +809,23 @@ function compileWindow(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   const id = sc.slots.length
   sc.slots.push(slot)
   return { type: ret, ev: (c) => c.win?.[id] }
+}
+
+/**
+ * ntile's own checks: one constant positive bucket count, an ORDER BY, and no
+ * frame other than the whole partition. 23.3 reported every failure as 36 and
+ * accepted only an explicit whole-partition frame; 24.8 fixed both.
+ */
+function validateNtile(sc: Scope, args: Compiled[], spec: WindowSpec): void {
+  const v24 = meetsMinVersion(sc.s.version, 24)
+  if (args.length !== 1) throw new CHError(v24 ? 42 : 36, `Number of arguments for window function ntile doesn't match: passed ${args.length}`)
+  const a = args[0] as Compiled
+  if (!a.konst || !isInt(a.type) || !(toNumber(evalConst(a)) > 0))
+    throw new CHError(36, 'Argument of window function ntile must be a constant positive integer')
+  if (!spec.orderBy.length) throw new CHError(36, 'Window function ntile requires an ORDER BY clause')
+  const f = spec.frame
+  const whole = Boolean(f && f.start.kind === 'unbounded' && f.end.kind === 'unbounded')
+  if (!(v24 ? !f || whole : whole)) throw new CHError(36, 'Window function ntile does not support this frame')
 }
 
 function compileAggregate(e: Expr & { k: 'fn' }, sc: Scope, agg: ResolvedAgg): Compiled {
@@ -949,6 +969,9 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   if (e.over) return compileWindow(e, sc)
   const name = e.name
   const lower = name.toLowerCase()
+  // 24.8 marks runningDifference deprecated: every call fails, whatever its arguments.
+  if ((lower === 'runningdifference' || lower === 'runningdifferencestartingwithfirstvalue') && meetsMinVersion(sc.s.version, 24, 8))
+    throw new CHError(721, `Function ${name} is deprecated`)
   if (lower === 'arrayjoin') {
     const idx = sc.arrayJoins.get(e)
     if (idx === undefined) throw new CHError(48, 'arrayJoin is only supported in SELECT, WHERE and GROUP BY of a query')
