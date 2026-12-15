@@ -91,8 +91,12 @@ function nameOf(e: Expr, sub: (e: Expr) => string): string {
       return `(${e.items.map(sub).join(', ')})`
     case 'subq':
       return '_subquery'
-    case 'cast':
-      return `CAST(${sub(e.e)}, '${e.type.replace(/[\\']/g, '\\$&')}')`
+    case 'cast': {
+      // `x::T` prints its operand as a string field: literals get quoted, identifiers do not.
+      let inner = sub(e.e)
+      if (e.op && e.e.k !== 'id' && inner !== 'NULL' && !/^'.*'$/s.test(inner)) inner = `'${inner.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
+      return `CAST(${inner}, '${e.type.replace(/[\\']/g, '\\$&')}')`
+    }
     case 'lambda':
       return `lambda(tuple(${e.params.join(', ')}), ${sub(e.body)})`
     case 'case':
