@@ -67,9 +67,18 @@ export function formatDateTime(secs: number, tz = 'UTC'): string {
   return `${c.y}-${pad(c.m)}-${pad(c.d)} ${pad(c.h)}:${pad(c.mi)}:${pad(c.s)}`
 }
 
+/** DateTime64 shows the 1900..2299 range the server's date tables cover, until 26.x widened it. */
+const DT64_MIN = -2208988800
+const DT64_END = 10413792000
+let dt64Clamped = true
+export const setDateTime64Clamped = (on: boolean): void => {
+  dt64Clamped = on
+}
+
 export function formatDateTime64(secs: number, precision: number, tz = 'UTC'): string {
   const scale = 10 ** precision
-  const ticks = Math.round(secs * scale)
+  let ticks = Math.round(secs * scale)
+  if (dt64Clamped) ticks = Math.min(Math.max(ticks, DT64_MIN * scale), DT64_END * scale - 1)
   const whole = Math.floor(ticks / scale)
   const frac = ticks - whole * scale
   const base = formatDateTime(whole, tz)

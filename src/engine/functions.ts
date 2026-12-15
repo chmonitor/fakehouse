@@ -432,12 +432,12 @@ function startOf(seconds: number): ScalarDef {
     ret: (a) => {
       const t = bare((a[0] as Arg).type)
       if (!isTimeLike(t)) throw illegal('toStartOf', t)
-      const tz = typeTimezone(t)
+      const tz = argText(a[1]) ?? typeTimezone(t)
       return T(tz ? `DateTime('${tz}')` : 'DateTime')
     },
     run: (v, a, _r, env) => {
       const t = (a[0] as Arg).type
-      const tz = typeTimezone(t) ?? env.tz
+      const tz = argText(a[1]) ?? typeTimezone(t) ?? env.tz
       const secs = Math.floor(toEpochSeconds(v[0], t, tz))
       const off = tzOffset(secs, tz)
       return Math.floor((secs + off) / seconds) * seconds - off
@@ -574,6 +574,8 @@ function hexText(x: unknown, t: CHType): string {
   for (let r = v; r > 0n; r >>= 8n) bytes.unshift(Number(r & 255n))
   return hexBytes(bytes.length ? bytes : [0])
 }
+
+const argText = (a: Arg | undefined): string | undefined => (a && typeof a.value === 'string' ? a.value : undefined)
 
 export const FUNCTIONS: Record<string, ScalarDef> = {
   // Families in their own modules; definitions below take precedence.
@@ -741,7 +743,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (isDate(t)) return v[0]
       if (typeof v[0] === 'string') return parseDate(v[0]) ?? 0
       if (isDateTime(t) || isDateTime64(t)) {
-        const tz = typeTimezone(t) ?? env.tz
+        const tz = argText(a[1]) ?? typeTimezone(t) ?? env.tz
         const s = toNumber(v[0])
         return Math.floor((s + tzOffset(s, tz)) / DAY)
       }
@@ -794,11 +796,21 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   toStartOfInterval: {
     ret: (a) => (isDate((a[0] as Arg).type) ? T('Date') : bare((a[0] as Arg).type)),
     run: (v, a, _r, env) => {
+      const unit = bare((a[1] as Arg).type).base
       const step = intervalSeconds((a[1] as Arg).type) * toNumber(v[1])
       const t = (a[0] as Arg).type
-      if (isDate(t)) return Math.floor(toNumber(v[0]) / (step / DAY)) * (step / DAY)
-      const secs = toEpochSeconds(v[0], t, env.tz)
-      const off = tzOffset(secs, env.tz)
+      if (isDate(t)) {
+        const d = toNumber(v[0])
+        // Weeks are Monday-anchored, unlike the epoch-day grid.
+        if (/Week$/.test(unit)) {
+          const monday = d - ((((d + 3) % 7) + 7) % 7)
+          return monday + Math.floor((d - monday) / (step / DAY)) * (step / DAY)
+        }
+        return Math.floor(d / (step / DAY)) * (step / DAY)
+      }
+      const tz = argText(a[2]) ?? env.tz
+      const secs = toEpochSeconds(v[0], t, tz)
+      const off = tzOffset(secs, tz)
       return Math.floor((secs + off) / step) * step - off
     },
   },
@@ -875,14 +887,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     let off = toNumber(v[1])
     const len = v[2] === undefined ? undefined : toNumber(v[2])
     off = off > 0 ? off - 1 : off < 0 ? bytes.length + off : 0
-    const end = len === undefined ? bytes.length : off + len
+    const end = len === undefined ? bytes.length : len >= 0 ? off + len : bytes.length + len
     return new TextDecoder().decode(bytes.slice(Math.max(off, 0), Math.max(end, 0)))
   }),
   substringUTF8: lcString((v) => {
     const s = [...str(v[0])]
     const off = toNumber(v[1])
     const start = off > 0 ? off - 1 : off < 0 ? s.length + off : 0
-    return s.slice(start, v[2] === undefined ? undefined : start + toNumber(v[2])).join('')
+    const end = v[2] === undefined ? undefined : toNumber(v[2]) >= 0 ? start + toNumber(v[2]) : s.length + toNumber(v[2])
+    return s.slice(start, end).join('')
   }),
   left: lcString((v) => str(v[0]).slice(0, toNumber(v[1]))),
   right: lcString((v) => str(v[0]).slice(-toNumber(v[1]))),
