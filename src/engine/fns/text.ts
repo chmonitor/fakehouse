@@ -729,6 +729,10 @@ define({
   },
   hasToken: { args: [2, 2], ret: strs('hasToken', U8, 0, 1), run: hasToken(false) },
   hasTokenCaseInsensitive: { args: [2, 2], ret: strs('hasTokenCaseInsensitive', U8, 0, 1), run: hasToken(true) },
+  hasTokenOrNull: { args: [2, 2], ret: strs('hasTokenOrNull', makeNullable(U8), 0, 1), run: hasToken(false) },
+  hasTokenCaseInsensitiveOrNull: { args: [2, 2], ret: strs('hasTokenCaseInsensitiveOrNull', makeNullable(U8), 0, 1), run: hasToken(true) },
+  alphaTokens: { args: [1, 2], ret: fixed(T('Array(String)')), run: (v) => String(v[0]).match(/[A-Za-z]+/g) ?? [] },
+  splitByAlpha: { args: [1, 2], ret: fixed(T('Array(String)')), run: (v) => String(v[0]).split(/[^A-Za-z]+/) },
   stringBytesUniq: sfn('stringBytesUniq', (s) => new Set(bytes(s)).size, U16),
   stringBytesEntropy: sfn(
     'stringBytesEntropy',
@@ -1101,7 +1105,6 @@ define({
   arraySymmetricDifference: {
     args: [1, Number.POSITIVE_INFINITY],
     ret: (a) => sameArray('arraySymmetricDifference', ...a.map((_, i) => i))(a),
-    // What is not in every array, in order of first appearance.
     run: (v) => {
       const sets = (v as unknown[][]).map(set)
       const seen = new Set<string>()

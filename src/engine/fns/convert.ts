@@ -158,7 +158,7 @@ export const CONVERT_FUNCTIONS: Record<string, ScalarDef> = {
       const t = bare((a[0] as Arg).type)
       let bytes: number[]
       if (typeof x === 'string' && t.base === 'IPv4') bytes = x.split('.').map(Number)
-      else if (typeof x === 'string' && t.base !== 'UUID' && t.base !== 'IPv6') bytes = [...new TextEncoder().encode(x)]
+      else if (typeof x === 'string' && t.base !== 'UUID' && t.base !== 'IPv6') bytes = [...fixedBytes(x, t)]
       else if (typeof x === 'string') bytes = [...x.replace(/-/g, '').matchAll(/../g)].map((m) => Number.parseInt(m[0], 16))
       else {
         const dec = t.base.startsWith('Decimal')
@@ -211,6 +211,13 @@ CONVERT_FUNCTIONS.unbin = {
     return bytesText([...padded.matchAll(/.{8}/g)].map((m) => Number.parseInt(m[0], 2)))
   },
 }
+/** UTF-8 bytes of a string value, NUL-padded to its FixedString width. */
+function fixedBytes(x: string, t: CHType): Uint8Array {
+  const o = new TextEncoder().encode(x)
+  if (t.base !== 'FixedString') return o
+  const n = Number((t.args[0] as { lit: string }).lit)
+  return n === o.length ? o : Uint8Array.from({ length: n }, (_, i) => o[i] ?? 0)
+}
 CONVERT_FUNCTIONS.bitSlice = {
   ret: (a) => {
     need(a, 2)
@@ -218,8 +225,8 @@ CONVERT_FUNCTIONS.bitSlice = {
     if (!/String$/.test(bare((a[0] as Arg).type).base)) throw bad('bitSlice', (a[0] as Arg).type)
     return S
   },
-  run: (v) => {
-    const bits = [...new TextEncoder().encode(String(v[0]))].map((b) => b.toString(2).padStart(8, '0')).join('')
+  run: (v, a) => {
+    const bits = [...fixedBytes(String(v[0]), bare((a[0] as Arg).type))].map((b) => b.toString(2).padStart(8, '0')).join('')
     const off = Number(v[1])
     const from = off > 0 ? off - 1 : bits.length + off
     const to = v.length > 2 ? (Number(v[2]) >= 0 ? from + Number(v[2]) : bits.length + Number(v[2])) : bits.length
@@ -313,8 +320,6 @@ for (const [bits, p] of [
   }
 }
 
-// ---- reinterpret: the little-endian bytes a value occupies in memory, read back as another type ----
-
 /** Bytes a value of this type occupies (Decimals by precision). */
 function widthOf(t: CHType): number {
   const b = bare(t)
@@ -403,8 +408,6 @@ CONVERT_FUNCTIONS.reinterpret = {
   },
   run: (v, a, ret) => fromBytes(bytesOf(v[0], (a[0] as Arg).type), ret),
 }
-
-// ---- accurateCast: CAST that fails instead of wrapping or truncating ----
 
 /** Error code per target when the value does not fit: text that does not parse differs from a number out of range. */
 function exact(v: unknown, from: CHType, to: CHType, env: Env): unknown {
@@ -703,7 +706,6 @@ textConv(
 )
 textConv('IPv4StringToNum', T('UInt32'), (s) => (V4.test(s) ? v4num(s) : undefined), 0, 'Invalid IPv4 value')
 
-/** Bytes of a FixedString(16) or IPv6 value. */
 const ip6Of = (x: unknown, t: CHType) => (bare(t).base === 'IPv6' ? ip6Bytes(x as string) : latin1(x as string))
 const only = (fn: string, a: Arg[], n: number, ok: (t: CHType) => boolean) => {
   if (a.length !== n) throw new CHError(42, `Number of arguments for function ${fn} doesn't match: passed ${a.length}, should be ${n}`)

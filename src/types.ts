@@ -13,7 +13,7 @@ export interface CHType {
 const isType = (a: TypeArg): a is CHType => 'base' in a
 
 export function typeToString(t: CHType): string {
-  if (!t.args.length) return t.base
+  if (!t.args.length) return t.base === 'Tuple' ? 'Tuple()' : t.base
   const args = t.args.map((a) => (isType(a) ? typeToString(a) : 'lit' in a ? a.lit : `${a.field} ${typeToString(a.type)}`))
   return `${t.base}(${args.join(', ')})`
 }

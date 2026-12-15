@@ -80,7 +80,8 @@ class FixtureCatalog implements Catalog {
       const t = systemTable(name, ctx, s.demand)
       return relation(t.cols, t.rows, ctx.profile.aliasColumns?.[`system.${name}`])
     }
-    if (!DATABASES.some((d) => d.name === db)) throw unknownDatabase(s, db)
+    // INFORMATION_SCHEMA is a virtual database with no tables here; the server reports unknown table, not unknown database.
+    if (!DATABASES.some((d) => d.name === db) && !/^information_schema$/i.test(db)) throw unknownDatabase(s, db)
     const t = userTable(db, name, ctx)
     if (!t) throw unknownTable(s, db, name)
     return relation(t.cols, t.rows)
@@ -247,7 +248,8 @@ function canonicalNames(node: unknown): void {
         .map(([k, d]) => [d, k])
     )
     const def = lookupFunction(f.name)
-    f.name = (def && canon.get(def)) ?? f.name
+    // toTimeZone and toTimezone are two registered names of one function; keep the one written.
+    if (def && !/^totimezone$/i.test(f.name)) f.name = canon.get(def) ?? f.name
   }
   for (const v of Object.values(node)) canonicalNames(v)
 }

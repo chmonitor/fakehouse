@@ -10,6 +10,7 @@ import {
   bare,
   type CHType,
   decimalScale,
+  dt64Precision,
   enumValues,
   INT_BITS,
   inner,
@@ -519,6 +520,61 @@ function _sqlLiteralText(v: unknown, t: CHType, tz: string): string {
   return valueText(v, t, tz, false)
 }
 
+const hexBytes = (b: ArrayLike<number>) =>
+  Array.from(b, (n) => n.toString(16).padStart(2, '0'))
+    .join('')
+    .toUpperCase()
+
+/** hex() prints integers as their value and floats/decimals as their little-endian memory bytes. */
+function hexText(x: unknown, t: CHType): string {
+  const b = bare(t)
+  const s = b.base
+  if (s === 'String' || s === 'FixedString' || s === 'AggregateFunction') return hexBytes(new TextEncoder().encode(String(x)))
+  if (s === 'UUID') return String(x).replace(/-/g, '').toUpperCase()
+  if (s === 'IPv4') return hexBytes(String(x).split('.').map(Number))
+  if (s === 'Float32' || s === 'Float64') {
+    const o = new Uint8Array(s === 'Float32' ? 4 : 8)
+    const dv = new DataView(o.buffer)
+    if (s === 'Float32') dv.setFloat32(0, Number(x), true)
+    else dv.setFloat64(0, Number(x), true)
+    return hexBytes(o)
+  }
+  const precision = s.startsWith('Decimal') ? (s === 'Decimal' ? Number((b.args[0] as { lit: string }).lit) : Number(s.slice(7))) : 0
+  const w =
+    s === 'Bool'
+      ? 1
+      : s === 'Date' || s === 'Enum8'
+        ? 2
+        : s === 'Date32' || s === 'DateTime' || s === 'Enum16'
+          ? 4
+          : s === 'DateTime64' || s === 'Float64'
+            ? 8
+            : precision
+              ? precision <= 9
+                ? 4
+                : precision <= 18
+                  ? 8
+                  : precision <= 38
+                    ? 16
+                    : 32
+              : (INT_BITS[s] ?? 64) / 8
+  let n: bigint
+  if (precision) n = BigInt(Math.round(Number(x) * 10 ** decimalScale(b)))
+  else if (s === 'DateTime64') n = BigInt(Math.round(Number(x) * 10 ** dt64Precision(b)))
+  else if (s.startsWith('Enum')) n = BigInt(enumValues(b).get(String(x)) ?? 0)
+  else n = BigInt(typeof x === 'boolean' ? +x : (x as number | bigint))
+  const v = BigInt.asUintN(w * 8, n)
+  if (precision || s === 'DateTime64') {
+    const o = new Uint8Array(w)
+    for (let i = 0, r = v; i < w; i++, r >>= 8n) o[i] = Number(r & 255n)
+    return hexBytes(o)
+  }
+  // Integers print their minimal big-endian bytes (no leading zeros, at least one byte).
+  const bytes: number[] = []
+  for (let r = v; r > 0n; r >>= 8n) bytes.unshift(Number(r & 255n))
+  return hexBytes(bytes.length ? bytes : [0])
+}
+
 export const FUNCTIONS: Record<string, ScalarDef> = {
   // Families in their own modules; definitions below take precedence.
   ...CONSTANTS_FUNCTIONS,
@@ -645,6 +701,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   log10: { ret: fixed(F64), run: (v) => Math.log10(toNumber(v[0])) },
   log: { ret: fixed(F64), run: (v) => Math.log(toNumber(v[0])) },
+  ln: { ret: fixed(F64), run: (v) => Math.log(toNumber(v[0])) },
   sqrt: { ret: fixed(F64), run: (v) => Math.sqrt(toNumber(v[0])) },
   exp: { ret: fixed(F64), run: (v) => Math.exp(toNumber(v[0])) },
   pow: { ret: fixed(F64), run: (v) => toNumber(v[0]) ** toNumber(v[1]) },
@@ -829,8 +886,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   }),
   left: lcString((v) => str(v[0]).slice(0, toNumber(v[1]))),
   right: lcString((v) => str(v[0]).slice(-toNumber(v[1]))),
-  lower: lcString((v) => str(v[0]).toLowerCase()),
-  upper: lcString((v) => str(v[0]).toUpperCase()),
+  lower: lcString((v) => str(v[0]).replace(/[A-Z]/g, (c) => c.toLowerCase())),
+  upper: lcString((v) => str(v[0]).replace(/[a-z]/g, (c) => c.toUpperCase())),
   lowerUTF8: lcString((v) => str(v[0]).toLowerCase()),
   upperUTF8: lcString((v) => str(v[0]).toUpperCase()),
   reverse: lcString((v) => [...str(v[0])].reverse().join('')),
@@ -881,17 +938,67 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   encodeURLComponent: { ret: fixed(S), run: (v) => encodeURIComponent(str(v[0])) },
   decodeURLComponent: { ret: fixed(S), run: (v) => decodeURIComponent(str(v[0])) },
   hex: {
+    args: [1, 1],
     ret: fixed(S),
-    run: (v) =>
-      typeof v[0] === 'string'
-        ? [...new TextEncoder().encode(v[0])]
-            .map((b) => b.toString(16).padStart(2, '0'))
-            .join('')
-            .toUpperCase()
-        : toNumber(v[0]).toString(16).toUpperCase().padStart(2, '0'),
+    run: (v, a) => hexText(v[0], (a[0] as Arg).type),
+  },
+  ULIDStringToDateTime: {
+    args: [1, 2],
+    ret: (a) => {
+      if (a.length < 1 || a.length > 2) throw new CHError(42, `Number of arguments for function ULIDStringToDateTime doesn't match: passed ${a.length}`)
+      return typeof (a[1] as Arg | undefined)?.value === 'string' ? T(`DateTime64(3, '${(a[1] as Arg).value}')`) : T('DateTime64(3)')
+    },
+    run: (v) => {
+      const s = String(v[0]).toUpperCase()
+      const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+      let n = 0n
+      for (let i = 0; i < 10; i++) n = (n << 5n) | BigInt(Math.max(0, alphabet.indexOf(s[i] ?? '')))
+      return Number(n & ((1n << 48n) - 1n)) / 1000
+    },
+  },
+  caseWithExpression: {
+    nulls: 'skip',
+    ret: (a) => {
+      if (!a.length) throw new CHError(35, "Number of arguments for function caseWithExpression doesn't match: passed 0")
+      if (a.length === 1) return (a[0] as Arg).type
+      const results: CHType[] = []
+      for (let i = 2; i < a.length; i += 2) results.push((a[i] as Arg).type)
+      if (a.length % 2 === 0) results.push((a[a.length - 1] as Arg).type)
+      const out = supertype(results)
+      if (!out) throw new CHError(386, 'There is no supertype for types of caseWithExpression results')
+      return a.length % 2 === 0 ? out : makeNullable(out)
+    },
+    run: (v) => {
+      if (v.length === 1) return v[0]
+      for (let i = 1; i + 1 < v.length; i += 2) if (compareValues(v[0], v[i]) === 0) return v[i + 1]
+      return v.length % 2 === 0 ? v[v.length - 1] : null
+    },
+  },
+  MACNumToString: {
+    args: [1, 1],
+    ret: fixed(S),
+    run: (v) => {
+      let n = BigInt(v[0] as number) & 0xffffffffffffn
+      const bytes: number[] = []
+      for (let i = 0; i < 6; i++, n >>= 8n) bytes.unshift(Number(n & 255n))
+      return bytes.map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join(':')
+    },
   },
   normalizeQuery: {
     ret: fixed(S),
+    run: (v) =>
+      str(v[0])
+        .replace(/'(?:[^'\\]|\\.)*'/g, '?')
+        .replace(/\b\d+(\.\d+)?\b/g, '?')
+        .replace(/\(\s*\?(\s*,\s*\?)+\s*\)/g, '(?..)')
+        .replace(/\s+/g, ' ')
+        .trim(),
+  },
+  normalizeQueryKeepNames: {
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function normalizeQueryKeepNames doesn't match: passed 0")
+      return S
+    },
     run: (v) =>
       str(v[0])
         .replace(/'(?:[^'\\]|\\.)*'/g, '?')

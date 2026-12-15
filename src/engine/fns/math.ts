@@ -68,7 +68,8 @@ const LANCZOS = [
 ]
 const tgamma = (x: number): number => {
   if (Number.isInteger(x)) {
-    if (x <= 0) return Number.NaN
+    if (x === 0) return Number.POSITIVE_INFINITY
+    if (x < 0) return Number.NaN
     let r = 1
     for (let i = 2; i < x && r < Number.POSITIVE_INFINITY; i++) r *= i
     return r
@@ -443,7 +444,6 @@ MATH_FUNCTIONS.sqr = {
   },
 }
 
-// Element-wise intDivOrZero of a tuple by a tuple or a number.
 MATH_FUNCTIONS.tupleIntDivOrZero = {
   ret: (a, env) => {
     if (a.length !== 2)

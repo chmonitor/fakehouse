@@ -9,8 +9,16 @@ function lit(v: unknown, raw?: string): string {
   if (typeof v === 'boolean') return v ? 'true' : 'false'
   if (typeof v === 'number' && Number.isNaN(v)) return 'nan'
   if (typeof v === 'number' && !Number.isFinite(v)) return v > 0 ? 'inf' : '-inf'
-  if (raw !== undefined && /^-?\d+$/.test(raw)) return raw
-  return typeof v === 'number' ? floatText(v) : String(v)
+  if (typeof v === 'number') {
+    // An integer literal keeps its text; a float one prints with a decimal point (0.0 is 0., 1e8 is 100000000.).
+    if (raw !== undefined && /^-?\d+$/.test(raw)) return raw
+    if (raw !== undefined && /[.eE]/.test(raw)) {
+      const t = floatText(v)
+      return /[.eE]/.test(t) ? t : `${t}.`
+    }
+    return floatText(v)
+  }
+  return String(v)
 }
 
 let aliasNames = true
@@ -23,6 +31,48 @@ export const setAliasNames = (on: boolean): void => {
 const sub = (e: Expr): string => (aliasNames ? e.alias : undefined) ?? exprName(e)
 
 export function exprName(e: Expr): string {
+  return nameOf(e, sub)
+}
+
+/** The old planner names a column by the expression with its aliases inlined. */
+export function exprNameInlined(e: Expr, aliases: Map<string, Expr>): string {
+  const seen = new Set<string>()
+  const shadow = new Set<string>()
+  const go = (x: Expr): string => {
+    // A constant condition is folded before the column is named.
+    if (x.k === 'fn' && /^if$/i.test(x.name) && x.args.length === 3 && x.args[0]?.k === 'lit') {
+      const c = x.args[0].v
+      const chosen = c && c !== 0 && c !== '' ? x.args[1] : x.args[2]
+      if (chosen) return go(chosen)
+    }
+    if (x.k === 'lambda') {
+      const saved = x.params.map((p) => [p, shadow.has(p)] as const)
+      for (const p of x.params) shadow.add(p)
+      try {
+        return nameOf(x, go)
+      } finally {
+        for (const [p, had] of saved) if (!had) shadow.delete(p)
+      }
+    }
+    if (x.k === 'id' && x.parts.length === 1) {
+      const name = x.parts[0] as string
+      const a = aliases.get(name)
+      // A subquery alias keeps its name: the old planner names it after the alias.
+      if (a && a.k !== 'subq' && !seen.has(name) && !shadow.has(name)) {
+        seen.add(name)
+        try {
+          return go(a)
+        } finally {
+          seen.delete(name)
+        }
+      }
+    }
+    return nameOf(x, go)
+  }
+  return nameOf(e, go)
+}
+
+function nameOf(e: Expr, sub: (e: Expr) => string): string {
   switch (e.k) {
     case 'lit':
       return lit(e.v, e.raw)
@@ -50,9 +100,17 @@ export function exprName(e: Expr): string {
         .concat(e.else ? [sub(e.else)] : ['NULL'])
         .join(', ')})`
     case 'fn': {
-      const name = e.distinct ? (/^count$/i.test(e.name) ? 'countDistinct' : `${e.name}Distinct`) : e.name
+      let name = e.distinct ? (/^count$/i.test(e.name) ? 'countDistinct' : `${e.name}Distinct`) : e.name
+      // The old planner shows globalIn as in(), but keeps the name of the *IgnoreSet variants.
+      if (!aliasNames && /^global(In|NotIn|NullIn|NotNullIn)$/i.test(name)) name = name.slice(6, 7).toLowerCase() + name.slice(7)
       const params = e.params ? `(${e.params.map(sub).join(', ')})` : ''
-      const base = `${name}${params}(${e.args.map(sub).join(', ')})`
+      const args = e.args.map(sub).join(', ')
+      if (!aliasNames && /^ln$/i.test(name)) name = 'log'
+      // array()/tuple() like their literals; the old planner folds literal arguments only.
+      const lit = (x: Expr): boolean => x.k === 'lit' || ((x.k === 'array' || x.k === 'tuple') && x.items.every(lit))
+      if (!params && /^array$/i.test(name) && (aliasNames || e.args.every(lit))) return `[${args}]`
+      if (!params && /^tuple$/i.test(name) && (aliasNames || (e.args.length !== 1 && e.args.every(lit)))) return `(${args})`
+      const base = `${name}${params}(${args})`
       return e.over ? `${base} OVER (${windowName(e.over)})` : base
     }
   }

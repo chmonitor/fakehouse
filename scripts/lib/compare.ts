@@ -27,6 +27,8 @@ export interface Oracle {
   tables: string[]
   columns: Record<string, [string, string][]>
   queries: Record<string, OracleQuery>
+  formatSamples?: Record<string, HttpSample & { empty?: string }>
+  errorSamples?: Record<string, HttpSample>
 }
 
 export type Verdict = 'equal' | 'shape-only' | 'gated' | 'known-gap' | 'mismatch'
