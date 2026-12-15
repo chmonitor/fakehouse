@@ -732,6 +732,19 @@ define({
       return i < 0 ? 0 : [...h.slice(0, i)].length + 1
     },
   },
+  topLevelDomain: {
+    args: [1, 1],
+    ret: strs('topLevelDomain', S, 0),
+    run: (v) => {
+      const host = String(v[0])
+        .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+        .split(/[/?#]/)[0]
+        ?.replace(/^.*@/, '')
+        .split(':')[0]
+      const i = (host ?? '').lastIndexOf('.')
+      return i >= 0 ? (host as string).slice(i + 1) : ''
+    },
+  },
   hasToken: { args: [2, 2], ret: strs('hasToken', U8, 0, 1), run: hasToken(false) },
   hasTokenCaseInsensitive: { args: [2, 2], ret: strs('hasTokenCaseInsensitive', U8, 0, 1), run: hasToken(true) },
   hasTokenOrNull: { args: [2, 2], ret: strs('hasTokenOrNull', makeNullable(U8), 0, 1), run: hasToken(false) },
