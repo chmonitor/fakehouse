@@ -7,7 +7,7 @@
  *   String/FixedString/UUID/IPv4/IPv6/Enum → string
  */
 
-import { bare, type CHType, dt64Precision, typeTimezone } from '../types'
+import { bare, type CHType, decimalScale, dt64Precision, typeTimezone } from '../types'
 
 const DAY = 86400
 
@@ -164,6 +164,44 @@ export function toNumber(v: unknown): number {
   if (typeof v === 'boolean') return v ? 1 : 0
   if (typeof v === 'string') return Number(v)
   return Number(v)
+}
+
+/** Round x * 10^scale to the nearest integer (halves away from zero), exactly for the double x. */
+export function scaleRound(x: number, scale: number): bigint {
+  const view = new DataView(new ArrayBuffer(8))
+  view.setFloat64(0, x)
+  const bits = view.getBigUint64(0)
+  const sign = bits >> 63n ? -1n : 1n
+  const exp = Number((bits >> 52n) & 0x7ffn)
+  let mant = bits & ((1n << 52n) - 1n)
+  let e: number
+  if (exp === 0) e = -1074
+  else {
+    mant |= 1n << 52n
+    e = exp - 1075
+  }
+  let num = mant * 10n ** BigInt(scale)
+  let den = 1n
+  if (e >= 0) num <<= BigInt(e)
+  else den <<= BigInt(-e)
+  const q = num / den
+  return sign * (2n * (num % den) >= den ? q + 1n : q)
+}
+
+/** A Decimal rounded, ceiled, floored or truncated at `digits`, computed on its scaled integer. */
+export function roundDecimal(x: number, digits: number, t: CHType, op: 'round' | 'ceil' | 'floor' | 'trunc'): number {
+  const scale = decimalScale(t)
+  const u = scaleRound(x, scale)
+  const step = scale - digits
+  if (step <= 0) return Number(`${u}e-${scale}`)
+  const f = 10n ** BigInt(step)
+  const q = u / f
+  const r = u % f
+  let out = q
+  if (op === 'ceil' && r > 0n) out = q + 1n
+  else if (op === 'floor' && r < 0n) out = q - 1n
+  else if (op === 'round' && 2n * (r < 0n ? -r : r) >= f) out = q + (r < 0n ? -1n : 1n)
+  return Number(`${out * f}e-${scale}`)
 }
 
 export function truthy(v: unknown): boolean {

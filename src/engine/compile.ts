@@ -15,6 +15,7 @@ import {
   type CHType,
   canBeInsideLowCardinality,
   canBeNullable,
+  decimalScale,
   defaultValue,
   hasNullable,
   inner,
@@ -207,7 +208,18 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     if (isDate(f)) return toNumber(v) * DAY
     return isDateTime(t) ? Math.floor(toNumber(v)) : toNumber(v)
   }
-  if (isInt(t) || isFloat(t) || isDecimal(t)) {
+  if (isDecimal(t)) {
+    // A decimal target truncates the extra digits (text and Decimal alike).
+    const scale = decimalScale(t)
+    const n = typeof v === 'string' ? Number(v.trim()) : toNumber(v)
+    if (typeof v === 'string' && (v.trim() === '' || Number.isNaN(n))) return cannotParse(v, to)
+    if (!Number.isFinite(n)) throw new CHError(407, 'Decimal value is out of range')
+    const f = 10 ** scale
+    if (typeof v === 'string' && Math.abs(Math.trunc(n * f)) >= 10 ** Number((bare(to).args[0] as { lit: string }).lit))
+      throw new CHError(69, 'Decimal value is out of range')
+    return Math.trunc(n * f) / f
+  }
+  if (isInt(t) || isFloat(t)) {
     if (typeof v === 'string') {
       const n = Number(v.trim())
       if (v.trim() === '' || Number.isNaN(n)) return cannotParse(v, to)
@@ -441,7 +453,7 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     return def.run(vals, plain, ret, (perInstance && rowEnv(c)) || env)
   }
   if (perInstance) return { type: ret, ev }
-  if (args.every((a) => a.konst) && !/^(now|now64|rand|rowNumberInAllBlocks)$/.test(name)) {
+  if (args.every((a) => a.konst) && !/^(now|now64|rand|rowNumberInAllBlocks|rowNumberInBlock)$/.test(name)) {
     let value: unknown
     try {
       // Constant calls are checked here, like ClickHouse's analysis; per-row failures stay loud.
@@ -705,7 +717,12 @@ function compileLogical(e: Expr & { k: 'fn' }, sc: Scope, op: 'and' | 'or'): Com
   }
 }
 
-function compileIf(conds: Compiled[], branches: Compiled[], sc: Scope): Compiled {
+function compileIf(conds: Compiled[], branches: Compiled[], sc: Scope, foldConst = false): Compiled {
+  // The old planner folds a literal condition before typing the branches.
+  if (foldConst && conds.length === 1 && Number.parseInt(sc.s.env.version, 10) < 24) {
+    const chosen = branches[truthy(evalConst(conds[0] as Compiled)) ? 0 : 1]
+    if (chosen) return chosen
+  }
   const st = supertype(branches.map((b) => b.type))
   if (!st) {
     throw new CHError(
@@ -939,7 +956,8 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     return { type, ev: (c) => c.row[idx] }
   }
   if (lower === 'if' && e.args.length === 3) {
-    return compileIf([compile(e.args[0] as Expr, sc)], [compile(e.args[1] as Expr, sc), compile(e.args[2] as Expr, sc)], sc)
+    const cond = e.args[0] as Expr
+    return compileIf([compile(cond, sc)], [compile(e.args[1] as Expr, sc), compile(e.args[2] as Expr, sc)], sc, cond.k === 'lit' && cond.v !== null)
   }
   if (lower === 'multiif') {
     if (e.args.length < 3 || e.args.length % 2 === 0) throw new CHError(42, `Invalid number of arguments for function ${name}`)

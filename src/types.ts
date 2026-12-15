@@ -266,8 +266,12 @@ function numericSupertype(types: CHType[]): CHType | null {
   if (!types.every((t) => isInt(t) || isFloat(t) || isDecimal(t) || bare(t).base === 'Bool')) return null
   const ts = types.map((t) => (bare(t).base === 'Bool' ? T('UInt8') : bare(t)))
   if (ts.some(isDecimal)) {
-    const scale = Math.max(...ts.filter(isDecimal).map(decimalScale))
-    return T(`Decimal(${ts.some((t) => /128|256/.test(t.base)) ? 38 : 18}, ${scale})`)
+    const decs = ts.filter(isDecimal)
+    const scale = Math.max(...decs.map(decimalScale))
+    // Decimals alone keep the widest operand's precision; mixed with other numbers they widen to 18/38.
+    const prec =
+      decs.length === ts.length ? Math.max(...decs.map((t) => Number((t.args[0] as { lit: string }).lit))) : ts.some((t) => /128|256/.test(t.base)) ? 38 : 18
+    return T(`Decimal(${prec}, ${scale})`)
   }
   if (ts.some(isFloat)) {
     const allSmall = ts.every((t) => t.base === 'Float32' || (isInt(t) && (INT_BITS[t.base] as number) <= 16))

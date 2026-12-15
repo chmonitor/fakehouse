@@ -45,7 +45,7 @@ import { MATH_FUNCTIONS } from './fns/math'
 import { MISC_FUNCTIONS } from './fns/misc'
 import { TEXT_FUNCTIONS } from './fns/text'
 import { floatText, valueText } from './text'
-import { civil, compareValues, DAY, parseDate, parseDateTime, toEpochSeconds, toNumber, truthy, tzOffset } from './values'
+import { civil, compareValues, DAY, parseDate, parseDateTime, roundDecimal, scaleRound, toEpochSeconds, toNumber, truthy, tzOffset } from './values'
 
 export interface Arg {
   type: CHType
@@ -100,8 +100,15 @@ function bits(t: CHType): number {
   return INT_BITS[b.base] ?? 64
 }
 
+/** Storage width in bits of a Decimal type (its precision picks Decimal32/64/128/256). */
+const decimalStorageBits = (t: CHType) => {
+  const p = Number((bare(t).args[0] as { lit: string }).lit)
+  return p <= 9 ? 32 : p <= 18 ? 64 : p <= 38 ? 128 : 256
+}
+const decimalPrecision = (t: CHType) => Number((bare(t).args[0] as { lit: string }).lit)
+
 /** ClickHouse arithmetic result types. */
-export function arithmeticType(op: string, a: CHType, b: CHType): CHType {
+export function arithmeticType(op: string, a: CHType, b: CHType, major = 99): CHType {
   const x = bare(a)
   const y = bare(b)
   const isIv = (t: CHType) => t.base.startsWith('Interval')
@@ -116,12 +123,19 @@ export function arithmeticType(op: string, a: CHType, b: CHType): CHType {
   }
   if (op === 'multiply' && (isIv(x) || isIv(y))) return isIv(x) ? x : y
   if (isDecimal(x) || isDecimal(y)) {
+    // intDiv keeps the first argument's integer width (a Decimal's storage width); before 24.8 decimals kept the old type.
+    if (op === 'intDiv' && major >= 24) {
+      const first = isDecimal(x) ? decimalStorageBits(x) : isFloat(x) ? 64 : bits(x)
+      return intType(true, first)
+    }
     if (op === 'divide' && (isFloat(x) || isFloat(y))) return F64
     const sx = isDecimal(x) ? decimalScale(x) : 0
     const sy = isDecimal(y) ? decimalScale(y) : 0
     if (isFloat(x) || isFloat(y)) return F64
     const scale = op === 'multiply' ? sx + sy : op === 'divide' ? sx : Math.max(sx, sy)
-    const prec = [x, y].some((t) => /128|256|Decimal\(3[89]/.test(typeToString(t))) ? 38 : 18
+    // Multiplication keeps the widest operand's precision (as does intDiv before 24.8); the others keep their old rule.
+    const widest = Math.max(isDecimal(x) ? decimalPrecision(x) : 0, isDecimal(y) ? decimalPrecision(y) : 0)
+    const prec = op === 'multiply' || (op === 'intDiv' && major < 24) ? widest : [x, y].some((t) => /128|256|Decimal\(3[89]/.test(typeToString(t))) ? 38 : 18
     return T(`Decimal(${prec}, ${scale})`)
   }
   const num = (t: CHType) => isInt(t) || isFloat(t) || t.base === 'Bool'
@@ -183,7 +197,7 @@ function addInterval(v: number, vt: CHType, n: number, it: CHType, sign: number,
 
 function arith(op: string): ScalarDef {
   return {
-    ret: (a) => arithmeticType(op, a[0]?.type as CHType, a[1]?.type as CHType),
+    ret: (a, env) => arithmeticType(op, a[0]?.type as CHType, a[1]?.type as CHType, Number.parseInt(env?.version ?? '', 10)),
     run: (v, a, ret, env) => {
       const [x, y] = v as [unknown, unknown]
       const xt = bare((a[0] as Arg).type)
@@ -217,9 +231,20 @@ function arith(op: string): ScalarDef {
           r = p * q
           break
         case 'divide':
+          // Decimal division keeps exactly the result scale, truncating the rest.
+          if (isDecimal(ret)) {
+            const f = 10 ** decimalScale(ret)
+            return Math.trunc((p / q) * f) / f
+          }
           return p / q
         case 'intDiv':
           if (q === 0) throw new CHError(153, 'Division by zero')
+          // Before 24.8 a Decimal intDiv result is a truncated decimal division, or a plain one with a float.
+          if (isDecimal(ret)) {
+            const f = 10 ** decimalScale(ret)
+            return Math.trunc((p / q) * f) / f
+          }
+          if (Number.parseInt(env.version, 10) < 24 && a.some((t) => isDecimal(t.type))) return p / q
           return Math.trunc(p / q)
         case 'modulo':
           if (q === 0 && !isFloat(ret)) throw new CHError(153, 'Division by zero')
@@ -453,6 +478,21 @@ function toInt(name: string, mode: 'throw' | 'zero' | 'null'): ScalarDef {
       const x = v[0]
       const at = bare((a[0] as Arg).type)
       let n: number
+      if (isDecimal(at)) {
+        // A Decimal converts by its integer part, which must fit the target.
+        const scale = decimalScale(at)
+        const value = toNumber(x)
+        const ip = scaleRound(value, scale) / 10n ** BigInt(scale)
+        const bits = INT_BITS[t.base] as number
+        const lo = isUnsigned(t) ? 0n : -(2n ** BigInt(bits - 1))
+        const hi = isUnsigned(t) ? 2n ** BigInt(bits) - 1n : 2n ** BigInt(bits - 1) - 1n
+        if (ip < lo || ip > hi) {
+          if (mode === 'zero') return 0
+          if (mode === 'null') return null
+          throw new CHError(407, 'Decimal value is out of range')
+        }
+        return narrow(ip)
+      }
       if (typeof x === 'bigint') return wrapBig(x, t)
       if (typeof x === 'string' && at.base.startsWith('Enum')) n = enumValues(at).get(x) ?? 0
       else if (typeof x === 'string') {
@@ -701,6 +741,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       const x = toNumber(v[0])
       const d = v.length > 1 ? toNumber(v[1]) : 0
       const t = bare((a[0] as Arg).type)
+      if (isDecimal(t)) return roundDecimal(x, d, t, 'round')
       if (isInt(t) && d >= 0) return v[0]
       const f = 10 ** d
       // Banker's rounding for floats, as ClickHouse does.
@@ -712,15 +753,21 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   floor: {
     ret: (a) => bare((a[0] as Arg).type),
-    run: (v) => {
-      const f = 10 ** toNumber(v[1] ?? 0)
+    run: (v, a) => {
+      const t = bare((a[0] as Arg).type)
+      const d = toNumber(v[1] ?? 0)
+      if (isDecimal(t)) return roundDecimal(toNumber(v[0]), d, t, 'floor')
+      const f = 10 ** d
       return Math.floor(toNumber(v[0]) * f) / f
     },
   },
   ceil: {
     ret: (a) => bare((a[0] as Arg).type),
-    run: (v) => {
-      const f = 10 ** toNumber(v[1] ?? 0)
+    run: (v, a) => {
+      const t = bare((a[0] as Arg).type)
+      const d = toNumber(v[1] ?? 0)
+      if (isDecimal(t)) return roundDecimal(toNumber(v[0]), d, t, 'ceil')
+      const f = 10 ** d
       return Math.ceil(toNumber(v[0]) * f) / f
     },
   },
@@ -729,7 +776,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   ln: { ret: fixed(F64), run: (v) => Math.log(toNumber(v[0])) },
   sqrt: { ret: fixed(F64), run: (v) => Math.sqrt(toNumber(v[0])) },
   exp: { ret: fixed(F64), run: (v) => Math.exp(toNumber(v[0])) },
-  pow: { ret: fixed(F64), run: (v) => toNumber(v[0]) ** toNumber(v[1]) },
+  pow: {
+    ret: (a, env) => {
+      // Before 24.8 pow rejects Decimal arguments.
+      const dec = a.findIndex((x) => isDecimal(x.type))
+      if (dec >= 0 && Number.parseInt(env?.version ?? '', 10) < 24) throw illegal('pow', (a[dec] as Arg).type, dec + 1)
+      return F64
+    },
+    run: (v) => toNumber(v[0]) ** toNumber(v[1]),
+  },
   toString: {
     ret: () => S,
     run: (v: unknown[], a: Arg[], _r: CHType, env: Env) => valueText(v[0], (a[0] as Arg).type, typeTimezone((a[0] as Arg).type) ?? (str(v[1]) || env.tz)),
@@ -749,13 +804,6 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v) => {
       const n = Number(v[0])
       return Number.isNaN(n) || str(v[0]).trim() === '' ? null : n
-    },
-  },
-  toDecimal64: {
-    ret: (a) => T(`Decimal(18, ${Number((a[1] as Arg).value ?? 0)})`),
-    run: (v) => {
-      const f = 10 ** toNumber(v[1])
-      return Math.trunc(toNumber(v[0]) * f) / f
     },
   },
   toBool: { ret: fixed(T('Bool')), run: (v) => truthy(v[0]) },
@@ -885,6 +933,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   hostname: { ret: fixed(S), run: (_v, _a, _r, env) => env.hostName },
   fqdn: { ret: fixed(S), run: (_v, _a, _r, env) => env.hostName },
   uptime: { ret: fixed(U32), run: (_v, _a, _r, env) => env.uptime },
+  // Not constant, even with no arguments: the scale argument of toDecimal must stay non-constant.
+  rowNumberInBlock: { ret: fixed(U64), run: () => 0, args: [0, 0] },
   currentDatabase: { ret: fixed(S), run: () => 'default' },
   currentUser: { ret: fixed(S), run: () => 'default' },
   zookeeperSessionUptime: { ret: fixed(U32), run: (_v, _a, _r, env) => env.zkSessionUptime },

@@ -124,8 +124,12 @@ for (const [name, f] of Object.entries(UNARY)) {
 }
 for (const [name, f] of Object.entries(BINARY)) {
   MATH_FUNCTIONS[name] = {
-    ret: (a) => {
+    ret: (a, env) => {
       check(name, a, 2)
+      // Before 24.8 these reject Decimal arguments.
+      const strict = /^(atan2|hypot|min2|max2)$/.test(name) && Number.parseInt(env?.version ?? '', 10) < 24
+      const dec = strict ? a.findIndex((x) => isDecimal(x.type)) : -1
+      if (dec >= 0) throw new CHError(43, `Illegal type ${typeToString((a[dec] as Arg).type)} of argument #${dec + 1} of function ${name}`)
       return F64
     },
     run: (v) => f(toNumber(v[0]), toNumber(v[1])),

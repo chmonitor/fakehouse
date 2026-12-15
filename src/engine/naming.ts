@@ -31,8 +31,10 @@ export const setAliasNames = (on: boolean): void => {
 
 const sub = (e: Expr): string => (aliasNames ? e.alias : undefined) ?? exprName(e)
 
+const isLit = (x: Expr): boolean => x.k === 'lit' || ((x.k === 'array' || x.k === 'tuple') && x.items.every(isLit))
+
 export function exprName(e: Expr): string {
-  return nameOf(e, sub)
+  return nameOf(e, sub, !aliasNames)
 }
 
 /** The old planner names a column by the expression with its aliases inlined. */
@@ -40,8 +42,8 @@ export function exprNameInlined(e: Expr, aliases: Map<string, Expr>): string {
   const seen = new Set<string>()
   const shadow = new Set<string>()
   const go = (x: Expr): string => {
-    // A constant condition is folded before the column is named.
-    if (x.k === 'fn' && /^if$/i.test(x.name) && x.args.length === 3 && x.args[0]?.k === 'lit') {
+    // A literal condition is folded before the column is named (NULL is not).
+    if (x.k === 'fn' && /^if$/i.test(x.name) && x.args.length === 3 && x.args[0]?.k === 'lit' && x.args[0].v !== null) {
       const c = x.args[0].v
       const chosen = c && c !== 0 && c !== '' ? x.args[1] : x.args[2]
       if (chosen) return go(chosen)
@@ -50,7 +52,7 @@ export function exprNameInlined(e: Expr, aliases: Map<string, Expr>): string {
       const saved = x.params.map((p) => [p, shadow.has(p)] as const)
       for (const p of x.params) shadow.add(p)
       try {
-        return nameOf(x, go)
+        return nameOf(x, go, true)
       } finally {
         for (const [p, had] of saved) if (!had) shadow.delete(p)
       }
@@ -68,12 +70,15 @@ export function exprNameInlined(e: Expr, aliases: Map<string, Expr>): string {
         }
       }
     }
-    return nameOf(x, go)
+    return nameOf(x, go, true)
   }
-  return nameOf(e, go)
+  return e.k === 'fn' && /^if$/i.test(e.name) && e.args.length === 3 && e.args[0]?.k === 'lit' && e.args[0].v !== null ? go(e) : nameOf(e, go, true)
 }
 
-function nameOf(e: Expr, sub: (e: Expr) => string): string {
+function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
+  // What the old planner treats as a literal inside an array: literals, tuple constructors and text that renders as one.
+  const litEl = (x: Expr): boolean =>
+    x.k === 'tuple' || isLit(x) || (x.k === 'fn' && /^tuple$/i.test(x.name)) || /^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(sub(x)) || /^'.*'$/s.test(sub(x))
   switch (e.k) {
     case 'lit':
       return lit(e.v, e.raw)
@@ -85,16 +90,20 @@ function nameOf(e: Expr, sub: (e: Expr) => string): string {
       return `COLUMNS('${e.re}')`
     case 'param':
       return `_CAST(${e.name}, '${e.type}')`
-    case 'array':
-      return `[${e.items.map(sub).join(', ')}]`
+    case 'array': {
+      const items = e.items.map(sub).join(', ')
+      // The old planner writes a non-literal array as the array() call.
+      return old && !e.items.every(litEl) ? `array(${items})` : `[${items}]`
+    }
     case 'tuple':
       return `(${e.items.map(sub).join(', ')})`
     case 'subq':
       return '_subquery'
     case 'cast': {
-      // `x::T` prints its operand as a string field: literals get quoted, identifiers do not.
+      // `x::T` prints literal operands (and tuple literals) as a string field; everything else stays an expression.
       let inner = sub(e.e)
-      if (e.op && e.e.k !== 'id' && inner !== 'NULL' && !/^'.*'$/s.test(inner)) inner = `'${inner.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
+      if (e.op && (e.e.k === 'lit' || e.e.k === 'tuple') && inner !== 'NULL' && !/^'.*'$/s.test(inner))
+        inner = `'${inner.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
       return `CAST(${inner}, '${e.type.replace(/[\\']/g, '\\$&')}')`
     }
     case 'lambda':
@@ -113,9 +122,8 @@ function nameOf(e: Expr, sub: (e: Expr) => string): string {
       // The old planner shows a few functions under their ClickHouse name, not the alias written.
       if (!aliasNames) name = OLD_PLANNER_NAMES[name.toLowerCase()] ?? name
       // array()/tuple() like their literals; the old planner folds literal arguments only.
-      const lit = (x: Expr): boolean => x.k === 'lit' || ((x.k === 'array' || x.k === 'tuple') && x.items.every(lit))
-      if (!params && /^array$/i.test(name) && (aliasNames || e.args.every(lit))) return `[${args}]`
-      if (!params && /^tuple$/i.test(name) && (aliasNames || (e.args.length !== 1 && e.args.every(lit)))) return `(${args})`
+      if (!params && /^array$/i.test(name) && (aliasNames || e.args.every(litEl))) return `[${args}]`
+      if (!params && /^tuple$/i.test(name) && (aliasNames || (e.args.length !== 1 && e.args.every(litEl)))) return `(${args})`
       const base = `${name}${params}(${args})`
       return e.over ? `${base} OVER (${windowName(e.over)})` : base
     }

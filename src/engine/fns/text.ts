@@ -26,7 +26,7 @@ import {
 import { aggregateType, resolveAggregate, runAggregate } from '../aggregates'
 import type { Arg, Env, ScalarDef } from '../functions'
 import { valueText } from '../text'
-import { compareValues, toNumber, valueKey } from '../values'
+import { compareValues, roundDecimal, toNumber, valueKey } from '../values'
 import { AS, enc, F64, narrow, S, U32, U64 } from './util'
 
 const U8 = T('UInt8')
@@ -43,13 +43,13 @@ const fixed =
 
 /** Result type `ret` once the arguments at `pos` pass `ok`; the server's "Illegal type" error otherwise. */
 const typed =
-  (fn: string, ret: CHType | ((a: Arg[]) => CHType), ok: (t: CHType) => boolean, ...pos: number[]): ScalarDef['ret'] =>
-  (a) => {
+  (fn: string, ret: CHType | ((a: Arg[], env?: Env) => CHType), ok: (t: CHType) => boolean, ...pos: number[]): ScalarDef['ret'] =>
+  (a, env) => {
     for (const i of pos) {
       const t = a[i]?.type
       if (t && !isNothing(t) && !ok(t)) throw new CHError(43, `Illegal type ${typeToString(t)} of argument #${i + 1} of function ${fn}`)
     }
-    return typeof ret === 'function' ? ret(a) : ret
+    return typeof ret === 'function' ? ret(a, env) : ret
   }
 const strs = (fn: string, ret: CHType, ...pos: number[]) => typed(fn, ret, isStringType, ...pos)
 const arrs = (fn: string, ret: CHType | ((a: Arg[]) => CHType), ...pos: number[]) => typed(fn, ret, isArray, ...pos)
@@ -170,6 +170,7 @@ const decimalBits = (t: CHType) => {
   const p = Number(/\((\d+)/.exec(typeToString(t))?.[1])
   return p <= 9 ? 32 : p <= 18 ? 64 : p <= 38 ? 128 : 256
 }
+const decimalPrec = (t: CHType) => Number(/\((\d+)/.exec(typeToString(t))?.[1])
 const widthOf = (t: CHType) => (isDecimal(t) ? decimalBits(t) : isFloat(t) ? 64 : (INT_BITS[t.base] ?? 8))
 const inRange = (n: bigint, t: CHType) => (isUnsigned(t) ? BigInt.asUintN(widthOf(t), n) : BigInt.asIntN(widthOf(t), n)) === n
 
@@ -177,8 +178,16 @@ const inRange = (n: bigint, t: CHType) => (isUnsigned(t) ? BigInt.asUintN(widthO
 function intRet(fn: string, div: boolean): ScalarDef['ret'] {
   return typed(
     fn,
-    (a) => {
+    (a, env) => {
       const [x, y] = a.map((p) => bare(p.type)) as [CHType, CHType]
+      if (isDecimal(x) || isDecimal(y)) {
+        // From 24.8 the result is a signed integer as wide as the first argument.
+        if (Number.parseInt(env?.version ?? '', 10) >= 24) return intType(true, widthOf(x))
+        // Before that, a float operand gives Float64 and decimals give a Decimal.
+        if (isFloat(x) || isFloat(y)) return T('Float64')
+        const decs = [x, y].filter(isDecimal)
+        return T(`Decimal(${Math.max(...decs.map(decimalPrec))}, ${Math.max(...decs.map(decimalScale))})`)
+      }
       const signed = [x, y].some((t) => !isUnsigned(t) && t.base !== 'Bool')
       const float = [x, y].some(isFloat)
       return intType(signed, div ? (float ? 64 : widthOf(x)) : Math.min(64, 2 * Math.max(widthOf(x), widthOf(y))))
@@ -220,6 +229,7 @@ function lgamma(x: number, strict = false): number {
 }
 
 function truncTo(x: unknown, digits: number, t: CHType): unknown {
+  if (isDecimal(t)) return roundDecimal(toNumber(x), digits, t, 'trunc')
   if (typeof x === 'bigint' || (isInt(t) && Number.isInteger(x))) {
     if (digits >= 0) return x
     const p = 10n ** BigInt(-digits)
@@ -495,6 +505,13 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
       const dec = a.some((x) => isDecimal(x.type))
       const [x, y] = dec ? v.map(Number) : [big(v[0]), big(v[1])]
       if (!y) return 0
+      // A Decimal result (before 24.8) is a truncated decimal division.
+      if (isDecimal(bare(ret))) {
+        const f = 10 ** decimalScale(bare(ret))
+        return Math.trunc(((x as number) / (y as number)) * f) / f
+      }
+      // With a float operand before 24.8 the result is Float64 and the division is not truncated.
+      if (dec && bare(ret).base === 'Float64') return (x as number) / (y as number)
       const r = dec ? BigInt(Math.trunc(+((x as number) / (y as number)).toPrecision(12))) : (x as bigint) / (y as bigint)
       return inRange(r, bare(ret)) ? narrow(r) : 0
     },
@@ -549,10 +566,10 @@ function parseAgg(name: string): [string, unknown[]] {
 for (const [name, def] of Object.entries(TEXT_FUNCTIONS)) {
   const { args, ret } = def
   if (args) {
-    def.ret = (a) => {
+    def.ret = (a, env) => {
       if (a.length < args[0] || a.length > args[1])
         throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}, should be ${args[0]}`)
-      return ret(a)
+      return ret(a, env)
     }
   }
 }

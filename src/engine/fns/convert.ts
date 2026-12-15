@@ -26,7 +26,7 @@ import {
 } from '../../types'
 import type { Arg, Env, ScalarDef } from '../functions'
 import { valueText } from '../text'
-import { DAY, parseDate, parseDateTime, toNumber, tzOffset } from '../values'
+import { DAY, parseDate, parseDateTime, scaleRound, toNumber, tzOffset } from '../values'
 import { enc, narrow, S } from './util'
 
 const need = (a: Arg[], n = 1) => {
@@ -48,6 +48,25 @@ function floatBits(x: number, w: number): bigint {
   else view.setFloat64(0, x)
   return w === 4 ? BigInt(view.getUint32(0)) : view.getBigUint64(0)
 }
+
+/** The scaled integer of a decimal text, truncated toward zero, or null when it does not parse. */
+function exactScaled(text: string, scale: number): bigint | null {
+  const m = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text.trim())
+  if (!m || (!m[2] && !m[3])) return null
+  const digits = BigInt((m[2] || '') + (m[3] || ''))
+  const shift = (m[4] ? Number.parseInt(m[4], 10) : 0) - (m[3]?.length ?? 0) + scale
+  const n = shift >= 0 ? digits * 10n ** BigInt(shift) : digits / 10n ** BigInt(-shift)
+  return m[1] === '-' ? -n : n
+}
+
+/** A Decimal value rescaled to another scale: exact shift up, truncation down. */
+function rescaleDecimal(x: number, from: number, to: number): bigint {
+  const u = scaleRound(x, from)
+  return to >= from ? u * 10n ** BigInt(to - from) : u / 10n ** BigInt(from - to)
+}
+
+/** Value of a scaled integer as the engine's JS number, without overflowing a float power. */
+const scaledValue = (n: bigint, scale: number): number => Number(`${n}e-${scale}`)
 
 type Mode = 'throw' | 'zero' | 'null' | 'default'
 
@@ -297,26 +316,77 @@ family(
 
 for (const [bits, p] of [
   [32, 9],
+  [64, 18],
   [128, 38],
   [256, 76],
 ] as const) {
-  const lim = 10 ** p
-  CONVERT_FUNCTIONS[`toDecimal${bits}`] = {
-    ret: (a) => {
-      need(a, 2)
-      const s = a[1]?.value
-      if (!a[1]?.konst || typeof s !== 'number') throw bad(`toDecimal${bits}`, (a[1] as Arg).type, 2)
-      if (s < 0 || s > p) throw new CHError(69, `Scale ${s} is out of bounds`)
-      return T(`Decimal(${p}, ${s})`)
-    },
-    run: (v) => {
-      const f = 10 ** Number(v[1])
-      const x = typeof v[0] === 'string' ? Number(v[0]) : toNumber(v[0])
-      if (Number.isNaN(x)) throw new CHError(72, `Cannot parse ${String(v[0])} as Decimal`)
-      // Text overflow is ARGUMENT_OUT_OF_BOUND, numeric overflow DECIMAL_OVERFLOW.
-      if (Math.abs(x * f) >= lim) throw new CHError(typeof v[0] === 'string' ? 69 : 407, 'Decimal value is out of range')
-      return Math.trunc(x * f) / f
-    },
+  for (const [suffix, mode] of [
+    ['', 'throw'],
+    ['OrZero', 'zero'],
+    ['OrNull', 'null'],
+    ['OrDefault', 'default'],
+  ] as const) {
+    const fn = `toDecimal${bits}${suffix}`
+    CONVERT_FUNCTIONS[fn] = {
+      ret: (a) => {
+        need(a, 2)
+        const s = a[1]?.value
+        if (!a[1]?.konst || typeof s !== 'number') throw new CHError(44, `Illegal column of second argument of function ${fn}`)
+        if (mode !== 'throw' && mode !== 'default' && isFloat(bare((a[0] as Arg).type))) throw bad(fn, (a[0] as Arg).type)
+        if (s < 0 || s > p) throw new CHError(69, `Scale ${s} is out of bounds`)
+        const t = T(`Decimal(${p}, ${s})`)
+        return mode === 'null' ? makeNullable(t) : t
+      },
+      run: (v, a) => {
+        const from = bare((a[0] as Arg).type)
+        const scale = Number(v[1])
+        const fallback = mode === 'null' ? null : mode === 'zero' ? 0 : (v[2] ?? 0)
+        let n: bigint
+        if (typeof v[0] === 'string' && isStringType(from)) {
+          const parsed = exactScaled(v[0], scale)
+          if (parsed === null) {
+            if (mode === 'throw') throw new CHError(72, `Cannot parse ${String(v[0])} as Decimal`)
+            return fallback
+          }
+          // Text is checked against the declared precision, numbers against the storage.
+          const limit = 10n ** BigInt(p)
+          if (parsed >= limit || parsed <= -limit) {
+            if (mode === 'throw') throw new CHError(69, 'Decimal value is out of range')
+            return fallback
+          }
+          n = parsed
+        } else {
+          const x = toNumber(v[0])
+          if (!Number.isFinite(x)) {
+            if (mode === 'throw') throw new CHError(407, 'Decimal value is out of range')
+            return fallback
+          }
+          let checked = true
+          if (isDecimal(from)) {
+            n = rescaleDecimal(x, decimalScale(from), scale)
+            // 128-bit and wider Decimals wrap on rescale overflow; narrower ones are checked.
+            if (bits >= 128) {
+              n = BigInt.asIntN(bits, n)
+              checked = false
+            }
+          } else if (isInt(from)) n = (toBig(v[0]) ?? BigInt(Math.trunc(x))) * 10n ** BigInt(scale)
+          else {
+            // Floats truncate; a Float32 source does the scaling multiply in float32, as the server does.
+            const f = 10 ** scale
+            const prod = from.base === 'Float32' ? Math.fround(x * Math.fround(f)) : x * f
+            n = Number.isFinite(prod) ? BigInt(Math.trunc(prod)) : (x < 0 ? -1n : 1n) * 10n ** 200n
+          }
+          const limit = 1n << BigInt(bits - 1)
+          // An integer source may be the storage minimum exactly; floats and Decimals may not reach the limit.
+          if (checked && (n >= limit || (isInt(from) ? n < -limit : n <= -limit))) {
+            if (mode === 'throw') throw new CHError(407, 'Decimal value is out of range')
+            return fallback
+          }
+        }
+        return scaledValue(n, scale)
+      },
+      nulls: mode === 'default' ? 'skip' : undefined,
+    }
   }
 }
 
@@ -791,39 +861,6 @@ CONVERT_FUNCTIONS.toStringCutToZero = {
     return S
   },
   run: (v) => String(v[0]).replace(/\0.*/s, ''),
-}
-
-for (const [bits, p] of [
-  [32, 9],
-  [64, 18],
-  [128, 38],
-  [256, 76],
-] as const) {
-  for (const [suffix, mode] of [
-    ['OrZero', 'zero'],
-    ['OrNull', 'null'],
-    ['OrDefault', 'default'],
-  ] as const) {
-    const fn = `toDecimal${bits}${suffix}`
-    CONVERT_FUNCTIONS[fn] = {
-      ret: (a) => {
-        need(a, 2)
-        const s = a[1]?.value
-        if (!a[1]?.konst || typeof s !== 'number') throw bad(fn, (a[1] as Arg).type, 2)
-        if (s < 0 || s > p) throw new CHError(69, `Scale ${s} is out of bounds`)
-        const t = T(`Decimal(${p}, ${s})`)
-        return mode === 'null' ? makeNullable(t) : t
-      },
-      run: (v) => {
-        const f = 10 ** Number(v[1])
-        const x = typeof v[0] === 'string' ? (v[0].trim() === '' ? Number.NaN : Number(v[0])) : Array.isArray(v[0]) ? Number.NaN : toNumber(v[0])
-        if (mode !== 'default' && Array.isArray(v[0])) throw bad(fn, T('Array(Nothing)'))
-        if (!Number.isNaN(x) && Math.abs(x * f) < 10 ** p) return Math.trunc(x * f) / f
-        return mode === 'null' ? null : mode === 'zero' ? 0 : (v[2] ?? 0)
-      },
-      nulls: mode === 'default' ? 'skip' : undefined,
-    }
-  }
 }
 
 // multiplyDecimal and divideDecimal compute in full precision and only then cut to the result scale (default: the larger operand scale).
