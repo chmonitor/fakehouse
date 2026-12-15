@@ -824,7 +824,13 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     if (e.k === 'lit' && typeof e.v === 'number' && Number.isInteger(e.v) && e.v >= 1 && e.v <= outputs.length && !e.alias) return e.v - 1
     return outputs.findIndex((o) => o.name === exprName(e))
   }
-  const orderSpec = (sel.orderBy ?? []).map((o) => {
+  // ORDER BY ALL means every output column, in SELECT order (24.1+).
+  const orderItems = (sel.orderBy ?? []).flatMap((o) =>
+    meetsMinVersion(s.version, 24) && o.e.k === 'id' && o.e.parts.length === 1 && /^all$/i.test(o.e.parts[0] as string)
+      ? outputs.map((_, i) => ({ ...o, e: { k: 'lit', v: i + 1 } as Expr }))
+      : [o]
+  )
+  const orderSpec = orderItems.map((o) => {
     const oi = outputIndex(o.e)
     return { o, oi, c: oi >= 0 ? null : compile(o.e, final) }
   })
