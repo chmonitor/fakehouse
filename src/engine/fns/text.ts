@@ -404,7 +404,13 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
   },
   hasAll: {
     args: [2, 2],
-    ret: arrs('hasAll', U8, 0, 1),
+    ret: (a) => {
+      arrs('hasAll', U8, 0, 1)(a)
+      const x = elem(a, 0)
+      const y = elem(a, 1)
+      if (!supertype([x, y])) throw new CHError(386, `There is no supertype for types ${typeToString(x)}, ${typeToString(y)}`)
+      return U8
+    },
     run: (v) => {
       const have = new Set((v[0] as unknown[]).map(valueKey))
       return (v[1] as unknown[]).every((x) => have.has(valueKey(x))) ? 1 : 0

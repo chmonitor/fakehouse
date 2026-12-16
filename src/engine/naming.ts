@@ -123,21 +123,8 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
     }
     case 'subq':
       return `_subquery_${e.n ?? 1}`
-    case 'cast': {
-      // `x::T` prints literal operands (and tuple/array literals) as a string field; everything else stays an expression.
-      // Elements keep their own literal form here: [-1.1, 2, -3] is not re-typed like a bare array argument.
-      let inner = e.e.k === 'array' && e.e.items.every(isLit) ? `[${e.e.items.map(sub).join(', ')}]` : sub(e.e)
-      if (
-        e.op &&
-        (e.e.k === 'lit' || e.e.k === 'tuple' || (e.e.k === 'array' && !hasNull(e.e) && e.e.items.every(isLit))) &&
-        inner !== 'NULL' &&
-        !/^'.*'$/s.test(inner)
-      )
-        inner = `'${inner.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
-      // The old planner inlines the type argument; the analyzer names it by its alias.
-      const type = !old && e.typeExpr?.alias ? e.typeExpr.alias : `'${e.type.replace(/[\\']/g, '\\$&')}'`
-      return `CAST(${inner}, ${type})`
-    }
+    case 'cast':
+      return castName(e, sub, old)
     case 'lambda':
       return `lambda(tuple(${e.params.join(', ')}), ${sub(e.body)})`
     case 'case':
@@ -164,7 +151,15 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
       // The old planner shows globalIn as in(), but keeps the name of the *IgnoreSet variants.
       if (!aliasNames && /^global(In|NotIn|NullIn|NotNullIn)$/i.test(name)) name = name.slice(6, 7).toLowerCase() + name.slice(7)
       const params = e.params ? `(${e.params.map(sub).join(', ')})` : ''
-      const args = e.args.map(sub).join(', ')
+      // arrayElement constant-folds its first argument, so a cast array literal there
+      // is named by the folded value, which the server dumps without spaces.
+      const args = e.args
+        .map((x, i) =>
+          i === 0 && /^arrayElement$/i.test(e.name) && x.k === 'cast' && x.e.k === 'array' && !hasNull(x.e) && x.e.items.every(isLit)
+            ? castName(x, sub, old, true)
+            : sub(x)
+        )
+        .join(', ')
       // The old planner shows a few functions under their ClickHouse name, not the alias written.
       if (!aliasNames) name = OLD_PLANNER_NAMES[name.toLowerCase()] ?? name
       // array()/tuple() like their literals; the old planner folds literal arguments only.
@@ -174,6 +169,23 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
       return e.over ? `${base} OVER (${windowName(e.over)})` : base
     }
   }
+}
+
+/** Name of a CAST expression; `compact` joins an all-literal array without spaces. */
+function castName(e: Expr & { k: 'cast' }, sub: (e: Expr) => string, old: boolean, compact = false): string {
+  // `x::T` prints literal operands (and tuple/array literals) as a string field; everything else stays an expression.
+  // Elements keep their own literal form here: [-1.1, 2, -3] is not re-typed like a bare array argument.
+  let inner = e.e.k === 'array' && e.e.items.every(isLit) ? `[${e.e.items.map(sub).join(compact ? ',' : ', ')}]` : sub(e.e)
+  if (
+    e.op &&
+    (e.e.k === 'lit' || e.e.k === 'tuple' || (e.e.k === 'array' && !hasNull(e.e) && e.e.items.every(isLit))) &&
+    inner !== 'NULL' &&
+    !/^'.*'$/s.test(inner)
+  )
+    inner = `'${inner.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
+  // The old planner inlines the type argument; the analyzer names it by its alias.
+  const type = !old && e.typeExpr?.alias ? e.typeExpr.alias : `'${e.type.replace(/[\\']/g, '\\$&')}'`
+  return `CAST(${inner}, ${type})`
 }
 
 function windowName(w: NonNullable<(Expr & { k: 'fn' })['over']>): string {

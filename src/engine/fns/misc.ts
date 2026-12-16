@@ -401,8 +401,10 @@ const addFraction = (name: string, unit: number, min: number) =>
   def(
     name,
     'Tns',
-    (a) => {
+    (a, env) => {
       const t = (a[0] as Arg).type
+      // 24.1 added string arguments.
+      if (isStringType(t) && Number.parseInt(env?.version ?? '', 10) < 24) throw new CHError(43, `Illegal type String of argument #1 of function ${name}`)
       const tz = (a[2]?.value as string) ?? typeTimezone(t)
       return T(`DateTime64(${Math.max(bare(t).base === 'DateTime64' ? dt64Precision(t) : 0, min)}${tz ? `, '${tz}'` : ''})`)
     },

@@ -101,7 +101,8 @@ export function jsonWriter(t: CHType, o: JsonOpts): (v: unknown) => string {
     const scale = decimalScale(b)
     return (v) => (v === null || v === undefined ? 'null' : decimalText(Number(v), scale))
   }
-  if (b.base === 'Array' || b.base === 'Tuple' || b.base === 'Map') return (v) => (v === null || v === undefined ? 'null' : jsonComposite(v, b, o))
+  if (b.base === 'Array' || b.base === 'Tuple' || b.base === 'Map' || b.base === 'Nested')
+    return (v) => (v === null || v === undefined ? 'null' : jsonComposite(v, b, o))
   const tz = typeTimezone(b) ?? o.tz
   const pad = fixedPad(b)
   return (v) => (v === null || v === undefined ? 'null' : jsonString(pad(valueText(v, b, tz))))
@@ -112,8 +113,9 @@ function jsonComposite(v: unknown, b: CHType, o: JsonOpts): string {
   let open = '['
   let close = ']'
   let scalars = false
-  if (b.base === 'Array') {
-    const el = inner(b)
+  if (b.base === 'Array' || b.base === 'Nested') {
+    // Nested values are arrays of named tuples.
+    const el = b.base === 'Nested' ? ({ base: 'Tuple', args: b.args } as CHType) : inner(b)
     scalars = !isComposite(el)
     items = (v as unknown[]).map((x) => jsonValue(x, el, nested(o)))
   } else if (b.base === 'Tuple') {

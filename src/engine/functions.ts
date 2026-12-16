@@ -176,7 +176,12 @@ export function arithmeticType(op: string, a: CHType, b: CHType, major = 99): CH
     return arithmeticType(op, asNum(x), asNum(y), major)
   }
   const isIv = (t: CHType) => t.base.startsWith('Interval')
+  // A string plus an interval reads the string as DateTime64(3); sub-second units widen it.
+  const ivPrec = (t: CHType) => (t.base === 'IntervalNanosecond' ? 9 : t.base === 'IntervalMicrosecond' ? 6 : 3)
   if (op === 'plus' || op === 'minus') {
+    // 24.1 added string operands to interval arithmetic.
+    if (major >= 24 && isStringType(x) && isIv(y)) return T(`DateTime64(${ivPrec(y)})`)
+    if (major >= 24 && op === 'plus' && isStringType(y) && isIv(x)) return T(`DateTime64(${ivPrec(x)})`)
     if (isTimeLike(x) && (isIv(y) || isInt(y))) {
       if (isDate(x) && isIv(y) && !/Day|Week|Month|Quarter|Year/.test(y.base)) return T('DateTime')
       return x
@@ -312,7 +317,8 @@ function addInterval(v: number, vt: CHType, n: number, it: CHType, sign: number,
     const c = civil(secs, isDays ? 'UTC' : tz)
     const d = new Date(Date.UTC(c.y, c.m - 1 + months, 1))
     const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate()
-    const out = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), Math.min(c.d, lastDay), c.h, c.mi, c.s) / 1000
+    // civil() drops sub-second ticks; keep them so DateTime64 keeps its fraction.
+    const out = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), Math.min(c.d, lastDay), c.h, c.mi, c.s) / 1000 + (secs - Math.floor(secs))
     return isDays && isDate(rt) ? Math.floor(out / DAY) : out - (isDays ? 0 : tzOffset(out, tz))
   }
   if (isDays && isDate(rt)) return v + (n * sign * intervalSeconds(it)) / DAY
@@ -325,6 +331,14 @@ function arithOne(op: string, x: unknown, xt: CHType, y: unknown, yt: CHType, re
   if (op === 'plus' || op === 'minus') {
     if (isTimeLike(xt) && yt.base.startsWith('Interval')) return addInterval(Number(x), xt, toNumber(y), yt, op === 'plus' ? 1 : -1, ret, env.tz)
     if (isTimeLike(yt) && xt.base.startsWith('Interval')) return addInterval(Number(y), yt, toNumber(x), xt, 1, ret, env.tz)
+    // A string operand reads as DateTime64(3) from 24.1 on.
+    if (Number.parseInt(env.version, 10) >= 24) {
+      const strT = T('DateTime64(3)')
+      if (isStringType(xt) && yt.base.startsWith('Interval'))
+        return addInterval(parseDateTime(String(x), env.tz) ?? 0, strT, toNumber(y), yt, op === 'plus' ? 1 : -1, ret, env.tz)
+      if (op === 'plus' && isStringType(yt) && xt.base.startsWith('Interval'))
+        return addInterval(parseDateTime(String(y), env.tz) ?? 0, strT, toNumber(x), xt, 1, ret, env.tz)
+    }
     if (isTimeLike(xt) && isInt(yt)) return Number(x) + (op === 'plus' ? 1 : -1) * toNumber(y)
     if (op === 'minus' && isTimeLike(xt) && isTimeLike(yt)) return toNumber(x) - toNumber(y)
   }
@@ -584,7 +598,38 @@ function wrapInt(r: number, t: CHType): number | bigint {
   return x
 }
 
-function comparable(a: unknown, at: CHType, b: unknown, bt: CHType, tz: string): [unknown, unknown] {
+/** Interval units in nanoseconds (fixed-length ones) and in months (calendar ones). */
+const INTERVAL_NS: Record<string, number> = {
+  IntervalNanosecond: 1,
+  IntervalMicrosecond: 1e3,
+  IntervalMillisecond: 1e6,
+  IntervalSecond: 1e9,
+  IntervalMinute: 6e10,
+  IntervalHour: 3.6e12,
+  IntervalDay: 8.64e13,
+  IntervalWeek: 6.048e14,
+}
+const INTERVAL_MONTHS: Record<string, number> = { IntervalMonth: 1, IntervalQuarter: 3, IntervalYear: 12 }
+
+function comparable(a: unknown, at: CHType, b: unknown, bt: CHType, tz: string, version = ''): [unknown, unknown] {
+  // Two intervals: 23.x compares the raw counts, 24.x rejects differing units, 25.x on compares
+  // in a shared unit (nanoseconds for fixed-length ones, months for calendar ones).
+  const ia = bare(at).base
+  const ib = bare(bt).base
+  if (ia.startsWith('Interval') && ib.startsWith('Interval')) {
+    const major = Number.parseInt(version, 10) || 99
+    if (major < 24) return [toNumber(a), toNumber(b)]
+    if (major < 25) {
+      if (ia !== ib) throw new CHError(386, `There is no supertype for types ${typeToString(at)}, ${typeToString(bt)}`)
+      return [toNumber(a), toNumber(b)]
+    }
+    const fa = INTERVAL_NS[ia]
+    const fb = INTERVAL_NS[ib]
+    if ((fa === undefined) !== (fb === undefined)) throw new CHError(386, `There is no supertype for types ${typeToString(at)}, ${typeToString(bt)}`)
+    const ma = fa === undefined ? INTERVAL_MONTHS[ia] : undefined
+    const mb = fa === undefined ? INTERVAL_MONTHS[ib] : undefined
+    return [toNumber(a) * (fa ?? (ma as number)), toNumber(b) * (fb ?? (mb as number))]
+  }
   // Strings compared to dates are parsed as dates.
   if (isTimeLike(at) && typeof b === 'string') return [toEpochSeconds(a, at, tz), toEpochSeconds(b, isDate(at) ? T('DateTime') : at, tz)]
   if (isTimeLike(bt) && typeof a === 'string') return [toEpochSeconds(a, isDate(bt) ? T('DateTime') : bt, tz), toEpochSeconds(b, bt, tz)]
@@ -597,7 +642,7 @@ function comparable(a: unknown, at: CHType, b: unknown, bt: CHType, tz: string):
 }
 
 /** Comparison of a tuple pair: lexicographic, and NULL when an element pair compared is NULL. */
-function tupleCompare(x: unknown, xt: CHType, y: unknown, yt: CHType, tz: string): number | null {
+function tupleCompare(x: unknown, xt: CHType, y: unknown, yt: CHType, tz: string, version = ''): number | null {
   const xtb = bare(xt)
   const ytb = bare(yt)
   if (xtb.base === 'Tuple' && ytb.base === 'Tuple') {
@@ -606,13 +651,13 @@ function tupleCompare(x: unknown, xt: CHType, y: unknown, yt: CHType, tz: string
     const ax = x as unknown[]
     const ay = y as unknown[]
     for (let i = 0; i < Math.min(ex.length, ey.length); i++) {
-      const r = tupleCompare(ax[i], (ex[i] as { type: CHType }).type, ay[i], (ey[i] as { type: CHType }).type, tz)
+      const r = tupleCompare(ax[i], (ex[i] as { type: CHType }).type, ay[i], (ey[i] as { type: CHType }).type, tz, version)
       if (r === null || r !== 0) return r
     }
     return 0
   }
   if (x === null || y === null) return null
-  const [cx, cy] = comparable(x, xt, y, yt, tz)
+  const [cx, cy] = comparable(x, xt, y, yt, tz, version)
   return compareValues(cx, cy)
 }
 
@@ -683,10 +728,10 @@ function cmp(pred: (c: number) => boolean): ScalarDef {
       if (isTuple(ta) && isStringType(tb)) y = parseTupleText(String(y)) ?? y
       else if (isStringType(ta) && isTuple(tb)) x = parseTupleText(String(x)) ?? x
       if (isTuple(ta) || isTuple(tb)) {
-        const c = tupleCompare(x, ta, y, tb, env.tz)
+        const c = tupleCompare(x, ta, y, tb, env.tz, env.version)
         return c === null ? null : pred(c) ? 1 : 0
       }
-      const [cx, cy] = comparable(x, ta, y, tb, env.tz)
+      const [cx, cy] = comparable(x, ta, y, tb, env.tz, env.version)
       if (typeof cx === 'number' && typeof cy === 'number' && (Number.isNaN(cx) || Number.isNaN(cy))) return pred(Number.NaN) ? 1 : 0
       return pred(compareValues(cx, cy)) ? 1 : 0
     },
@@ -1211,7 +1256,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     ret: (a) => makeNullable((a[0] as Arg).type),
     run: (v, a, _r, env) => {
       if (v[0] === null) return null
-      const [x, y] = comparable(v[0], (a[0] as Arg).type, v[1], (a[1] as Arg).type, env.tz)
+      const [x, y] = comparable(v[0], (a[0] as Arg).type, v[1], (a[1] as Arg).type, env.tz, env.version)
       return v[1] !== null && compareValues(x, y) === 0 ? null : v[0]
     },
     nulls: 'skip',
@@ -1304,7 +1349,14 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   log: { ret: fixed(F64), run: (v) => Math.log(toNumber(v[0])) },
   ln: { ret: fixed(F64), run: (v) => Math.log(toNumber(v[0])) },
   sqrt: { ret: fixed(F64), run: (v) => Math.sqrt(toNumber(v[0])) },
-  exp: { args: [1, 1], ret: fixed(F64), run: (v) => Math.exp(toNumber(v[0])) },
+  exp: {
+    args: [1, 1],
+    ret: (a) => {
+      if (a.length !== 1) throw new CHError(42, `Number of arguments for function exp doesn't match: passed ${a.length}, should be 1`)
+      return bare((a[0] as Arg).type).base === 'Float32' ? T('Float32') : F64
+    },
+    run: (v, _a, ret) => (ret.base === 'Float32' ? Math.fround(Math.exp(toNumber(v[0]))) : Math.exp(toNumber(v[0]))),
+  },
   pow: {
     ret: (a, env) => {
       // Before 24.8 pow rejects Decimal arguments.
@@ -1468,6 +1520,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (bare(t).base === 'DateTime64' && step < 1) {
         const k = 10 ** (kind === 'Nanosecond' ? 9 : kind === 'Microsecond' ? 6 : 3)
         return (Math.floor((secs * k) / count) * count) / k
+      }
+      // Hours align within the local day, not from the epoch: 03:58 with an 11-hour
+      // interval is 00:00. The aligned wall time goes back through the timezone,
+      // which resolves an hour skipped or repeated by DST the way the server does.
+      if (kind === 'Hour') {
+        const local = secs + tzOffset(secs, tz)
+        const day = Math.floor(local / DAY) * DAY
+        const wall = day + Math.floor((local - day) / step) * step
+        return wall - tzOffset(wall - tzOffset(wall, tz), tz)
       }
       const off = tzOffset(secs, tz)
       return Math.floor((secs + off) / step) * step - off
@@ -1874,7 +1935,17 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v) => ((v[0] instanceof Map ? [...v[0].keys()] : (v[0] as unknown[])).some((x) => compareValues(x, v[1]) === 0) ? 1 : 0),
     nulls: 'skip',
   },
-  hasAny: { ret: fixed(U8), run: (v) => ((v[0] as unknown[]).some((x) => (v[1] as unknown[]).some((y) => compareValues(x, y) === 0)) ? 1 : 0) },
+  hasAny: {
+    ret: (a) => {
+      for (const i of [0, 1])
+        if (!isArray((a[i] as Arg).type)) throw new CHError(43, `Illegal type ${typeToString((a[i] as Arg).type)} of argument #${i + 1} of function hasAny`)
+      const x = inner(bare((a[0] as Arg).type))
+      const y = inner(bare((a[1] as Arg).type))
+      if (!supertype([x, y])) throw new CHError(386, `There is no supertype for types ${typeToString(x)}, ${typeToString(y)}`)
+      return U8
+    },
+    run: (v) => ((v[0] as unknown[]).some((x) => (v[1] as unknown[]).some((y) => compareValues(x, y) === 0)) ? 1 : 0),
+  },
   indexOf: { ret: fixed(U64), run: (v) => (v[0] as unknown[]).findIndex((x) => compareValues(x, v[1]) === 0) + 1 },
   countEqual: { ret: fixed(U64), run: (v) => (v[0] as unknown[]).filter((x) => compareValues(x, v[1]) === 0).length },
   countMatches: countMatches(''),
@@ -1922,6 +1993,47 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (v.length === 0 && major < 25) throw new CHError(major < 24 ? 42 : 35, "Number of arguments for function arrayZip doesn't match: passed 0")
       if (v.some((x) => (x as unknown[]).length !== (v[0] as unknown[]).length)) throw new CHError(190, 'Arguments of function arrayZip must have equal sizes')
       return (v[0] as unknown[] | undefined)?.map((_, i) => (v as unknown[][]).map((arr) => arr[i])) ?? []
+    },
+  },
+  timeSeriesRange: {
+    args: [3, 3],
+    ret: (a) => {
+      for (const i of [0, 1])
+        if (!isDateTime64((a[i] as Arg).type))
+          throw new CHError(43, `Illegal type ${typeToString((a[i] as Arg).type)} of argument #${i + 1} of function timeSeriesRange`)
+      return T('Array(DateTime64(3))')
+    },
+    run: (v, a) => {
+      const tz = typeTimezone((a[0] as Arg).type) ?? 'UTC'
+      const start = toEpochSeconds(v[0], (a[0] as Arg).type, tz)
+      const end = toEpochSeconds(v[1], (a[1] as Arg).type, tz)
+      const step = toNumber(v[2])
+      if (start > end || step < 0 || (step === 0 && start !== end))
+        throw new CHError(36, `Invalid arguments for function timeSeriesRange: start ${start}, end ${end}, step ${step}`)
+      if (step === 0) return [start]
+      const n = Math.floor((end - start) / step + 1e-9) + 1
+      return Array.from({ length: n }, (_, i) => start + i * step)
+    },
+  },
+  timeSeriesFromGrid: {
+    args: [4, 4],
+    ret: (a) => {
+      for (const i of [0, 1])
+        if (!isDateTime64((a[i] as Arg).type))
+          throw new CHError(43, `Illegal type ${typeToString((a[i] as Arg).type)} of argument #${i + 1} of function timeSeriesFromGrid`)
+      if (!isArray((a[3] as Arg).type)) throw new CHError(43, `Illegal type ${typeToString((a[3] as Arg).type)} of argument #4 of function timeSeriesFromGrid`)
+      return { base: 'Array', args: [{ base: 'Tuple', args: [T('DateTime64(3)'), stripNullable(inner(bare((a[3] as Arg).type)))] }] }
+    },
+    run: (v, a) => {
+      const tz = typeTimezone((a[0] as Arg).type) ?? 'UTC'
+      const start = toEpochSeconds(v[0], (a[0] as Arg).type, tz)
+      const end = toEpochSeconds(v[1], (a[1] as Arg).type, tz)
+      const step = toNumber(v[2])
+      if (start > end || step <= 0) throw new CHError(36, `Invalid arguments for function timeSeriesFromGrid: start ${start}, end ${end}, step ${step}`)
+      const n = Math.floor((end - start) / step + 1e-9) + 1
+      const vals = v[3] as unknown[]
+      if (vals.length !== n) throw new CHError(36, `The size of values array ${vals.length} does not match the number of points in the grid ${n}`)
+      return Array.from({ length: n }, (_, i) => [start + i * step, vals[i]]).filter(([, x]) => x !== null)
     },
   },
   range: {

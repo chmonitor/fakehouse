@@ -232,6 +232,24 @@ for (const [name, f] of Object.entries(SHIFT)) {
     },
   }
 }
+// Test-only helpers from the server's bit tests. __bitSwapLastTwo keeps the low two
+// bits with their order swapped; __bitWrapperFunc reports "no bit set" as 2 and any
+// set bit as 1.
+for (const [name, f] of [
+  ['__bitSwapLastTwo', (x: bigint) => ((x & 1n) << 1n) | ((x >> 1n) & 1n)],
+  ['__bitWrapperFunc', (x: bigint) => (x === 0n ? 2n : 1n)],
+] as const) {
+  MATH_FUNCTIONS[name] = {
+    ret: (a) => {
+      if (a.length !== 1) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}, should be 1`)
+      const t = (a[0] as Arg).type
+      if (bare(t).base === 'Nothing') return T('Nullable(Nothing)')
+      if (!isNumber(t)) throw new CHError(43, `Illegal type ${typeToString(t)} of argument #1 of function ${name}`)
+      return hasNullable(t) ? makeNullable(T('UInt8')) : T('UInt8')
+    },
+    run: (v) => Number(f(big(v[0]))),
+  }
+}
 MATH_FUNCTIONS.bitTest = {
   ret: (a) => {
     check('bitTest', a, 2)

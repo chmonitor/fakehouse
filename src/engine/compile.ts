@@ -188,6 +188,8 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     const src = typeof v === 'string' ? parseLiteralText(v, to) : v instanceof Map ? [...v] : (v as unknown[])
     return (src as unknown[]).map((x) => castValue(x, isArray(f) ? inner(f) : T('String'), el, env))
   }
+  // Nested is an array of named tuples in expression context.
+  if (t.base === 'Nested') return castValue(v, from, { base: 'Array', args: [{ base: 'Tuple', args: t.args }] }, env)
   if (t.base === 'Tuple') return v
   if (t.base === 'Map' && !(v instanceof Map)) {
     if (isArray(f)) return new Map(v as [unknown, unknown][])
@@ -1029,6 +1031,8 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     if (!a || extra) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${e.args.length}, should be 1`)
     if (!st) throw new CHError(43, `Argument for function ${name} must have type AggregateFunction - state of aggregate function.`)
     const env = sc.s.env
+    // An AggregateFunction type naming a function the server does not have fails at CAST.
+    if (!serverAggregate(sc, st.name)) throw new CHError(63, `Aggregate function ${st.name} is not found`)
     const type = aggregateType(st.r, st.args, st.params, st.r.combinators.length, env)
     return { type, ev: (c) => runAggregate(st.r, stateRows(a.ev(c)), st.params, st.args, type, env) }
   }

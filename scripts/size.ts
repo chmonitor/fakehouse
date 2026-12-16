@@ -24,8 +24,9 @@ const SCRIPT_GZIP_KIB = 288
 // then to 825 KiB for precision-aware rounding, ASOF joins, LIMIT validation and the general supertype fixes,
 // then to 836 KiB for the ngram/wordShingle MinHash and SimHash family,
 // then to 841 KiB for ngramDistance/ngramSearch,
-// then to 852 KiB for partitionId's SipHash and field hashing and the Time/Time64 type with toTime and kqlToTimespan.
-const SOURCE_KIB = 852
+// then to 852 KiB for partitionId's SipHash and field hashing and the Time/Time64 type with toTime and kqlToTimespan,
+// then to 864 KiB for interval comparisons, day-anchored hour rounding, timeSeriesRange/FromGrid, string plus interval and Nested values.
+const SOURCE_KIB = 864
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))
