@@ -496,8 +496,10 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   arrayReduce: {
-    args: [1, Number.POSITIVE_INFINITY],
+    args: [0, Number.POSITIVE_INFINITY],
     ret: (a, env) => {
+      // 23.3 reports an arity error for no arguments, later versions an unsupported method.
+      if (!a.length) throw new CHError(Number.parseInt(env?.version ?? '', 10) < 24 ? 42 : 35, 'Unsupported method for function arrayReduce')
       const name = a[0]?.konst && typeof a[0].value === 'string' ? a[0].value : undefined
       if (name === undefined) throw new CHError(44, 'First argument for function arrayReduce must be constant string: name of aggregate function')
       arrs('arrayReduce', S, ...a.slice(1).map((_, i) => i + 1))(a)

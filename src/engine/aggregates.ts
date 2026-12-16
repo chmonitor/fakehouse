@@ -640,6 +640,32 @@ export const AGGREGATES: Record<string, AggDef> = {
       return h
     },
   },
+  gini: {
+    a: 'n',
+    ret: () => F64,
+    // Collects every value (the coefficient needs them sorted), like the server's state.
+    run: (rows) => {
+      const vals: number[] = []
+      for (const r of rows) {
+        const x = toNumber(r[0])
+        if (Number.isNaN(x)) continue
+        if (!Number.isFinite(x)) throw new CHError(36, 'Aggregate function `gini` does not support infinite values')
+        if (x < 0) throw new CHError(36, 'Aggregate function `gini` does not support negative values')
+        vals.push(x)
+      }
+      const n = vals.length
+      if (n < 2) return Number.NaN
+      vals.sort((a, b) => a - b)
+      const max = vals[n - 1] as number
+      if (max === 0) return Number.NaN
+      // Adjacent differences sum the pairwise differences: sum_{i<j}(x_j - x_i) = sum_i i*(n-i)*(x_{i+1} - x_i).
+      let sum = 0
+      for (const x of vals) sum += x / max
+      let pair = 0
+      for (let i = 0; i + 1 < n; i++) pair += (((vals[i + 1] as number) - (vals[i] as number)) / max) * (i + 1) * (n - i - 1)
+      return pair / (n * sum)
+    },
+  },
   singleValueOrNull: {
     ret: (args) => makeNullable(args[0] as CHType),
     run: (rows) => (rows.length && rows.every((r) => valueKey(r[0]) === valueKey(rows[0]?.[0])) ? rows[0]?.[0] : null),

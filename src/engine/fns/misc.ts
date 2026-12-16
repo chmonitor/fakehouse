@@ -115,7 +115,15 @@ const overlay = (name: string, utf8: boolean) =>
   def(
     name,
     'ssnn',
-    S,
+    (a: Arg[], env?: Env) => {
+      // A zero-argument call: unknown before 25, an arity error in 25, a syntax error in 26.
+      if (!a.length) {
+        const major = Number.parseInt(env?.version ?? '', 10)
+        throw new CHError(major < 25 ? 46 : major === 25 ? 42 : 62, `Number of arguments for function ${name} doesn't match: passed 0`)
+      }
+      if (a.length < 3) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
+      return S
+    },
     (v) => {
       const c = utf8 ? [...(v[0] as string)] : (v[0] as string).split('')
       const r = utf8 ? [...(v[1] as string)] : (v[1] as string).split('')
@@ -124,7 +132,7 @@ const overlay = (name: string, utf8: boolean) =>
       c.splice(Math.max(0, at), v[3] === undefined ? r.length : toNumber(v[3]), ...r)
       return c.join('')
     },
-    3,
+    0,
     4
   )
 

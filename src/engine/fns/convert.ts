@@ -224,10 +224,23 @@ export const CONVERT_FUNCTIONS: Record<string, ScalarDef> = {
       need(a)
       return S
     },
-    run: (v) => {
+    run: (v, _a, _r, env) => {
       const s = String(v[0])
       const bytes: number[] = []
-      for (let i = 0; i < s.length; i += 2) bytes.push(Number.parseInt(s.slice(i, i + 2), 16) || 0)
+      // An invalid digit is 0xFF. Up to 25 the two nibbles are added (0x30 + 0xFF wraps to 0x2F);
+      // from 26 they are OR-ed (0xFF). An odd length decodes its first character alone.
+      const digit = (c: string) => (/[0-9a-fA-F]/.test(c) ? Number.parseInt(c, 16) : 0xff)
+      const add = Number.parseInt(env.version, 10) < 26
+      let i = 0
+      if (s.length % 2) {
+        bytes.push(digit(s[0] as string))
+        i = 1
+      }
+      for (; i + 1 < s.length; i += 2) {
+        const hi = digit(s[i] as string)
+        const lo = digit(s[i + 1] as string)
+        bytes.push((add ? hi * 16 + lo : (hi << 4) | lo) & 0xff)
+      }
       return bytesString(Uint8Array.from(bytes))
     },
   },

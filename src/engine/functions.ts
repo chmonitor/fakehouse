@@ -44,7 +44,7 @@ import {
 import { CONSTANTS_FUNCTIONS } from './fns/constants'
 import { CONVERT_FUNCTIONS, ip6Bytes } from './fns/convert'
 import { DATES_FUNCTIONS } from './fns/dates'
-import { HASH_FUNCTIONS } from './fns/hash'
+import { HASH_FUNCTIONS, normalizedQueryHashText } from './fns/hash'
 import { MATH_FUNCTIONS } from './fns/math'
 import { MISC_FUNCTIONS } from './fns/misc'
 import { SHINGLE_FUNCTIONS } from './fns/shingle'
@@ -402,6 +402,9 @@ function tupleElementwise(op: string, fn: string): ScalarDef {
   return {
     ret: (a, env) => {
       const major = Number.parseInt(env?.version ?? '', 10)
+      // From 26 the four tuple arithmetic functions report an unsupported method for no arguments;
+      // their *ByNumber variants keep the arity error.
+      if (!a.length && major >= 26 && /^tuple(Plus|Minus|Multiply|Divide)$/.test(fn)) throw new CHError(35, `Unsupported method for function ${fn}`)
       const tx = bare(a[0]?.type as CHType)
       const ty = bare(a[1]?.type as CHType)
       if (tx.base !== 'Tuple') throw illegal(fn, tx, 1)
@@ -1197,6 +1200,66 @@ const nullSafeEqual = (x: unknown, y: unknown): boolean =>
   x === null || x === undefined ? y === null || y === undefined : y !== null && y !== undefined && compareValues(x, y) === 0
 
 const BASE32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+
+const BECH32 = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
+
+/** BIP-173 checksum residue over the HRP-expanded values and the 5-bit data words. */
+function bech32Polymod(values: number[]): number {
+  const gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+  let chk = 1
+  for (const v of values) {
+    const top = chk >>> 25
+    chk = ((chk & 0x1ffffff) << 5) ^ v
+    for (let i = 0; i < 5; i++) if ((top >>> i) & 1) chk ^= gen[i] as number
+  }
+  return chk >>> 0
+}
+
+const bech32Expand = (hrp: string) => [...[...hrp].map((c) => c.charCodeAt(0) >> 5), 0, ...[...hrp].map((c) => c.charCodeAt(0) & 31)]
+
+/** Regroup bits the way segwit_addr does; without padding, leftover bits must be zero. */
+function convertBits(data: number[], from: number, to: number, pad: boolean): number[] | null {
+  let acc = 0
+  let bits = 0
+  const maxv = (1 << to) - 1
+  const out: number[] = []
+  for (const value of data) {
+    acc = ((acc << from) | value) & ((1 << (from + to - 1)) - 1)
+    bits += from
+    while (bits >= to) {
+      bits -= to
+      out.push((acc >> bits) & maxv)
+    }
+  }
+  if (pad) {
+    if (bits) out.push((acc << (to - bits)) & maxv)
+  } else if (bits >= from || (acc << (to - bits)) & maxv) return null
+  return out
+}
+
+function bech32EncodeText(hrp: string, data: number[], encoding: 'bech32' | 'bech32m'): string {
+  if (!hrp.length || hrp.length > 83) return ''
+  const residue = bech32Polymod([...bech32Expand(hrp), ...data, 0, 0, 0, 0, 0, 0]) ^ (encoding === 'bech32' ? 1 : 0x2bc830a3)
+  const words = [...data, ...[5, 4, 3, 2, 1, 0].map((i) => (residue >>> (5 * i)) & 31)]
+  return `${hrp}1${words.map((w) => BECH32[w]).join('')}`
+}
+
+function bech32DecodeText(s: string): { hrp: string; data: number[] } | null {
+  if (s.length > 90 || (s !== s.toLowerCase() && s !== s.toUpperCase())) return null
+  const text = s.toLowerCase()
+  const sep = text.lastIndexOf('1')
+  if (sep < 1 || sep + 7 > text.length) return null
+  const hrp = text.slice(0, sep)
+  const data: number[] = []
+  for (const c of text.slice(sep + 1)) {
+    const i = BECH32.indexOf(c)
+    if (i < 0) return null
+    data.push(i)
+  }
+  const residue = bech32Polymod([...bech32Expand(hrp), ...data])
+  if (residue !== 1 && residue !== 0x2bc830a3) return null
+  return { hrp, data: data.slice(0, -6) }
+}
 
 const toBig = (x: unknown): bigint => (typeof x === 'bigint' ? x : BigInt(Math.trunc(toNumber(x))))
 
@@ -2230,7 +2293,22 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
     run: (v) => normalizeQueryText(str(v[0]), true),
   },
-  normalizedQueryHash: { ret: fixed(U64), run: (v) => hash64(str(v[0])) },
+  // These hash the token stream, not the raw text: literals collapse to a marker and aliases may too.
+  normalizedQueryHash: { ret: fixed(U64), run: (v) => normalizedQueryHashText(str(v[0]), false, false) },
+  normalizedQueryHashKeepNames: {
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function normalizedQueryHashKeepNames doesn't match: passed 0")
+      return U64
+    },
+    run: (v) => normalizedQueryHashText(str(v[0]), true, false),
+  },
+  normalizedQueryHashUnordered: {
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function normalizedQueryHashUnordered doesn't match: passed 0")
+      return U64
+    },
+    run: (v) => normalizedQueryHashText(str(v[0]), false, true),
+  },
   demangle: { ret: fixed(S), run: (v) => str(v[0]) },
   addressToSymbol: { ret: fixed(S), run: (v) => `fakehouse::symbol_${toNumber(v[0]).toString(16)}` },
   addressToLine: { ret: fixed(S), run: (v) => `/src/fakehouse.cpp:${toNumber(v[0]) % 1000}` },
@@ -2374,6 +2452,11 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   has: {
     ret: fixed(U8),
     run: (v) => ((v[0] instanceof Map ? [...v[0].keys()] : (v[0] as unknown[])).some((x) => compareValues(x, v[1]) === 0) ? 1 : 0),
+    nulls: 'skip',
+  },
+  notHas: {
+    ret: fixed(U8),
+    run: (v) => ((v[0] instanceof Map ? [...v[0].keys()] : (v[0] as unknown[])).some((x) => compareValues(x, v[1]) === 0) ? 0 : 1),
     nulls: 'skip',
   },
   hasAny: {
@@ -2870,17 +2953,93 @@ const MORE_FUNCTIONS: Record<string, ScalarDef> = {
   hopEnd: intervalWindow('hopEnd', 'hopEnd'),
   hop: intervalWindow('hop', 'hopTuple'),
   // Iceberg partitions: counts since 1970 of the unit (54 is 2024 as a year).
+  // digits(number[, offset[, length]]): a window over the decimal digits, 1-based from the left.
+  digits: {
+    ret: (a) => {
+      if (a.length < 2 || a.length > 3) throw new CHError(42, `Number of arguments for function digits doesn't match: passed ${a.length}, should be 2 to 3`)
+      for (const x of a) {
+        const t = bare(x.type)
+        if (!isInt(t) && !isNothing(t)) throw new CHError(43, `Illegal type ${typeToString(x.type)} of argument of function digits`)
+      }
+      return a.some((x) => hasNullable(x.type)) ? makeNullable(U64) : U64
+    },
+    nulls: 'skip',
+    run: (v) => {
+      if (v.some((x) => x === null || x === undefined)) return null
+      const num = BigInt.asUintN(64, toBig(v[0]))
+      const total = BigInt(num.toString().length)
+      const offset = toBig(v[1])
+      const hasLength = v.length > 2
+      let length = hasLength ? toBig(v[2]) : 0n
+      if (offset === 0n) throw new CHError(69, 'Indices in number are 1-based')
+      let first = offset > 0n ? offset : total + offset + 1n
+      if (first > total) return 0n
+      let count: bigint
+      if (!hasLength) {
+        first = first < 1n ? 1n : first
+        count = total - first + 1n
+      } else if (length === 0n) {
+        return 0n
+      } else if (length < 0n) {
+        const last = total + length
+        if (last < 1n) return 0n
+        first = first < 1n ? 1n : first
+        if (last < first) return 0n
+        count = last - first + 1n
+      } else {
+        if (first <= 0n) {
+          const skipped = 1n - first
+          if (length <= skipped) return 0n
+          length -= skipped
+          first = 1n
+        }
+        count = length < total - first + 1n ? length : total - first + 1n
+      }
+      const suffix = total - first - count + 1n
+      const shifted = num / 10n ** suffix
+      return count >= 20n ? shifted : shifted % 10n ** count
+    },
+  },
+  // kqlBin(value, step): Kusto's bin(), rounding down to a multiple of step.
+  kqlBin: {
+    ret: (a, env) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function kqlBin doesn't match: passed ${a.length}, should be 2`)
+      const [x, y] = a as [Arg, Arg]
+      if (!isNumber(bare(x.type)) || !isNumber(bare(y.type))) throw new CHError(43, 'Illegal type of argument of function kqlBin')
+      if (isFloat(bare(x.type)) || isFloat(bare(y.type))) return F64
+      // The unsigned chain intDiv then multiply widens the way the server's does (UInt8 -> UInt16).
+      const quotient = (FUNCTIONS.intDiv as ScalarDef).ret([x, y], env)
+      return (FUNCTIONS.multiply as ScalarDef).ret([{ ...x, type: quotient }, y], env)
+    },
+    run: (v, a) => {
+      const [x, y] = v as [unknown, unknown]
+      const ft = isFloat(bare((a[0] as Arg).type)) || isFloat(bare((a[1] as Arg).type))
+      if (ft) {
+        const step = Number(y)
+        if (step < 0) return null
+        return step === 0 ? Number(x) : Math.floor(Number(x) / step) * step
+      }
+      const step = toBig(y)
+      if (step < 0n) return null
+      if (step === 0n) return v[0]
+      // intDiv truncates toward zero, so a negative value with a positive step needs one more step down.
+      let q = toBig(x) / step
+      if (toBig(x) < 0n && toBig(x) % step !== 0n) q -= 1n
+      const r = q * step
+      return (INT_BITS[bare((a[0] as Arg).type).base] ?? 64) > 64 ? r : Number(r)
+    },
+  },
   icebergDay: icebergPart(DAY),
   icebergHour: icebergPart(3600),
   icebergMonth: {
-    ret: oneNum(),
+    ret: oneNum(T('Int32')),
     run: (v, a, _r, env) => {
       const c = civil(epochOf(v[0], a, env), tzOf(a, env))
       return (c.y - 1970) * 12 + c.m - 1
     },
   },
   icebergYear: {
-    ret: oneNum(),
+    ret: oneNum(T('Int32')),
     run: (v, a, _r, env) => civil(epochOf(v[0], a, env), tzOf(a, env)).y - 1970,
   },
   mapConcat: {
@@ -3116,6 +3275,48 @@ const MORE_FUNCTIONS: Record<string, ScalarDef> = {
       return new TextDecoder().decode(new Uint8Array(out))
     },
   },
+  bech32Encode: {
+    ret: (a) => {
+      if (!a.length) throw new CHError(35, 'Unsupported method for function bech32Encode')
+      if (a.length < 2 || a.length > 3) throw new CHError(42, `Number of arguments for function bech32Encode doesn't match: passed ${a.length}`)
+      return S
+    },
+    run: (v, a) => {
+      const hrp = str(v[0])
+      const bytes = [...stringBytes(str(v[1]))]
+      let words: number[]
+      let encoding: 'bech32' | 'bech32m'
+      if (v.length === 3 && isStringType(bare((a[2] as Arg).type))) {
+        const variant = str(v[2])
+        if (variant !== 'bech32' && variant !== 'bech32m')
+          throw new CHError(36, `Invalid encoding variant '${variant}' for function bech32Encode, expected 'bech32' or 'bech32m'`)
+        encoding = variant
+        words = convertBits(bytes, 8, 5, true) ?? []
+      } else {
+        const witness = v.length === 3 ? Number(v[2]) : 1
+        if (witness > 16) throw new CHError(36, `Invalid witness version ${witness} for function bech32Encode, expected value in range [0, 16]`)
+        encoding = witness > 0 ? 'bech32m' : 'bech32'
+        words = [witness, ...(convertBits(bytes, 8, 5, true) ?? [])]
+      }
+      return bech32EncodeText(hrp, words, encoding)
+    },
+  },
+  bech32Decode: {
+    ret: (a, env) => {
+      // 25.8 reports the arity error for no arguments; 26 reports an unsupported method.
+      if (!a.length) throw new CHError(Number.parseInt(env?.version ?? '', 10) >= 26 ? 35 : 42, 'Unsupported method for function bech32Decode')
+      if (a.length > 2) throw new CHError(42, `Number of arguments for function bech32Decode doesn't match: passed ${a.length}`)
+      return T('Tuple(String, String)')
+    },
+    run: (v) => {
+      const raw = v.length === 2
+      if (raw && str(v[1]) !== 'raw') throw new CHError(36, `Invalid mode '${str(v[1])}' for function bech32Decode, expected 'raw'`)
+      const dec = bech32DecodeText(str(v[0]))
+      if (!dec || !dec.data.length) return ['', '']
+      const bytes = convertBits(raw ? dec.data : dec.data.slice(1), 5, 8, false)
+      return bytes ? [dec.hrp, bytesString(Uint8Array.from(bytes))] : ['', '']
+    },
+  },
   char: {
     ret: (a, env) => {
       if (!a.length) throw new CHError(Number.parseInt(env?.version ?? '', 10) < 24 ? 43 : 35, "Number of arguments for function char doesn't match: passed 0")
@@ -3275,6 +3476,8 @@ export const CASE_INSENSITIVE = new Set([
   'substr',
   'lower',
   'upper',
+  'hex',
+  'unhex',
   'length',
   'octet_length',
   'abs',

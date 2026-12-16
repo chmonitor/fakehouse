@@ -937,8 +937,10 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
       const qual = e.parts.slice(0, -1).join('.')
       const field = e.parts[e.parts.length - 1] as string
       // A right-side join column whose name the left side also has keeps its qualifier (t2.engine).
+      // With three or more columns of one name every one of them is qualified (t1.dummy, t2.dummy, t3.dummy).
       const own = rel.cols.findIndex((c) => c.name === field && c.quals.includes(qual))
-      const clash = s.analyzer && own > rel.cols.findIndex((c) => c.name === field)
+      const sameName = rel.cols.filter((c) => c.name === field).length
+      const clash = sameName > 2 || (s.analyzer && own > rel.cols.findIndex((c) => c.name === field))
       if (!clash && rel.cols.some((c) => c.quals.includes(qual))) return field
     }
     return s.analyzer ? exprName(e) : exprNameInlined(e, selectAliases)

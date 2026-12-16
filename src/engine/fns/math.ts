@@ -365,15 +365,23 @@ for (const [name, all] of [
   }
 }
 MATH_FUNCTIONS.bitHammingDistance = {
-  ret: (a) => {
+  ret: (a, env) => {
     check('bitHammingDistance', a, 2)
-    return T('UInt8')
+    // From 24 the result holds one bit per input bit: a 256-bit first argument needs 16 bits.
+    return Number.parseInt(env?.version ?? '', 10) >= 24 && bitsOf((a[0] as Arg).type) >= 256 ? T('UInt16') : T('UInt8')
   },
   // Before 24.1 only the low 64-bit limb of a wide type is compared.
-  run: (v, _a, _r, env) => {
+  run: (v, a, _r, env) => {
     const wide = Number.parseInt(env.version, 10) >= 24
-    const x = wide ? big(v[0]) : BigInt.asUintN(64, big(v[0]))
-    const y = wide ? big(v[1]) : BigInt.asUintN(64, big(v[1]))
+    if (!wide) {
+      const x = BigInt.asUintN(64, big(v[0]))
+      const y = BigInt.asUintN(64, big(v[1]))
+      return (x ^ y).toString(2).replace(/0/g, '').length
+    }
+    // Both operands widen to the larger width, sign-extending a signed one, then every bit counts.
+    const width = Math.max(bitsOf((a[0] as Arg).type), bitsOf((a[1] as Arg).type))
+    const x = BigInt.asUintN(width, big(v[0]))
+    const y = BigInt.asUintN(width, big(v[1]))
     return (x ^ y).toString(2).replace(/0/g, '').length
   },
 }

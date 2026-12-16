@@ -2,6 +2,7 @@
 // then folds the per-argument hashes with hash128to64, like ClickHouse's FunctionAnyHash.
 // Import values only from ../../types and ../values; import types from ../functions with `import type` (it imports this file).
 import { CHError } from '../../errors'
+import { SyntaxFailure, type Token, tokenize } from '../../sql/lexer'
 import { bare, type CHType, decimalScale, dt64Precision, enumValues, INT_BITS, inner, T, tupleElements, typeToString } from '../../types'
 import type { Arg, ScalarDef } from '../functions'
 import { bytesString, stringBytes } from '../text'
@@ -977,6 +978,75 @@ const sipImpl =
   (mode: 0 | 1 | 2): Impl =>
   (b) =>
     sip(b, 0n, 0n, mode)
+/** SipHash-2-4 of a string's bytes: what normalizedQueryHash hashes its normalized text with. */
+export const sipHash64Text = (s: string): bigint => sip(stringBytes(s), 0n, 0n, 0)
+
+const M64 = (1n << 64n) - 1n
+
+/**
+ * normalizedQueryHash[KeepNames|Unordered]: SipHash over the significant tokens, where a literal (or a
+ * comma-separated run of literals) contributes one marker byte and complex aliases become `\x01`.
+ * Unordered sums the per-piece hashes instead of feeding one stream, so token order stops mattering.
+ */
+export function normalizedQueryHashText(query: string, keepNames: boolean, unordered: boolean): bigint {
+  let tokens: Token[]
+  let rest = ''
+  try {
+    tokens = tokenize(query)
+  } catch (e) {
+    // ClickHouse's Lexer yields an Error token instead of throwing: keep the tokens before it.
+    if (!(e instanceof SyntaxFailure)) throw e
+    tokens = tokenize(query.slice(0, e.position - 1))
+    rest = query.slice(e.position - 1)
+  }
+  let stream = ''
+  let sum = 0n
+  const add = (s: string) => {
+    if (unordered) sum = (sum + sipHash64Text(s)) & M64
+    else stream += s
+  }
+  let literals = 0
+  let prevComma = false
+  const flush = () => {
+    if (literals > 1) add('\x00')
+    if (prevComma) add(',')
+    literals = 0
+    prevComma = false
+  }
+  for (const t of tokens) {
+    if (t.kind === 'eof') {
+      // End is a token like any other: the pending literal run is flushed before the loop stops.
+      flush()
+      break
+    }
+    if (t.kind === 'number' || t.kind === 'string') {
+      if (literals === 0) add('\x00')
+      literals++
+      prevComma = false
+      continue
+    }
+    if (t.kind === 'op' && t.value === ',' && literals) {
+      prevComma = true
+      continue
+    }
+    flush()
+    // A quoted name, or a bare word that is not a function call, is an alias: keep it or mark it complex.
+    if (t.kind === 'qident' || (t.kind === 'ident' && (t.end === query.length || query[t.end] !== '('))) {
+      const raw = query.slice(t.pos, t.end)
+      let complex = raw.length >= 36
+      let digits = 0
+      for (let i = 0; !complex && i < raw.length; i++) {
+        if (/\s/.test(raw[i] as string) || (/[0-9]/.test(raw[i] as string) && ++digits > 2)) complex = true
+      }
+      add(keepNames || !complex ? raw : '\x01')
+      continue
+    }
+    add(query.slice(t.pos, t.end))
+  }
+  // Past a lexer error ClickHouse stops the ordered hash; the unordered one keeps going.
+  if (rest && unordered) add(rest)
+  return unordered ? sum : sipHash64Text(stream)
+}
 const xx64: Impl = (b) => xxh3(b, false)[0]
 const xx128: Impl = (b) => {
   const [lo, hi] = xxh3(b, true)

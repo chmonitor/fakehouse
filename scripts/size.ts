@@ -13,8 +13,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 // Raised to 298 KiB with substringIndex/splitByRegexp validation, tuple intDiv/modulo, COLLATE sorting and UUIDv7,
-// then to 299 KiB for the ArgMin/ArgMax combinators, nullable conversions and IN/range type validation.
-const SCRIPT_GZIP_KIB = 299
+// then to 299 KiB for the ArgMin/ArgMax combinators, nullable conversions and IN/range type validation,
+// then to 301 KiB for the token-based normalizedQueryHash family, bech32, digits/kqlBin/gini,
+// version-aware unhex and wide bitHammingDistance.
+const SCRIPT_GZIP_KIB = 301
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -35,8 +37,10 @@ const SCRIPT_GZIP_KIB = 299
 // then to 928 KiB for the collation-aware ORDER BY, date_bin/time_bucket, greatCircleDistance, UUIDv7,
 // flatten, literal-container integer narrowing and the remaining text/date validation rules,
 // then to 936 KiB for the ArgMin/ArgMax combinators, nullable conversions, IPv4/IPv6 comparison
-// and the IN/range/bit-index/CAST type validation.
-const SOURCE_KIB = 936
+// and the IN/range/bit-index/CAST type validation,
+// then to 950 KiB for the token-based normalizedQueryHash family, bech32, digits/kqlBin/gini,
+// version-aware unhex, wide bitHammingDistance and multi-join column naming.
+const SOURCE_KIB = 950
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

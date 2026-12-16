@@ -7,6 +7,8 @@ export interface Token {
   /** Identifier text (unquoted), operator, number source, or decoded string. */
   value: string
   pos: number
+  /** Offset just past the token's raw text. */
+  end: number
   /** For `param` tokens: `{name:Type}`. */
   param?: { name: string; type: string }
 }
@@ -189,26 +191,26 @@ export function tokenize(sql: string): Token[] {
         if (value.includes('\ufffd')) value = String.fromCharCode(...bytes)
         len = b[0].length
       }
-      tokens.push({ kind: 'string', value, pos: i })
+      tokens.push({ kind: 'string', value, pos: i, end: i + len })
       i += len
       continue
     }
     if (c === "'") {
       const { value, end } = decodeString(sql, i, "'")
-      tokens.push({ kind: 'string', value, pos: i })
+      tokens.push({ kind: 'string', value, pos: i, end })
       i = end
       continue
     }
     if (c === '`' || c === '"') {
       const { value, end } = decodeString(sql, i, c)
-      tokens.push({ kind: 'qident', value, pos: i })
+      tokens.push({ kind: 'qident', value, pos: i, end })
       i = end
       continue
     }
     if (c === '{') {
       const m = /^\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^}]+?)\s*\}/.exec(sql.slice(i))
       if (m) {
-        tokens.push({ kind: 'param', value: m[0], pos: i, param: { name: m[1] as string, type: m[2] as string } })
+        tokens.push({ kind: 'param', value: m[0], pos: i, end: i + m[0].length, param: { name: m[1] as string, type: m[2] as string } })
         i += m[0].length
         continue
       }
@@ -230,25 +232,25 @@ export function tokenize(sql: string): Token[] {
       if (!afterDot && (/__|_$|^0[xXbB]_/.test(text) || (/^0x/i.test(text) ? /_p|p_/i : /_e|e_/i).test(text) || /[A-Za-z_]/.test(sql[i + text.length] ?? ''))) {
         throw new CHError(47, `Unknown expression identifier \`${text}\` in scope SELECT ${text}`)
       }
-      tokens.push({ kind: 'number', value: text, pos: i })
+      tokens.push({ kind: 'number', value: text, pos: i, end: i + text.length })
       i += text.length
       continue
     }
     const id = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(sql.slice(i))
     if (id) {
-      tokens.push({ kind: 'ident', value: id[0], pos: i })
+      tokens.push({ kind: 'ident', value: id[0], pos: i, end: i + id[0].length })
       i += id[0].length
       continue
     }
     const op = OPS.find((o) => sql.startsWith(o, i))
     if (op) {
-      tokens.push({ kind: 'op', value: op, pos: i })
+      tokens.push({ kind: 'op', value: op, pos: i, end: i + op.length })
       i += op.length
       continue
     }
     throw syntaxError(sql, i)
   }
-  tokens.push({ kind: 'eof', value: '', pos: sql.length })
+  tokens.push({ kind: 'eof', value: '', pos: sql.length, end: sql.length })
   return tokens
 }
 

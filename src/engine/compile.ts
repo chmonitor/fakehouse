@@ -825,6 +825,8 @@ function normalizeForKey(v: unknown): unknown {
 }
 
 function compileLogical(e: Expr & { k: 'fn' }, sc: Scope, op: 'and' | 'or'): Compiled {
+  // The server has no zero-argument overload: it reports an unsupported method.
+  if (!e.args.length) throw new CHError(35, `Unsupported method for function ${op}`)
   const args = e.args.map((a) => compile(a, sc))
   const nullable = args.some((a) => hasNullable(a.type))
   const bool = args.some((a) => bare(a.type).base === 'Bool')
