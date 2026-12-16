@@ -99,6 +99,11 @@ function family(name: string, t: CHType, parse: Parse, out: Record<string, Scala
         if (mode === 'zero') return zero
         if (mode === 'null') return null
         if (isDefault) return v[zone && typeof v[1] === 'string' ? 2 : 1] ?? zero
+        // The number readers report a broken leading sign as CANNOT_PARSE_NUMBER, other junk as text.
+        if ((isInt(t) || isFloat(t)) && typeof v[0] === 'string') {
+          const s = v[0].trim()
+          if (/^[+-]/.test(s) && !/^[+-]?[0-9]/.test(s)) throw new CHError(72, `Cannot parse number '${v[0]}'`)
+        }
         throw new CHError(6, `Cannot parse string '${String(v[0])}' as ${name}`)
       },
       nulls: isDefault ? 'skip' : undefined,

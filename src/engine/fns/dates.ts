@@ -699,14 +699,27 @@ function shift(unit: string, sign: number): ScalarDef {
     run: (v, a, r, env) => {
       const t = (a[0] as Arg).type
       const n = toNumber(v[1])
-      if (!Number.isFinite(n) || Math.abs(n) >= 2 ** 63) throw new CHError(407, `Cannot convert argument #2 of function ${name}: value is out of range`)
-      const d = Math.trunc(n) * sign
+      // An integer argument keeps its exact value: Int64 max must not read as 2^63.
+      const big = typeof v[1] === 'bigint' ? v[1] : null
+      if (big !== null ? big > 9223372036854775807n || big < -9223372036854775808n : !Number.isFinite(n) || Math.abs(n) >= 2 ** 63)
+        throw new CHError(407, `Cannot convert argument #2 of function ${name}: value is out of range`)
       const tz = (a[2]?.value as string) ?? typeTimezone(t) ?? env.tz
+      const s = toEpochSeconds(v[0], t, tz)
+      // DateTime is UInt32 seconds: a huge shift wraps instead of overflowing.
+      if (big !== null && bare(r).base === 'DateTime') {
+        // Calendar units before 26 wrap like plain seconds arithmetic; 26.x goes through the day LUT.
+        const secs = calendar ? (unit === 'Year' ? 365 * DAY : unit === 'Week' ? 7 * DAY : unit === 'Day' ? DAY : 0) : size
+        if (secs && Number.isInteger(secs) && (!calendar || major(env) < 26)) {
+          const M = 1n << 32n
+          const out = (BigInt(Math.floor(s)) + big * BigInt(secs) * BigInt(sign)) % M
+          return Number((out + M) % M)
+        }
+      }
+      const d = Math.trunc(n) * sign
       if (isDate(t) && calendar) {
         const day = shiftDay(v[0] as number, unit, d)
         return bare(t).base === 'Date' ? mod(day, 65536) : day
       }
-      const s = toEpochSeconds(v[0], t, tz)
       let out: number
       if (calendar) {
         const local = Math.floor(s) + tzOffset(s, tz)

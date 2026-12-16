@@ -42,6 +42,10 @@ const OLD_PLANNER_NAMES: Record<string, string> = {
   regexp_replace: 'replaceRegexpAll',
   timediff: 'TimeDiff',
   positive_modulo: 'positiveModulo',
+  inet_ntoa: 'IPv4NumToString',
+  inet_aton: 'IPv4StringToNum',
+  inet6_ntoa: 'IPv6NumToString',
+  inet6_aton: 'IPv6StringToNum',
 }
 
 /** The analyzer names a nested alias by its name; the old planner inlines the expression. */
@@ -139,8 +143,8 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
     case 'lambda':
       return `lambda(tuple(${e.params.join(', ')}), ${sub(e.body)})`
     case 'case': {
-      // The analyzer names a CASE with a base caseWithExpression; a searched CASE stays multiIf.
-      if (e.base && aliasNames) {
+      // A CASE with a base is named caseWithExpression; a searched CASE stays multiIf.
+      if (e.base) {
         const parts = [sub(e.base), ...e.whens.flatMap(([w, t]) => [sub(w), sub(t)])]
         if (e.else) parts.push(sub(e.else))
         return `caseWithExpression(${parts.join(', ')})`
@@ -180,6 +184,11 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
         .join(', ')
       // The old planner shows a few functions under their ClickHouse name, not the alias written.
       if (!aliasNames) name = OLD_PLANNER_NAMES[name.toLowerCase()] ?? name
+      // The old planner rewrites count(<integer literal>) to count().
+      if (!aliasNames && !params && /^count$/i.test(e.name) && e.args.length === 1) {
+        const only = e.args[0]
+        if (only?.k === 'lit' && typeof only.v === 'number' && !only.alias) return 'count()'
+      }
       // array()/tuple() like their literals; the old planner folds literal arguments only.
       if (!params && /^array$/i.test(name) && (aliasNames || e.args.every(litEl))) return `[${args}]`
       if (!params && /^tuple$/i.test(name) && (aliasNames || (e.args.length !== 1 && e.args.every(litEl)))) return `(${args})`

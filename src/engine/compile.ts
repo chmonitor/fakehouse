@@ -54,7 +54,7 @@ import { type Arg, CASE_INSENSITIVE, defaultFor, type Env, lookupFunction, rejec
 import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError, unknownSetting } from './messages'
 import { exprName } from './naming'
 import { valueText } from './text'
-import { compareValues as cmpForSort, DAY, parseDate, parseDateTime, rowKey, toNumber, truthy, valueKey } from './values'
+import { checkDecimalOperand, compareValues as cmpForSort, DAY, parseDate, parseDateTime, rowKey, toNumber, truthy, valueKey } from './values'
 
 export interface Col {
   name: string
@@ -230,14 +230,19 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     if (typeof v === 'string' && (v.trim() === '' || Number.isNaN(n))) return cannotParse(v, to)
     if (!Number.isFinite(n)) throw new CHError(407, 'Decimal value is out of range')
     const f = 10 ** scale
-    if (typeof v === 'string' && Math.abs(Math.trunc(n * f)) >= 10 ** Number((bare(to).args[0] as { lit: string }).lit))
-      throw new CHError(69, 'Decimal value is out of range')
+    // The integer part must fit the digits the precision leaves: a larger value is an error, not a wrap.
+    if (Math.abs(n) >= 10 ** (Number((bare(to).args[0] as { lit: string }).lit) - scale)) throw new CHError(69, 'Decimal value is out of range')
     return Math.trunc(n * f) / f
   }
   if (isInt(t) || isFloat(t)) {
     if (typeof v === 'string') {
-      const n = Number(v.trim())
-      if (v.trim() === '' || Number.isNaN(n)) return cannotParse(v, to)
+      const s = v.trim()
+      const n = Number(s)
+      if (s === '' || Number.isNaN(n)) {
+        // The number readers report a broken leading sign as CANNOT_PARSE_NUMBER, other junk as text.
+        if (/^[+-]/.test(s) && !/^[+-]?[0-9]/.test(s)) throw new CHError(72, `Cannot parse number '${v}'`)
+        return cannotParse(v, to)
+      }
       return isInt(t) ? Math.trunc(n) : n
     }
     // A wide integer stays exact, wrapped to the target width like the server's cast.
@@ -521,7 +526,8 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     konst: Boolean(a.konst),
     value: a.konst ? evalConst(a) : undefined,
   }))
-  if (!skip && onlyNull) return konst(T('Nullable(Nothing)'), null)
+  // A NULL argument answers Nullable(Nothing); a genuinely non-nullable Nothing answers Nothing.
+  if (!skip && onlyNull) return konst(args.some((a) => a.type.base === 'Nothing') ? T('Nothing') : T('Nullable(Nothing)'), null)
   if (args.length === 0 && rejectsZeroArgs(name, sc.s.env.version)) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
   if (args.length && def.args && (args.length < def.args[0] || args.length > def.args[1]))
     throw new CHError(
@@ -806,6 +812,7 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
     const items = rhs.items.map((x) => compile(x, sc))
     if (items.every((x) => x.konst)) {
       const vals = items.map((x) => evalConst(x))
+      if (isDecimal(left.type)) for (const x of vals) checkDecimalOperand(left.type, x)
       keys = new Set(vals.map((x) => toKey(x)))
       // A parenthesized list is also one tuple row: (1, 2) IN (1, 2).
       keys.add(toKey(vals))
@@ -816,6 +823,7 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
       const v = evalConst(r)
       const t = bare(r.type)
       const rows = isArray(t) || isTuple(t) ? (v as unknown[]) : [v]
+      if (isDecimal(left.type)) for (const x of rows) checkDecimalOperand(left.type, x)
       keys = new Set(rows.map(toKey))
       // A tuple is also one row: (1, 2) IN tuple(1, 2), tuple(tuple(1)) IN tuple(tuple(1)).
       if (isTuple(t)) keys.add(toKey(v))
@@ -975,6 +983,9 @@ function compileWindow(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     frame: spec.frame,
   }
   const f = slot.frame
+  // A RANGE offset must be a positive number (24.x and later).
+  if (f?.unit === 'RANGE' && sc.s.version.major >= 24)
+    for (const b of [f.start, f.end]) if ('n' in b && !(Number.isFinite(b.n) && b.n > 0)) throw new CHError(36, 'RANGE OFFSET should be a positive number')
   // 23.x has no RANGE offsets over a Nullable ORDER BY key.
   if (f?.unit === 'RANGE' && [f.start, f.end].some((b) => 'n' in b) && slot.order.some((o) => hasNullable(o.c.type)) && !meetsMinVersion(sc.s.version, 24))
     throw new CHError(48, 'The RANGE OFFSET frame for a Nullable ORDER BY column is not implemented')
@@ -1055,7 +1066,12 @@ function compileNode(e: Expr, sc: Scope): Compiled {
       throw new CHError(47, 'Asterisk is not allowed here')
     case 'array': {
       const items = e.items.map((x) => compile(x, sc))
-      let el = items.length ? supertype(items.map((x) => x.type)) : T('Nothing')
+      let el = items.length
+        ? supertype(
+            items.map((x) => x.type),
+            sc.s.version.major
+          )
+        : T('Nothing')
       if (!el) throw new CHError(386, 'There is no supertype for array elements')
       // A literal array narrows a 128/256-bit element type when every value fits 64 bits.
       if (items.every((x) => x.konst) && !items.some((x) => hasWideInt(x.type)))
@@ -1126,9 +1142,18 @@ function compileNode(e: Expr, sc: Scope): Compiled {
       return x.konst ? konst(to, ev({ row: [] })) : { type: to, ev }
     }
     case 'case': {
-      const whens = e.base ? e.whens.map(([w]) => compile({ k: 'fn', name: 'equals', args: [e.base as Expr, w] }, sc)) : e.whens.map(([w]) => compile(w, sc))
+      const base = e.base ? compile(e.base, sc) : null
+      const whenArgs = e.whens.map(([w]) => compile(w, sc))
+      const whens = base ? whenArgs.map((w) => compileScalar('equals', [base, w], sc)) : whenArgs
       const thens = e.whens.map(([, t]) => compile(t, sc))
       const els = e.else ? compile(e.else, sc) : konst(T('Nullable(Nothing)'), null)
+      // 23.x and 24.x rewrite a CASE with a base to caseWithExpression, which needs constant
+      // arguments (the ELSE may vary). 23.x folds a NULL argument.
+      if (base && sc.s.version.major <= 24) {
+        const old = sc.s.version.major < 24
+        if ([...whenArgs, ...thens].some((c) => !c.konst && !(old && isNothing(c.type))))
+          throw new CHError(44, 'Argument of function caseWithExpression must be constant')
+      }
       return compileIf(whens, [...thens, els], sc)
     }
     case 'lambda':

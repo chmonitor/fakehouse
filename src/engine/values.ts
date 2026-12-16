@@ -294,4 +294,12 @@ export function hashString(s: string): number {
   return h >>> 0
 }
 
+/** An integer compared with a decimal is converted to the decimal's precision first: past it, the server errors. */
+export function checkDecimalOperand(t: CHType, v: unknown): void {
+  const b = bare(t)
+  if (b.base !== 'Decimal' || (typeof v !== 'number' && typeof v !== 'bigint')) return
+  const precision = Number((b.args[0] as { lit: string }).lit)
+  if (Math.abs(Number(v)) >= 10 ** (precision - decimalScale(b))) throw new CHError(69, 'Decimal value is out of range')
+}
+
 export { DAY }

@@ -44,7 +44,7 @@ import {
   typeToString,
 } from '../types'
 import { CONSTANTS_FUNCTIONS } from './fns/constants'
-import { CONVERT_FUNCTIONS, ip6Bytes } from './fns/convert'
+import { CONVERT_FUNCTIONS, ip6Bytes, ip6Text } from './fns/convert'
 import { DATES_FUNCTIONS } from './fns/dates'
 import { HASH_FUNCTIONS, normalizedQueryHashText } from './fns/hash'
 import { MATH_FUNCTIONS } from './fns/math'
@@ -54,6 +54,7 @@ import { SIMILARITY_FUNCTIONS } from './fns/similarity'
 import { groupsOf, normalizeQueryText, TEXT_FUNCTIONS } from './fns/text'
 import { bytesString, floatText, stringBytes, valueText } from './text'
 import {
+  checkDecimalOperand,
   civil,
   compareValues,
   DAY,
@@ -635,6 +636,8 @@ function comparable(a: unknown, at: CHType, b: unknown, bt: CHType, tz: string, 
   // in a shared unit (nanoseconds for fixed-length ones, months for calendar ones).
   const ia = bare(at).base
   const ib = bare(bt).base
+  if (isDecimal(at) && isInt(bt)) checkDecimalOperand(at, b)
+  else if (isDecimal(bt) && isInt(at)) checkDecimalOperand(bt, a)
   if (ia.startsWith('Interval') && ib.startsWith('Interval')) {
     const major = Number.parseInt(version, 10) || 99
     if (major < 24) return [toNumber(a), toNumber(b)]
@@ -750,6 +753,10 @@ function cmp(pred: (c: number) => boolean): ScalarDef {
     run: (v, a, _r, env) => {
       const ta = (a[0] as Arg).type
       const tb = (a[1] as Arg).type
+      // A DateTime64 compares with a string only when the string is constant.
+      const strIdx = isStringType(ta) ? 0 : isStringType(tb) ? 1 : -1
+      if (strIdx >= 0 && !(a[strIdx] as Arg).konst && (isDateTime64(ta) || isDateTime64(tb)))
+        throw new CHError(43, `Illegal types ${typeToString(ta)}, ${typeToString(tb)} for comparison`)
       let x = v[0]
       let y = v[1]
       if (isTuple(ta) && isStringType(tb)) y = parseTupleText(String(y)) ?? y
@@ -971,7 +978,11 @@ function toInt(name: string, mode: 'throw' | 'zero' | 'null'): ScalarDef {
       if (typeof x === 'string' && at.base.startsWith('Enum')) n = enumValues(at).get(x) ?? 0
       else if (typeof x === 'string') {
         const s = x.trim()
-        if (!/^[+-]?\d+$/.test(s)) return fail()
+        if (!/^[+-]?\d+$/.test(s)) {
+          // A broken leading sign is CANNOT_PARSE_NUMBER; other junk is CANNOT_PARSE_TEXT.
+          if (!nullable && mode === 'throw' && /^[+-]/.test(s) && !/^[+-]?[0-9]/.test(s)) throw new CHError(72, `Cannot parse number '${x}'`)
+          return fail()
+        }
         const b = BigInt(s)
         const bits = INT_BITS[t.base] as number
         const lo = isUnsigned(t) ? 0n : -(2n ** BigInt(bits - 1))
@@ -2283,8 +2294,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   caseWithExpression: {
     nulls: 'skip',
-    ret: (a) => {
+    ret: (a, env) => {
       if (!a.length) throw new CHError(35, "Number of arguments for function caseWithExpression doesn't match: passed 0")
+      // 23.x and 24.x required constant arguments, except the ELSE. 23.x also folds a NULL.
+      if (env && Number.parseInt(env.version, 10) <= 24) {
+        const old = Number.parseInt(env.version, 10) < 24
+        const tail = a.slice(1)
+        const checked = a.length % 2 === 0 ? tail.slice(0, -1) : tail
+        if (checked.some((x) => !x.konst && !(old && isNothing(x.type)))) throw new CHError(44, 'Argument of function caseWithExpression must be constant')
+      }
       if (a.length === 1) return (a[0] as Arg).type
       const results: CHType[] = []
       for (let i = 2; i < a.length; i += 2) results.push((a[i] as Arg).type)
@@ -2293,10 +2311,19 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (!out) throw new CHError(386, 'There is no supertype for types of caseWithExpression results')
       return a.length % 2 === 0 ? out : makeNullable(out)
     },
-    run: (v) => {
+    run: (v, a) => {
       if (v.length === 1) return v[0]
-      for (let i = 1; i + 1 < v.length; i += 2) if (compareValues(v[0], v[i]) === 0) return v[i + 1]
-      return v.length % 2 === 0 ? v[v.length - 1] : null
+      const isNothing = (t: CHType) => t.base === 'Nothing'
+      for (let i = 1; i + 1 < v.length; i += 2) {
+        // equals() rejects a non-nullable Nothing against any other type.
+        const cond = (a[0] as Arg).type
+        const when = (a[i] as Arg).type
+        if (isNothing(cond) !== isNothing(when))
+          throw new CHError(43, `Illegal type ${typeToString(isNothing(when) ? when : cond)} of argument of function equals`)
+        if (compareValues(v[0], v[i]) === 0) return v[i + 1]
+      }
+      if (v.length % 2 !== 0) throw new CHError(36, 'No matching branch and no default value in caseWithExpression')
+      return v[v.length - 1]
     },
   },
   MACNumToString: {
@@ -2307,6 +2334,37 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       const bytes: number[] = []
       for (let i = 0; i < 6; i++, n >>= 8n) bytes.unshift(Number(n & 255n))
       return bytes.map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join(':')
+    },
+  },
+  // MySQL's INET_* helpers: IPv4 as a number and IPv6 as 16 bytes.
+  INET_NTOA: {
+    args: [1, 1],
+    ret: fixed(S),
+    run: (v) => {
+      const n = Number(v[0]) >>> 0
+      return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.')
+    },
+  },
+  INET_ATON: {
+    args: [1, 1],
+    ret: fixed(U32),
+    run: (v) => {
+      const p = String(v[0]).split('.').map(Number)
+      return (((p[0] as number) << 24) | ((p[1] as number) << 16) | ((p[2] as number) << 8) | (p[3] as number)) >>> 0
+    },
+  },
+  INET6_NTOA: {
+    args: [1, 1],
+    ret: fixed(S),
+    run: (v) => ip6Text([...stringBytes(String(v[0])).slice(0, 16)]),
+  },
+  INET6_ATON: {
+    args: [1, 1],
+    ret: fixed(S),
+    run: (v) => {
+      const b = ip6Bytes(String(v[0]))
+      if (!b) throw new CHError(41, `Cannot parse IPv6 address '${String(v[0])}'`)
+      return bytesString(Uint8Array.from(b))
     },
   },
   __scalarSubqueryResult: {

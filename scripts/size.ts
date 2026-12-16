@@ -16,8 +16,9 @@ import { join } from 'node:path'
 // then to 299 KiB for the ArgMin/ArgMax combinators, nullable conversions and IN/range type validation,
 // then to 301 KiB for the token-based normalizedQueryHash family, bech32, digits/kqlBin/gini,
 // version-aware unhex and wide bitHammingDistance,
-// then to 303 KiB for convertCharset, HTML entity decoding, UTF-8 char() and IPv6 canonicalization.
-const SCRIPT_GZIP_KIB = 303
+// then to 303 KiB for convertCharset, HTML entity decoding, UTF-8 char() and IPv6 canonicalization,
+// then to 304 KiB for contingency statistics, MySQL INET helpers and the join/supertype/decimal fixes.
+const SCRIPT_GZIP_KIB = 304
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -41,8 +42,9 @@ const SCRIPT_GZIP_KIB = 303
 // and the IN/range/bit-index/CAST type validation,
 // then to 950 KiB for the token-based normalizedQueryHash family, bech32, digits/kqlBin/gini,
 // version-aware unhex, wide bitHammingDistance and multi-join column naming,
-// then to 957 KiB for convertCharset, HTML entity decoding, UTF-8 char() and IPv6 canonicalization.
-const SOURCE_KIB = 957
+// then to 957 KiB for convertCharset, HTML entity decoding, UTF-8 char() and IPv6 canonicalization,
+// then to 967 KiB for contingency statistics, MySQL INET helpers and the join/supertype/decimal fixes.
+const SOURCE_KIB = 967
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

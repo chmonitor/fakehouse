@@ -355,7 +355,7 @@ function numericSupertype(types: CHType[]): CHType | null {
 }
 
 /** Common supertype for if/multiIf/UNION/arrays; null when ClickHouse would reject the mix. */
-export function supertype(types: CHType[]): CHType | null {
+export function supertype(types: CHType[], major = 999): CHType | null {
   const real = types.filter((t) => !isNothing(t))
   // A bare Nothing is the identity of the supertype (supertype(Nothing, String) is String);
   // only an explicit Nullable makes the result nullable.
@@ -372,10 +372,28 @@ export function supertype(types: CHType[]): CHType | null {
     else if (strip.some(isDateTime)) out = strip.find(isDateTime) as CHType
     else out = T('Date')
   } else if (strip.every((t) => t.base === 'Array')) {
-    const el = supertype(strip.map((t) => inner(t)))
+    const el = supertype(
+      strip.map((t) => inner(t)),
+      major
+    )
     out = el ? { base: 'Array', args: [el] } : null
+  } else if (major >= 24 && strip.every((t) => t.base === 'Map')) {
+    const kt = supertype(
+      strip.map((t) => inner(t, 0)),
+      major
+    )
+    const vt = supertype(
+      strip.map((t) => inner(t, 1)),
+      major
+    )
+    out = kt && vt ? { base: 'Map', args: [kt, vt] } : null
   } else if (strip.every((t) => t.base === 'Tuple') && new Set(strip.map((t) => t.args.length)).size === 1) {
-    const els = first.args.map((_, i) => supertype(strip.map((t) => tupleElements(t)[i]?.type as CHType)))
+    const els = first.args.map((_, i) =>
+      supertype(
+        strip.map((t) => tupleElements(t)[i]?.type as CHType),
+        major
+      )
+    )
     out = els.every(Boolean) ? { base: 'Tuple', args: els as CHType[] } : null
   } else out = numericSupertype(strip)
   if (!out) return null

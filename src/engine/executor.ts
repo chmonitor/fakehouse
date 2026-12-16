@@ -401,9 +401,11 @@ function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): 
       if (!ok(lt) || !ok(rt)) throw new CHError(169, `ASOF join over ${typeToString(lt)} and ${typeToString(rt)} is not supported`)
       const eq = pairs.slice(0, -1)
       match = (l, r) => eq.every(([a, b]) => compareValues(l[a], r[b]) === 0) && compareValues(l[first[0]], r[first[1]]) >= 0
-    } else match = (l, r) => pairs.every(([a, b]) => compareValues(l[a], r[b]) === 0)
+    } else match = (l, r) => pairs.every(([a, b]) => l[a] !== null && r[b] !== null && compareValues(l[a], r[b]) === 0)
   } else if (j.on) {
-    if (!meetsMinVersion(s.version, 25, 8)) checkEquiJoin(j.on, left, right, s, ctes)
+    // A non-equi INNER join is accepted from 25.8; other join kinds only from 26.x.
+    const ok = j.kind === 'INNER' ? meetsMinVersion(s.version, 25, 8) : meetsMinVersion(s.version, 26)
+    if (!ok) checkEquiJoin(j.on, left, right, s, ctes)
     const sc = scopeFor(s, cols, new Map(), ctes, null)
     const cond = compile(j.on, sc)
     match = (l, r) => truthy(cond.ev({ row: [...l, ...r] }))
@@ -426,41 +428,54 @@ function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): 
   const rows: unknown[][] = []
   const rightUsed = new Set<number>()
   const strict = j.strictness
-  for (const l of left.rows) {
-    let hit = false
-    if (strict === 'ASOF') {
-      // Keep only the closest right row at or before the left one.
-      let best = -1
+  const rightAny = j.kind === 'RIGHT' && strict === 'ANY'
+  if (rightAny) {
+    // ANY over a RIGHT join keeps at most one left row per right row.
+    for (const r of right.rows) {
+      const l = left.rows.find((l) => match(l, r))
+      if (l) rows.push([...l, ...r])
+      else {
+        const row = [...leftDefaults, ...r]
+        for (const [a, b] of pairs) row[a] = r[b]
+        rows.push(row)
+      }
+    }
+  } else
+    for (const l of left.rows) {
+      let hit = false
+      if (strict === 'ASOF') {
+        // Keep only the closest right row at or before the left one.
+        let best = -1
+        for (const ri of candidates(l)) {
+          const r = right.rows[ri] as unknown[]
+          if (!match(l, r)) continue
+          if (best < 0 || compareValues(r[asofCol], (right.rows[best] as unknown[])[asofCol]) > 0) best = ri
+        }
+        if (best >= 0) {
+          hit = true
+          rightUsed.add(best)
+          rows.push([...l, ...(right.rows[best] as unknown[])])
+        }
+        if (!hit && (j.kind === 'LEFT' || j.kind === 'FULL')) rows.push([...l, ...rightDefaults])
+        continue
+      }
       for (const ri of candidates(l)) {
         const r = right.rows[ri] as unknown[]
         if (!match(l, r)) continue
-        if (best < 0 || compareValues(r[asofCol], (right.rows[best] as unknown[])[asofCol]) > 0) best = ri
-      }
-      if (best >= 0) {
         hit = true
-        rightUsed.add(best)
-        rows.push([...l, ...(right.rows[best] as unknown[])])
-      }
-      if (!hit && (j.kind === 'LEFT' || j.kind === 'FULL')) rows.push([...l, ...rightDefaults])
-      continue
-    }
-    for (const ri of candidates(l)) {
-      const r = right.rows[ri] as unknown[]
-      if (!match(l, r)) continue
-      hit = true
-      rightUsed.add(ri)
-      if (strict === 'ANTI') break
-      if (strict === 'SEMI') {
+        rightUsed.add(ri)
+        if (strict === 'ANTI') break
+        if (strict === 'SEMI') {
+          rows.push([...l, ...r])
+          break
+        }
         rows.push([...l, ...r])
-        break
+        if (strict === 'ANY') break
       }
-      rows.push([...l, ...r])
-      if (strict === 'ANY') break
+      if (!hit && (j.kind === 'LEFT' || j.kind === 'FULL') && strict !== 'SEMI') rows.push([...l, ...rightDefaults])
+      if (!hit && strict === 'ANTI' && j.kind !== 'RIGHT') rows.push([...l, ...rightDefaults])
     }
-    if (!hit && (j.kind === 'LEFT' || j.kind === 'FULL') && strict !== 'SEMI') rows.push([...l, ...rightDefaults])
-    if (!hit && strict === 'ANTI' && j.kind !== 'RIGHT') rows.push([...l, ...rightDefaults])
-  }
-  if (j.kind === 'RIGHT' || j.kind === 'FULL') {
+  if (!rightAny && (j.kind === 'RIGHT' || j.kind === 'FULL')) {
     right.rows.forEach((r, i) => {
       if (!rightUsed.has(i)) {
         const row = [...leftDefaults, ...r]
@@ -543,22 +558,21 @@ function checkEquiJoin(on: Expr, left: Relation, right: Relation, s: Session, ct
     }
     return 'both'
   }
-  const conjuncts: Expr[] = []
-  const split = (e: Expr) => (e.k === 'fn' && e.name.toLowerCase() === 'and' ? e.args.forEach(split) : conjuncts.push(e))
-  split(on)
   let keys = 0
-  for (const c of conjuncts) {
-    const s1 = side(c)
-    if (s1 !== 'both') continue
+  const walk = (c: Expr) => {
+    if (c.k === 'fn' && /^(and|or)$/i.test(c.name)) {
+      c.args.forEach((x) => {
+        walk(x as Expr)
+      })
+      return
+    }
+    if (side(c) !== 'both') return
     if (c.k === 'fn' && c.name === 'equals' && c.args.length === 2) {
       const [a, b] = c.args.map((x) => side(x as Expr))
-      if ((a === 'left' && b === 'right') || (a === 'right' && b === 'left')) {
-        keys++
-        continue
-      }
+      if ((a === 'left' && b === 'right') || (a === 'right' && b === 'left')) keys++
     }
-    throw new CHError(403, 'Unsupported JOIN ON conditions. Unexpected expression in JOIN ON section')
   }
+  walk(on)
   if (!keys) throw new CHError(403, 'Cannot determine join keys in JOIN ON section')
 }
 
@@ -613,9 +627,16 @@ function expandStar(e: Expr, cols: Col[]): Expr[] {
   const visible = cols.map((c, i) => ({ c, i })).filter(({ c }) => !c.hidden && !c.name.startsWith('__') && c.name !== '_table')
   // A name that occurs more than once is listed qualified, by its source.
   const counts = new Map<string, number>()
-  for (const { c } of visible) counts.set(c.name, (counts.get(c.name) ?? 0) + 1)
-  const aliasOf = (c: Col, qual?: string): string => {
-    if ((counts.get(c.name) ?? 0) < 2) return c.name
+  const firstIndex = new Map<string, number>()
+  for (const { c, i } of visible) {
+    counts.set(c.name, (counts.get(c.name) ?? 0) + 1)
+    if (!firstIndex.has(c.name)) firstIndex.set(c.name, i)
+  }
+  const aliasOf = (c: Col, i: number, qual?: string): string => {
+    const n = counts.get(c.name) ?? 0
+    if (n < 2) return c.name
+    // With exactly two columns of a name only the later one keeps its qualifier; more than two qualify all.
+    if (n === 2 && i === firstIndex.get(c.name)) return c.name
     const q = qual ?? c.quals[c.quals.length - 1]
     return q ? `${q}.${c.name}` : c.name
   }
@@ -633,7 +654,7 @@ function expandStar(e: Expr, cols: Col[]): Expr[] {
       })
     }
     if (e.except) list = list.filter(({ c }) => !e.except?.includes(c.name))
-    return list.map(({ c, i }) => ({ k: 'id', parts: [`__col${i}`], alias: aliasOf(c, qual) }) as Expr)
+    return list.map(({ c, i }) => ({ k: 'id', parts: [`__col${i}`], alias: aliasOf(c, i, qual) }) as Expr)
   }
   if (e.k === 'columns') {
     const re = new RegExp(e.re)

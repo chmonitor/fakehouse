@@ -809,6 +809,75 @@ AGGREGATES.groupArraySample = {
   run: () => null,
 }
 
+// Contingency-table statistics: cramersV, cramersVBiasCorrected, theilsU and contingency.
+function pairTable(rows: unknown[][]) {
+  const cells = new Map<string, Map<string, number>>()
+  const xs = new Map<string, number>()
+  const ys = new Map<string, number>()
+  for (const r of rows) {
+    const x = valueKey(r[0])
+    const y = valueKey(r[1])
+    const m = cells.get(x) ?? (cells.set(x, new Map()).get(x) as Map<string, number>)
+    m.set(y, (m.get(y) ?? 0) + 1)
+    xs.set(x, (xs.get(x) ?? 0) + 1)
+    ys.set(y, (ys.get(y) ?? 0) + 1)
+  }
+  return { cells, xs, ys, n: rows.length }
+}
+function chiSquare(t: ReturnType<typeof pairTable>): number {
+  let c = 0
+  for (const [x, m] of t.cells)
+    for (const [y, o] of m) {
+      const e = ((t.xs.get(x) as number) * (t.ys.get(y) as number)) / t.n
+      c += (o - e) ** 2 / e
+    }
+  // An empty cell contributes its expected count, (0 - e)^2 / e.
+  for (const [x, rx] of t.xs) for (const [y, cy] of t.ys) if (!t.cells.get(x)?.has(y)) c += (rx * cy) / t.n
+  return c
+}
+const entropy = (m: Map<string, number>, n: number): number => {
+  let h = 0
+  for (const c of m.values()) {
+    const p = c / n
+    h -= p * Math.log(p)
+  }
+  return h
+}
+function mutualInfo(t: ReturnType<typeof pairTable>): number {
+  let i = 0
+  for (const [x, m] of t.cells)
+    for (const [y, o] of m) {
+      const p = o / t.n
+      i += p * Math.log(p / (((t.xs.get(x) as number) / t.n) * ((t.ys.get(y) as number) / t.n)))
+    }
+  return i
+}
+const statAgg = (f: (t: ReturnType<typeof pairTable>) => number): AggDef => ({
+  a: 'xx',
+  ret: (args) => {
+    // Composite arguments are not implemented, as on the server.
+    if (args.some((t) => isArray(t) || isTuple(t) || bare(t).base === 'Map')) throw new CHError(48, 'fakehouse does not implement this aggregate function')
+    return F64
+  },
+  run: (rows) => f(pairTable(rows)),
+})
+AGGREGATES.contingency = statAgg((t) => {
+  const c = chiSquare(t)
+  return Math.sqrt(c / (c + t.n))
+})
+AGGREGATES.cramersV = statAgg((t) => Math.sqrt(chiSquare(t) / (t.n * Math.min(t.xs.size - 1, t.ys.size - 1))))
+AGGREGATES.cramersVBiasCorrected = statAgg((t) => {
+  const n = t.n
+  const r = t.xs.size
+  const k = t.ys.size
+  const phi2 = chiSquare(t) / n
+  const phi2corr = Math.max(0, phi2 - ((k - 1) * (r - 1)) / (n - 1))
+  const rcorr = r - (r - 1) ** 2 / (n - 1)
+  const kcorr = k - (k - 1) ** 2 / (n - 1)
+  return Math.sqrt(phi2corr / Math.min(kcorr - 1, rcorr - 1))
+})
+AGGREGATES.theilsU = statAgg((t) => mutualInfo(t) / entropy(t.xs, t.n))
+
 // Aggregates fakehouse does not compute: the server's argument checks, then error 48 (or the code after =).
 for (const s of (
   'MVTEncode groupFormat hierarchicalKMeans groupArraySample histogram meanZTest sequenceCount sequenceMatch sequenceMatchEvents ' +
@@ -996,7 +1065,8 @@ function mapAgg(op: 'sum' | 'min' | 'max'): AggDef {
         }),
       }
     },
-    run: (rows, _p, args) => {
+    run: (rows, _p, args, env) => {
+      const old = Number.parseInt(env.version, 10) < 24
       const zero = parts(args)
         .slice(1)
         .map((t) => defaultValue(stripNullable(inner(bare(t)))))
@@ -1007,9 +1077,13 @@ function mapAgg(op: 'sum' | 'min' | 'max'): AggDef {
           const key = valueKey(k)
           const e = acc.get(key) ?? (acc.set(key, [k, vs.map(() => undefined)]).get(key) as [unknown, unknown[]])
           vs.forEach((col, j) => {
-            // sumMap skips NULL values; minMap and maxMap read them as the default.
-            if (col[i] === null && op === 'sum') return
-            const x = col[i] ?? zero[j]
+            // 23.3 resets the value on NULL; later servers ignore it, keeping the default for a
+            // key that only ever saw NULL.
+            if (col[i] === null) {
+              if (old && op !== 'sum') e[1][j] = zero[j]
+              return
+            }
+            const x = col[i]
             const cur = e[1][j]
             if (cur === undefined) e[1][j] = x
             else if (op === 'sum') e[1][j] = toNumber(cur) + toNumber(x)
@@ -1020,7 +1094,7 @@ function mapAgg(op: 'sum' | 'min' | 'max'): AggDef {
       // sumMap drops keys whose sums are all zero, unless the values are Nullable.
       const keep = parts(args).map((t) => op !== 'sum' || hasNullable(inner(bare(t))))
       const entries = [...acc.values()]
-        .filter((e) => e[1].some((x, j) => x !== undefined && (keep[j + 1] || toNumber(x) !== 0)))
+        .filter((e) => op !== 'sum' || e[1].some((x, j) => x !== undefined && (keep[j + 1] || toNumber(x) !== 0)))
         .sort((a, b) => compareValues(a[0], b[0]))
       return [entries.map((e) => e[0]), ...zero.map((z, j) => entries.map((e) => e[1][j] ?? z))]
     },
