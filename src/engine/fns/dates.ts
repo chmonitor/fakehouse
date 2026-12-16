@@ -132,8 +132,11 @@ function fromCompact(name: string, kind: string): ScalarDef {
       return kind === 'DateTime' ? dtType(zn) : T(kind)
     },
     run: (v, a, _r, env) => {
-      if (!Number.isFinite(toNumber(v[0]))) throw new CHError(36, `Argument of function ${name} must be finite`)
-      const n = Math.trunc(toNumber(v[0]))
+      const raw = toNumber(v[0])
+      if (!Number.isFinite(raw)) throw new CHError(36, `Argument of function ${name} must be finite`)
+      // The date part is the nearest integer; the leftover fraction stays as sub-second ticks.
+      const n = time ? Math.round(raw) : Math.trunc(raw)
+      const frac = time && dt64 ? raw - n : 0
       const ymdN = time ? Math.floor(n / 1e6) : n
       const year = Math.floor(ymdN / 10000)
       // Before 26 the extended range stopped at 1900-01-01.
@@ -144,9 +147,9 @@ function fromCompact(name: string, kind: string): ScalarDef {
       const s = hms % 100
       const ok = days !== null && (!time || (h < 24 && mi < 60 && s < 60)) && (kind !== 'Date' || (days >= 0 && days <= 65535))
       if (!kind.startsWith('DateTime')) return ok ? days : 0
-      if (!ok) return dt64 ? ZERO64 : 0
+      if (!ok) return dt64 ? ZERO64 + frac : 0
       const r = unlocal((days as number) * DAY + h * 3600 + mi * 60 + s, (a[dt64 ? 2 : 1]?.value as string) ?? env.tz)
-      return dt64 ? r : Math.min(Math.max(r, 0), 4294967295)
+      return dt64 ? r + frac : Math.min(Math.max(r, 0), 4294967295)
     },
   }
 }
@@ -1064,8 +1067,10 @@ for (const wideDate of [false, true]) {
       check(name, a, 0, 'num')
       return T(wideDate ? 'Date32' : 'Date')
     },
-    run: (v) => {
+    run: (v, _a, _r, env) => {
       const day = Number(BigInt.asIntN(32, BigInt(typeof v[0] === 'bigint' ? v[0] : Math.trunc(toNumber(v[0]))))) - 719528
+      // Before 26 the Date32 range is 1900..2299; a day below it renders as the last day of the range.
+      if (wideDate && major(env) < 26 && day < utcDay(1900, 0, 1)) return utcDay(2299, 11, 31)
       return wideDate ? Math.max(day, -719528) : mod(day, 65536)
     },
   }

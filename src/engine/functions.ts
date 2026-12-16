@@ -48,7 +48,7 @@ import { MISC_FUNCTIONS } from './fns/misc'
 import { SHINGLE_FUNCTIONS } from './fns/shingle'
 import { SIMILARITY_FUNCTIONS } from './fns/similarity'
 import { groupsOf, normalizeQueryText, TEXT_FUNCTIONS } from './fns/text'
-import { floatText, stringBytes, valueText } from './text'
+import { bytesString, floatText, stringBytes, valueText } from './text'
 import {
   civil,
   compareValues,
@@ -62,6 +62,7 @@ import {
   toNumber,
   truthy,
   tzOffset,
+  valueKey,
 } from './values'
 
 export interface Arg {
@@ -1161,6 +1162,335 @@ const pow10 = (d: number): number => {
 
 const intValue = (x: unknown): bigint => (typeof x === 'bigint' ? x : BigInt(Math.trunc(Number(x))))
 
+/** NULL is a value: two NULLs are equal, a NULL and anything else are not. */
+const nullSafeEqual = (x: unknown, y: unknown): boolean =>
+  x === null || x === undefined ? y === null || y === undefined : y !== null && y !== undefined && compareValues(x, y) === 0
+
+const BASE32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+
+const toBig = (x: unknown): bigint => (typeof x === 'bigint' ? x : BigInt(Math.trunc(toNumber(x))))
+
+/** Result type of a one-argument function, rejecting any other count. */
+const oneNum =
+  (ret: CHType = U64): ScalarDef['ret'] =>
+  (a) => {
+    if (a.length !== 1) throw new CHError(42, `Number of arguments doesn't match: passed ${a.length}`)
+    return ret
+  }
+
+/** Time zone of a time value: a Date has none, else the type's zone, else the session's. */
+const tzOf = (a: Arg[], env: Env) => (isDate((a[0] as Arg).type) ? 'UTC' : (typeTimezone((a[0] as Arg).type) ?? env.tz))
+const epochOf = (x: unknown, a: Arg[], env: Env) => toEpochSeconds(x, (a[0] as Arg).type, tzOf(a, env))
+
+const icebergPart = (unit: number): ScalarDef => ({
+  ret: oneNum(T('Int32')),
+  run: (v, a, _r, env) => Math.floor(epochOf(v[0], a, env) / unit),
+})
+
+const sortedMap = (reverse: boolean): ScalarDef => ({
+  ret: (a) => {
+    if (!a.length) throw new CHError(42, `Number of arguments for function ${reverse ? 'mapReverseSort' : 'mapSort'} doesn't match: passed 0`)
+    return (a[0] as Arg).type
+  },
+  run: (v) => new Map([...(v[0] as Map<unknown, unknown>)].sort((x, y) => (reverse ? -1 : 1) * compareValues(x[0], y[0]))),
+})
+
+const zeroArg = (d: ScalarDef, code: number | ((env?: Env) => number)): ScalarDef => ({
+  ...d,
+  ret: (a, env) => {
+    if (!a.length) throw new CHError(typeof code === 'number' ? code : code(env), "Number of arguments doesn't match: passed 0")
+    return d.ret(a, env)
+  },
+})
+
+const snowflakeFrom = (): ScalarDef => ({
+  ret: oneNum(T('UInt64')),
+  run: (v, a, _r, env) => toBig(Math.trunc(epochOf(v[0], a, env) * 1000)) << 22n,
+})
+
+const asciiText = (s: string) => [...s].every((c) => (c.codePointAt(0) as number) < 128)
+
+/**
+ * tumble/hop window bounds: the tumbling start is toStartOfInterval, the end
+ * is one interval later; hop's window is the hop-aligned point shifted back by
+ * window - hop. Applied to a (start, end) tuple they pick that element.
+ */
+function intervalWindow(name: string, kind: 'start' | 'end' | 'tuple' | 'hopStart' | 'hopEnd' | 'hopTuple'): ScalarDef {
+  const base = FUNCTIONS.toStartOfInterval as ScalarDef
+  const major = (env: Env) => Number.parseInt(env.version, 10)
+  const hopArgs = (a: Arg[]) => [a[0], a[1], a[3]].filter((x): x is Arg => Boolean(x))
+  const hopVals = (v: unknown[]) => [v[0], v[1], v[3]].filter((x) => x !== undefined)
+  const startType = (a: Arg[], env: Env) => base.ret(a, env)
+  const hopStartType = (a: Arg[], env: Env) => {
+    const st = base.ret(hopArgs(a), env)
+    return arithmeticType('plus', arithmeticType('minus', st, (a[2] as Arg).type, major(env)), (a[1] as Arg).type, major(env))
+  }
+  const start = (v: unknown[], a: Arg[], env: Env): [unknown, CHType] => {
+    const st = startType(a, env)
+    return [base.run(v, a, st, env), st]
+  }
+  const hopStart = (v: unknown[], a: Arg[], env: Env): [unknown, CHType] => {
+    const [s, st] = start(hopVals(v), hopArgs(a), env)
+    const rt1 = arithmeticType('minus', st, (a[2] as Arg).type, major(env))
+    const x = addInterval(toNumber(s), st, toNumber(v[2]), (a[2] as Arg).type, -1, rt1, env.tz)
+    const rt2 = arithmeticType('plus', rt1, (a[1] as Arg).type, major(env))
+    return [addInterval(toNumber(x), rt1, toNumber(v[1]), (a[1] as Arg).type, 1, rt2, env.tz), rt2]
+  }
+  const end = (v: unknown[], a: Arg[], env: Env): [unknown, CHType] => {
+    const [s, st] = start(v, a, env)
+    const rt = arithmeticType('plus', st, (a[1] as Arg).type, major(env))
+    return [addInterval(toNumber(s), st, toNumber(v[1]), (a[1] as Arg).type, 1, rt, env.tz), rt]
+  }
+  const hopEnd = (v: unknown[], a: Arg[], env: Env): [unknown, CHType] => {
+    const [s, st] = hopStart(v, a, env)
+    const rt = arithmeticType('plus', st, (a[2] as Arg).type, major(env))
+    return [addInterval(toNumber(s), st, toNumber(v[2]), (a[2] as Arg).type, 1, rt, env.tz), rt]
+  }
+  const pair = (x: [unknown, CHType], y: [unknown, CHType]): [unknown, CHType] => [[x[0], y[0]], { base: 'Tuple', args: [x[1], y[1]] }]
+  // A (start, end) tuple argument picks one element.
+  const element = (a: Arg[], i: number): CHType | null => {
+    const t = bare((a[0] as Arg).type)
+    return t.base === 'Tuple' ? (tupleElements(t)[i - 1] as { type: CHType }).type : null
+  }
+  const pick = (v: unknown[], a: Arg[], i: number): [unknown, CHType] | null => {
+    const t = element(a, i)
+    return t ? [(v[0] as unknown[])[i - 1], t] : null
+  }
+  const retOf = (a: Arg[], env: Env): CHType => {
+    // 23.3 does not accept these window functions with a time zone (or a window tuple); a call without arguments stays an arity error.
+    if (major(env) < 24 && a.length) throw new CHError(43, `Illegal type of argument of function ${name}`)
+    if (element(a, 1)) return element(a, 1) as CHType
+    switch (kind) {
+      case 'start':
+        return startType(a, env)
+      case 'end':
+        return arithmeticType('plus', startType(a, env), (a[1] as Arg).type, major(env))
+      case 'hopStart':
+        return hopStartType(a, env)
+      case 'hopEnd':
+        return arithmeticType('plus', hopStartType(a, env), (a[2] as Arg).type, major(env))
+      case 'tuple': {
+        const st = startType(a, env)
+        return { base: 'Tuple', args: [st, arithmeticType('plus', st, (a[1] as Arg).type, major(env))] }
+      }
+      default: {
+        const st = hopStartType(a, env)
+        return { base: 'Tuple', args: [st, arithmeticType('plus', st, (a[2] as Arg).type, major(env))] }
+      }
+    }
+  }
+  return {
+    ret: (a, env) => retOf(a, env as Env),
+    run: (v, a, _r, env) => {
+      const p = pick(v, a, kind === 'end' || kind === 'hopEnd' ? 2 : 1)
+      if (p) return p[0]
+      switch (kind) {
+        case 'start':
+          return start(v, a, env)[0]
+        case 'end':
+          return end(v, a, env)[0]
+        case 'hopStart':
+          return hopStart(v, a, env)[0]
+        case 'hopEnd':
+          return hopEnd(v, a, env)[0]
+        case 'tuple':
+          return pair(start(v, a, env), end(v, a, env))[0]
+        default:
+          return pair(hopStart(v, a, env), hopEnd(v, a, env))[0]
+      }
+    },
+  }
+}
+
+const oneArgString =
+  (name: string, ret: CHType = S): ScalarDef['ret'] =>
+  (a) => {
+    if (a.length !== 1) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
+    return ret
+  }
+
+// RFC 3492 punycode.
+const PUNY_BASE = 36
+const PUNY_TMIN = 1
+const PUNY_TMAX = 26
+const PUNY_SKEW = 38
+const PUNY_DAMP = 700
+const PUNY_INITIAL_BIAS = 72
+const PUNY_INITIAL_N = 128
+
+function punyAdapt(delta: number, numPoints: number, firstTime: boolean): number {
+  delta = firstTime ? Math.floor(delta / PUNY_DAMP) : delta >> 1
+  delta += Math.floor(delta / numPoints)
+  let k = 0
+  while (delta > ((PUNY_BASE - PUNY_TMIN) * PUNY_TMAX) >> 1) {
+    delta = Math.floor(delta / (PUNY_BASE - PUNY_TMIN))
+    k += PUNY_BASE
+  }
+  return k + Math.floor(((PUNY_BASE - PUNY_TMIN + 1) * delta) / (delta + PUNY_SKEW))
+}
+
+const punyDigit = (c: number) => String.fromCharCode(c < 26 ? c + 97 : c - 26 + 48)
+
+function punyDecode(input: string): string | null {
+  const out: number[] = []
+  let s = input
+  const dash = s.lastIndexOf('-')
+  if (dash >= 0) {
+    for (const ch of s.slice(0, dash)) out.push(ch.codePointAt(0) as number)
+    s = s.slice(dash + 1)
+  }
+  let n = PUNY_INITIAL_N
+  let i = 0
+  let bias = PUNY_INITIAL_BIAS
+  let idx = 0
+  while (idx < s.length) {
+    const oldi = i
+    let w = 1
+    for (let k = PUNY_BASE; ; k += PUNY_BASE) {
+      if (idx >= s.length) return null
+      const c = s.charCodeAt(idx++)
+      const digit = c - 48 < 10 ? c - 22 : c >= 65 && c <= 90 ? c - 65 : c >= 97 && c <= 122 ? c - 97 : PUNY_BASE
+      if (digit >= PUNY_BASE) return null
+      i += digit * w
+      const t = k <= bias ? PUNY_TMIN : k >= bias + PUNY_TMAX ? PUNY_TMAX : k - bias
+      if (digit < t) break
+      w *= PUNY_BASE - t
+    }
+    const len = out.length + 1
+    bias = punyAdapt(i - oldi, len, oldi === 0)
+    n += Math.floor(i / len)
+    i %= len
+    out.splice(i, 0, n)
+    i++
+  }
+  return String.fromCodePoint(...out)
+}
+
+function punyEncode(input: string): string {
+  const cps = [...input].map((c) => c.codePointAt(0) as number)
+  const basic = cps.filter((c) => c < 128)
+  let out = basic.map((c) => String.fromCharCode(c)).join('')
+  let h = basic.length
+  const b = h
+  if (b) out += '-'
+  let n = PUNY_INITIAL_N
+  let delta = 0
+  let bias = PUNY_INITIAL_BIAS
+  while (h < cps.length) {
+    const m = Math.min(...cps.filter((c) => c >= n))
+    delta += (m - n) * (h + 1)
+    n = m
+    for (const c of cps) {
+      if (c < n) delta++
+      else if (c === n) {
+        let q = delta
+        for (let k = PUNY_BASE; ; k += PUNY_BASE) {
+          const t = k <= bias ? PUNY_TMIN : k >= bias + PUNY_TMAX ? PUNY_TMAX : k - bias
+          if (q < t) break
+          out += punyDigit(t + ((q - t) % (PUNY_BASE - t)))
+          q = Math.floor((q - t) / (PUNY_BASE - t))
+        }
+        out += punyDigit(q)
+        bias = punyAdapt(delta, h + 1, h === b)
+        delta = 0
+        h++
+      }
+    }
+    delta++
+    n++
+  }
+  return out
+}
+
+/** IDNA toASCII / toUnicode, label by label; an ASCII label is kept as it is. */
+function idna(s: string, encode: boolean): string {
+  return s
+    .split('.')
+    .map((label) => {
+      if (encode) return asciiText(label) ? label : `xn--${punyEncode(label)}`
+      const r = label.toLowerCase().startsWith('xn--') ? punyDecode(label.slice(4)) : label
+      return r ?? label
+    })
+    .join('.')
+}
+
+/**
+ * Arithmetic over scalars or arrays: an array argument maps over it element-wise.
+ * `pick` chooses the operation from the operand types (kqlDivide keeps integer division for two integers).
+ */
+function arithMap(name: string, op: string, pick?: (x: CHType, y: CHType) => string): ScalarDef {
+  const choose = (x: CHType, y: CHType, inArray: boolean) => (!inArray && pick ? pick(x, y) : op)
+  return {
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
+      const t0 = bare((a[0] as Arg).type)
+      const t1 = bare((a[1] as Arg).type)
+      const inArray = isArray(t0) || isArray(t1)
+      const e0 = isArray(t0) ? inner(t0) : t0
+      const e1 = isArray(t1) ? inner(t1) : t1
+      const r = arithmeticType(choose(e0, e1, inArray), e0, e1)
+      return inArray ? { base: 'Array', args: [r] } : r
+    },
+    run: (v, a, r, env) => {
+      const t0 = bare((a[0] as Arg).type)
+      const t1 = bare((a[1] as Arg).type)
+      if (isArray(t0) || isArray(t1)) {
+        const xs = isArray(t0) ? (v[0] as unknown[]) : null
+        const ys = isArray(t1) ? (v[1] as unknown[]) : null
+        const e0 = isArray(t0) ? inner(t0) : t0
+        const e1 = isArray(t1) ? inner(t1) : t1
+        const o = choose(e0, e1, true)
+        const er = arithmeticType(o, e0, e1)
+        return Array.from({ length: (xs ?? ys)!.length }, (_, i) => arithOne(o, xs ? xs[i] : v[0], e0, ys ? ys[i] : v[1], e1, er, env, a))
+      }
+      return arithOne(choose(t0, t1, false), v[0], t0, v[1], t1, r, env, a)
+    },
+  }
+}
+
+/** extractKeyValuePairs[WithEscaping]: "k1=v1,k2=v2" as a Map (an escaping implementation unescapes nothing here). */
+function keyValuePairs(name: string): ScalarDef {
+  return {
+    args: [1, 3],
+    ret: () => T('Map(String, String)'),
+    run: (v) => {
+      if (!v.length) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
+      const s = str(v[0])
+      const kv = v[1] === undefined ? '=' : str(v[1])
+      const pair = v[2] === undefined ? ',' : str(v[2])
+      const m = new Map<string, string>()
+      for (const part of s.split(pair)) {
+        const i = part.indexOf(kv)
+        if (i < 0) continue
+        m.set(part.slice(0, i), part.slice(i + kv.length))
+      }
+      return m
+    },
+  }
+}
+
+/** arrayEnumerateDenseRanked / arrayEnumerateUniqRanked over a flat array. */
+function rankedArray(name: string, dense: boolean): ScalarDef {
+  return {
+    ret: (a, env) => {
+      if (!a.length)
+        throw new CHError(Number.parseInt(env?.version ?? '', 10) < 24 ? 42 : 35, `Number of arguments for function ${name} doesn't match: passed 0`)
+      const t = bare((a[0] as Arg).type)
+      if (!isArray(t) && !isNothing(t)) throw illegal(name, (a[0] as Arg).type)
+      return T('Array(UInt32)')
+    },
+    run: (v) => {
+      const keys = (v[0] as unknown[]).map((x) => valueKey(x))
+      if (dense) {
+        const rank = new Map<string, number>()
+        return keys.map((k) => rank.get(k) ?? rank.set(k, rank.size + 1).size)
+      }
+      const seen = new Map<string, number>()
+      return keys.map((k) => seen.set(k, (seen.get(k) ?? 0) + 1).get(k))
+    },
+  }
+}
+
 /** Round a whole number at a step `p` (a power of ten), keeping the sign rules of each mode. */
 const roundWhole = (q: bigint, p: number, mode: 'round' | 'floor' | 'ceil'): bigint => {
   const step = BigInt(p)
@@ -1428,14 +1758,21 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   toDateTime: {
     // toDateTime(x, scale[, tz]) is toDateTime64.
-    ret: (a) => (a[1] && !isStringType(a[1].type) ? toDT64().ret(a) : a[1]?.value ? T(`DateTime('${a[1].value}')`) : T('DateTime')),
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function toDateTime doesn't match: passed 0")
+      if (a[1] && !isStringType(a[1].type)) return toDT64().ret(a)
+      const tz = (a[1]?.value as string) ?? typeTimezone((a[0] as Arg).type)
+      return tz ? T(`DateTime('${tz}')`) : T('DateTime')
+    },
     run: (v, a, r, env) => {
       if (a[1] && !isStringType(a[1].type)) return toDT64().run(v, a, r, env)
       const t = bare((a[0] as Arg).type)
       const tz = v[1] ? str(v[1]) : env.tz
       if (typeof v[0] === 'string') return parseDateTime(v[0], tz) ?? 0
       if (isDate(t)) return toEpochSeconds(v[0], t, tz)
-      return Math.floor(toNumber(v[0]))
+      // A number is a UInt32: negatives clamp to 0 and wide values to UInt32 max.
+      const n = Math.floor(toNumber(v[0]))
+      return Math.min(Math.max(Number.isFinite(n) ? n : 0, 0), 4294967295)
     },
   },
   toDateTime64: {
@@ -1696,7 +2033,23 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   upper: lcString((v) => str(v[0]).replace(/[a-z]/g, (c) => c.toUpperCase())),
   lowerUTF8: lcString((v) => str(v[0]).toLowerCase()),
   upperUTF8: lcString((v) => str(v[0]).toUpperCase()),
-  reverse: lcString((v) => [...str(v[0])].reverse().join('')),
+  reverse: {
+    lc: true,
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function reverse doesn't match: passed 0")
+      const t = bare((a[0] as Arg).type)
+      if (t.base === 'Nothing') return T('Nullable(Nothing)')
+      if (t.base === 'Array') return t
+      if (t.base === 'Tuple') return { base: 'Tuple', args: [...t.args].reverse() }
+      return S
+    },
+    run: (v) => {
+      const x = v[0]
+      if (x === null) return null
+      if (Array.isArray(x)) return [...x].reverse()
+      return [...String(x)].reverse().join('')
+    },
+  },
   trimBoth: lcString((v) => trimChars(str(v[0]), v[1] === undefined ? ' ' : str(v[1]), true, true)),
   trimLeft: lcString((v) => trimChars(str(v[0]), v[1] === undefined ? ' ' : str(v[1]), true, false)),
   trimRight: lcString((v) => trimChars(str(v[0]), v[1] === undefined ? ' ' : str(v[1]), false, true)),
@@ -2163,7 +2516,6 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   ignore: { ret: fixed(U8), run: () => 0, nulls: 'skip' },
   identity: { ret: (a) => (a[0] as Arg).type, run: (v) => v[0], nulls: 'skip' },
-  char: { ret: fixed(S), run: (v) => String.fromCharCode(...v.map((x) => toNumber(x) & 0xff)) },
   materialize: { ret: (a) => (a[0] as Arg).type, run: (v) => v[0], nulls: 'skip' },
 }
 
@@ -2191,6 +2543,318 @@ FUNCTIONS.intDivOrZero = {
     })
   },
 }
+
+const MORE_FUNCTIONS: Record<string, ScalarDef> = {
+  // NULL-safe comparison: NULL is a value of its own, so (NULL, NULL) is equal and (NULL, 1) is distinct.
+  isDistinctFrom: {
+    nulls: 'skip',
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function isDistinctFrom doesn't match: passed ${a.length}`)
+      return U8
+    },
+    run: (v) => (nullSafeEqual(v[0], v[1]) ? 0 : 1),
+  },
+  isNotDistinctFrom: {
+    nulls: 'skip',
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function isNotDistinctFrom doesn't match: passed ${a.length}`)
+      return U8
+    },
+    run: (v) => (nullSafeEqual(v[0], v[1]) ? 1 : 0),
+  },
+  // The pattern must match the whole string (unlike match, which searches).
+  similarTo: {
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function similarTo doesn't match: passed ${a.length}`)
+      return U8
+    },
+    run: (v) => (re2(`^(?:${str(v[1])})$`).test(str(v[0])) ? 1 : 0),
+  },
+  notSimilarTo: {
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function notSimilarTo doesn't match: passed ${a.length}`)
+      return U8
+    },
+    run: (v) => (re2(`^(?:${str(v[1])})$`).test(str(v[0])) ? 0 : 1),
+  },
+  exp10: { ret: oneNum(F64), run: (v) => 10 ** toNumber(v[0]) },
+  timeSeriesPrometheusValueToString: { ret: oneNum(S), run: (v) => String(toNumber(v[0])) },
+  // KQL names for the arithmetic functions; a scalar argument maps over an array.
+  // The same arithmetic as modulo, registered under its own name (the old planner names it as written).
+  moduloLegacy: arith('modulo'),
+  kqlMultiply: arithMap('kqlMultiply', 'multiply'),
+  kqlDivide: arithMap('kqlDivide', 'divide', (x, y) => (isInt(x) && isInt(y) ? 'intDiv' : 'divide')),
+  divideExact: arithMap('divideExact', 'divide', (x, y) => (isInt(x) && isInt(y) ? 'intDiv' : 'divide')),
+  // avg2 is the mean of its arguments in their common type (integers truncate).
+  avg2: {
+    nulls: 'skip',
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function avg2 doesn't match: passed 0")
+      const types = a.map((x) => x.type)
+      const real = types.filter((t) => bare(t).base !== 'Nothing')
+      const st = real.length ? (supertype(real) ?? (real[0] as CHType)) : T('Nothing')
+      const b = bare(st)
+      const out = isFloat(b) || isDecimal(b) ? F64 : b
+      return types.some((t) => hasNullable(t) || bare(t).base === 'Nothing') ? makeNullable(out) : out
+    },
+    run: (v, a, r) => {
+      const xs = v.filter((x) => x !== null).map(toNumber)
+      if (!xs.length) return null
+      const avg = xs.reduce((s, x) => s + x, 0) / xs.length
+      void a
+      return isInt(r) ? wrapInt(avg, r) : avg
+    },
+  },
+  // Parses "k1=v1,k2=v2" into a Map.
+  extractKeyValuePairs: keyValuePairs('extractKeyValuePairs'),
+  extractKeyValuePairsWithEscaping: keyValuePairs('extractKeyValuePairsWithEscaping'),
+  // arrayElementOrNull: the element (or NULL when the index is out of range), never an error.
+  arrayElementOrNull: {
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function arrayElementOrNull doesn't match: passed ${a.length}`)
+      const t = bare((a[0] as Arg).type)
+      if (t.base === 'Map') return makeNullable(inner(t, 1))
+      if (t.base === 'Array') {
+        const el = makeNullable(inner(t))
+        return isArray(bare((a[1] as Arg).type)) ? { base: 'Array', args: [el] } : el
+      }
+      return T('Nullable(Nothing)')
+    },
+    run: (v) => {
+      const arr = v[0]
+      if (arr instanceof Map) return arr.has(v[1]) ? arr.get(v[1]) : null
+      const at = (i: unknown): unknown => {
+        const n = toNumber(i)
+        const j = n < 0 ? (arr as unknown[]).length + n : n - 1
+        return j >= 0 && j < (arr as unknown[]).length ? (arr as unknown[])[j] : null
+      }
+      return Array.isArray(v[1]) ? (v[1] as unknown[]).map(at) : at(v[1])
+    },
+  },
+  // The *Ranked variants rank a flat array; the depth argument only matters for nested arrays.
+  arrayEnumerateDenseRanked: rankedArray('arrayEnumerateDenseRanked', true),
+  arrayEnumerateUniqRanked: rankedArray('arrayEnumerateUniqRanked', false),
+  // RFC 3492 punycode; IDNA adds the xn-- prefix per label.
+  punycodeEncode: { ret: oneArgString('punycodeEncode'), run: (v) => punyEncode(str(v[0])) },
+  punycodeDecode: {
+    ret: oneArgString('punycodeDecode'),
+    run: (v) => {
+      const r = punyDecode(str(v[0]))
+      if (r === null) throw new CHError(36, `Cannot decode punycode: ${str(v[0])}`)
+      return r
+    },
+  },
+  tryPunycodeDecode: { ret: oneArgString('tryPunycodeDecode'), run: (v) => punyDecode(str(v[0])) ?? '' },
+  idnaEncode: { ret: oneArgString('idnaEncode'), run: (v) => idna(str(v[0]), true) },
+  idnaDecode: { ret: oneArgString('idnaDecode'), run: (v) => idna(str(v[0]), false) },
+  tryIdnaEncode: { ret: oneArgString('tryIdnaEncode'), run: (v) => idna(str(v[0]), true) },
+  caseFoldUTF8: { ret: oneArgString('caseFoldUTF8'), run: (v) => str(v[0]).toLowerCase() },
+  removeDiacriticsUTF8: {
+    ret: oneArgString('removeDiacriticsUTF8'),
+    run: (v) =>
+      str(v[0])
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, ''),
+  },
+  isValidASCII: { ret: oneArgString('isValidASCII', U8), run: (v) => (asciiText(str(v[0])) ? 1 : 0) },
+  __divideIntegers: arith('intDiv'),
+  tumbleStart: intervalWindow('tumbleStart', 'start'),
+  tumbleEnd: intervalWindow('tumbleEnd', 'end'),
+  tumble: intervalWindow('tumble', 'tuple'),
+  hopStart: intervalWindow('hopStart', 'hopStart'),
+  hopEnd: intervalWindow('hopEnd', 'hopEnd'),
+  hop: intervalWindow('hop', 'hopTuple'),
+  // Iceberg partitions: counts since 1970 of the unit (54 is 2024 as a year).
+  icebergDay: icebergPart(DAY),
+  icebergHour: icebergPart(3600),
+  icebergMonth: {
+    ret: oneNum(),
+    run: (v, a, _r, env) => {
+      const c = civil(epochOf(v[0], a, env), tzOf(a, env))
+      return (c.y - 1970) * 12 + c.m - 1
+    },
+  },
+  icebergYear: {
+    ret: oneNum(),
+    run: (v, a, _r, env) => civil(epochOf(v[0], a, env), tzOf(a, env)).y - 1970,
+  },
+  mapConcat: {
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function mapConcat doesn't match: passed 0")
+      return (a[0] as Arg).type
+    },
+    run: (v) => {
+      const out = new Map<unknown, unknown>()
+      for (const x of v) for (const [k, y] of x as Map<unknown, unknown>) out.set(k, y)
+      return out
+    },
+  },
+  mapContainsKeyLike: {
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function mapContainsKeyLike doesn't match: passed ${a.length}`)
+      return U8
+    },
+    run: (v) => {
+      const rx = likeToRegex(str(v[1]), 's')
+      return [...(v[0] as Map<unknown, unknown>).keys()].some((k) => rx.test(String(k))) ? 1 : 0
+    },
+  },
+  mapExtractKeyLike: {
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function mapExtractKeyLike doesn't match: passed ${a.length}`)
+      return (a[0] as Arg).type
+    },
+    run: (v) => {
+      const rx = likeToRegex(str(v[1]), 's')
+      return new Map([...(v[0] as Map<unknown, unknown>)].filter(([k]) => rx.test(String(k))))
+    },
+  },
+  mapSort: sortedMap(false),
+  mapReverseSort: sortedMap(true),
+  tupleConcat: {
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function tupleConcat doesn't match: passed 0")
+      return { base: 'Tuple', args: a.flatMap((x) => tupleElements(bare(x.type)).map((e) => e.type)) }
+    },
+    run: (v) => v.flatMap((x) => x as unknown[]),
+  },
+  // The zero-argument error is 35 here, and the element-wise work is the ordinary arithmetic.
+  tupleIntDiv: zeroArg(arith('intDiv'), (env) => (Number.parseInt(env?.version ?? '', 10) < 26 ? 42 : 35)),
+  tupleModulo: zeroArg(arith('modulo'), (env) => (Number.parseInt(env?.version ?? '', 10) < 26 ? 42 : 35)),
+  printf: {
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function printf doesn't match: passed 0")
+      return S
+    },
+    run: (v) => {
+      let i = 1
+      return str(v[0]).replace(/%([-+ 0#]*\d*(?:\.\d+)?)([diouxXeEfFgGsc%])/g, (m, _flags: string, conv: string) => {
+        if (conv === '%') return '%'
+        const x = v[i++]
+        if (x === undefined) return m
+        switch (conv) {
+          case 'd':
+          case 'i':
+            return String(Math.trunc(toNumber(x)))
+          case 'u':
+            return String(Math.trunc(toNumber(x)) >>> 0)
+          case 'f':
+          case 'F':
+            return String(toNumber(x))
+          case 'x':
+            return Math.trunc(toNumber(x)).toString(16)
+          case 'X':
+            return Math.trunc(toNumber(x)).toString(16).toUpperCase()
+          case 'o':
+            return Math.trunc(toNumber(x)).toString(8)
+          default:
+            return str(x)
+        }
+      })
+    },
+  },
+  // Snowflake: milliseconds since the epoch in the top 42 bits.
+  dateTimeToSnowflakeID: snowflakeFrom(),
+  dateTime64ToSnowflakeID: snowflakeFrom(),
+  snowflakeIDToDateTime: {
+    ret: oneNum(T('DateTime')),
+    run: (v) => Number(BigInt.asUintN(32, (toBig(v[0]) >> 22n) / 1000n)),
+  },
+  snowflakeIDToDateTime64: {
+    ret: oneNum(T('DateTime64(3)')),
+    run: (v) => Number(toBig(v[0]) >> 22n) / 1000,
+  },
+  bitNot: {
+    ret: (a, env) => {
+      if (a.length !== 1) throw new CHError(42, `Number of arguments for function bitNot doesn't match: passed ${a.length}`)
+      const t = bare((a[0] as Arg).type)
+      // A FixedString keeps its type: its bytes are complemented as a bit set (IPv6 addresses).
+      if (t.base === 'FixedString') return t
+      if (isStringType(t)) {
+        if (Number.parseInt(env?.version ?? '', 10) < 24) throw illegal('bitNot', (a[0] as Arg).type)
+        return S
+      }
+      if (t.base === 'Float32') return T('Int32')
+      if (isFloat(t) || isDecimal(t)) return T('Int64')
+      return t.base === 'Bool' ? U8 : t
+    },
+    run: (v, a, r) => {
+      const at = bare((a[0] as Arg).type)
+      if (isStringType(at)) {
+        const bytes = stringBytes(String(v[0]))
+        const n = at.base === 'FixedString' ? Number((at.args[0] as { lit: string }).lit) : bytes.length
+        return bytesString(Uint8Array.from({ length: n }, (_, i) => ~(bytes[i] ?? 0) & 0xff))
+      }
+      // A wide value is complemented as the integer it is, not as its rounded double.
+      if (typeof v[0] === 'bigint') {
+        const width = INT_BITS[bare(r).base] ?? (bare(r).base === 'IPv6' ? 128 : 64)
+        return narrow(isUnsigned(r) || bare(r).base === 'IPv6' ? BigInt.asUintN(width, ~v[0]) : BigInt.asIntN(width, ~v[0]))
+      }
+      return wrapInt(~Math.trunc(toNumber(v[0])), r)
+    },
+  },
+  // RFC 4648 base32 (upper case, no padding).
+  base32Encode: {
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function base32Encode doesn't match: passed 0")
+      return S
+    },
+    run: (v) => {
+      const bytes = stringBytes(str(v[0]))
+      let out = ''
+      let bits = 0
+      let val = 0
+      for (const b of bytes) {
+        val = ((val << 8) | b) >>> 0
+        bits += 8
+        while (bits >= 5) {
+          bits -= 5
+          out += BASE32[Math.floor(val / 2 ** bits) % 32]
+        }
+      }
+      if (bits) out += BASE32[(val * 2 ** (5 - bits)) % 32]
+      return out
+    },
+  },
+  tryBase32Decode: {
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function tryBase32Decode doesn't match: passed 0")
+      return S
+    },
+    run: (v) => {
+      const s = str(v[0]).replace(/=+$/, '')
+      let bits = 0
+      let val = 0
+      const out: number[] = []
+      for (const c of s) {
+        const i = BASE32.indexOf(c)
+        if (i < 0) return ''
+        val = ((val << 5) | i) >>> 0
+        bits += 5
+        if (bits >= 8) {
+          bits -= 8
+          out.push(Math.floor(val / 2 ** bits) % 256)
+        }
+      }
+      return new TextDecoder().decode(new Uint8Array(out))
+    },
+  },
+  char: {
+    ret: (a, env) => {
+      if (!a.length) throw new CHError(Number.parseInt(env?.version ?? '', 10) < 24 ? 43 : 35, "Number of arguments for function char doesn't match: passed 0")
+      return S
+    },
+    run: (v) =>
+      v
+        .map((x) => {
+          // A wide unsigned value wraps to Int64 first; the code is then the low byte.
+          const n = typeof x === 'bigint' ? Number(BigInt.asIntN(64, x)) : Math.trunc(toNumber(x))
+          return n >= 0 ? String.fromCharCode(n & 0xff) : '�'
+        })
+        .join(''),
+  },
+}
+Object.assign(FUNCTIONS, MORE_FUNCTIONS)
 
 /**
  * [min, max, array positions] of functions whose result-type rule would crash on a missing or mistyped argument; the check
@@ -2297,6 +2961,8 @@ FUNCTIONS.current_database = FUNCTIONS.currentDatabase as ScalarDef
 FUNCTIONS.database = FUNCTIONS.currentDatabase as ScalarDef
 FUNCTIONS.uptime = FUNCTIONS.uptime as ScalarDef
 FUNCTIONS.notILike = FUNCTIONS.notILike as ScalarDef
+// The MySQL-style spelling shares the function: the analyzer keeps REGEXP_EXTRACT, the old planner names it regexpExtract.
+FUNCTIONS.REGEXP_EXTRACT = FUNCTIONS.regexpExtract as ScalarDef
 
 /** Functions the server resolves in any letter case (it lists them in lower case). */
 export const CASE_INSENSITIVE = new Set([

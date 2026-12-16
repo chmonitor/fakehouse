@@ -26,6 +26,11 @@ function lit(v: unknown, raw?: string): string {
 }
 
 let aliasNames = true
+/** 26.x prints a literal inside a CAST to a 128/256-bit integer as a quoted field. */
+let wideCastQuoted = false
+export const setWideCastQuoted = (on: boolean): void => {
+  wideCastQuoted = on
+}
 /** Before 24.8 the name keeps each array element's own type ([1, 2., 3]); later it prints the common type ([1., 2., 3.]). */
 let arrayCommon = true
 export const setArrayCommonNames = (on: boolean): void => {
@@ -175,9 +180,17 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
 function castName(e: Expr & { k: 'cast' }, sub: (e: Expr) => string, old: boolean, compact = false): string {
   // `x::T` prints literal operands (and tuple/array literals) as a string field; everything else stays an expression.
   // Elements keep their own literal form here: [-1.1, 2, -3] is not re-typed like a bare array argument.
-  let inner = e.e.k === 'array' && e.e.items.every(isLit) ? `[${e.e.items.map(sub).join(compact ? ',' : ', ')}]` : sub(e.e)
+  let inner =
+    e.e.k === 'array' && e.e.items.every(isLit)
+      ? `[${e.e.items.map(sub).join(compact ? ',' : ', ')}]`
+      : // A float literal keeps the text it was written with inside a CAST (0.0 is not shortened to 0.).
+        e.e.k === 'lit' && typeof e.e.v === 'number' && e.e.raw !== undefined && /[.eE]/.test(e.e.raw)
+        ? e.e.raw
+        : sub(e.e)
+  // From 26.x a wide-integer CAST quotes its literal too (a negative one stays an expression, unquoted).
+  const wide = wideCastQuoted && /^(U?Int)(128|256)$/.test(e.type) && !(e.e.k === 'lit' && typeof e.e.raw === 'string' && e.e.raw.startsWith('-'))
   if (
-    e.op &&
+    (e.op || wide) &&
     (e.e.k === 'lit' || e.e.k === 'tuple' || (e.e.k === 'array' && !hasNull(e.e) && e.e.items.every(isLit))) &&
     inner !== 'NULL' &&
     !/^'.*'$/s.test(inner)

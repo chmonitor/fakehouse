@@ -288,13 +288,26 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
   },
   regexpExtract: {
     args: [2, 3],
-    ret: strs('regexpExtract', S, 0, 1),
+    ret: (a) => {
+      // Only String, with a constant pattern and an integer group index.
+      for (const i of [0, 1]) {
+        const t = a[i]?.type
+        if (t && !isNothing(t) && bare(t).base !== 'String')
+          throw new CHError(43, `Illegal type ${typeToString(t)} of argument #${i + 1} of function regexpExtract`)
+      }
+      if (a[1] && !isNothing(a[1].type) && !a[1].konst) throw new CHError(44, 'Illegal column of argument #2 of function regexpExtract')
+      const it = a[2]?.type
+      if (it && !isNothing(it) && !isInt(bare(it))) throw new CHError(43, `Illegal type ${typeToString(it)} of argument #3 of function regexpExtract`)
+      return S
+    },
     run: (v) => {
       const m = rx(str(v[1])).exec(str(v[0]))
-      const i = v[2] === undefined ? 1 : toNumber(v[2])
       if (!m) return ''
-      if (i >= m.length && !(m.length === 1 && i <= 1)) throw new CHError(36, `Index ${i} is out of range for the groups of the regular expression`)
-      return m[m.length === 1 ? 0 : i] ?? ''
+      // Without an explicit index, 1 falls back to the whole match when the pattern has no groups.
+      const explicit = v[2] !== undefined
+      const i = explicit ? toNumber(v[2]) : 1
+      if (explicit && (i < 0 || i >= m.length)) throw new CHError(353, `Index ${i} is out of range for the groups of the regular expression`)
+      return m[Math.min(i, m.length - 1)] ?? ''
     },
     lc: true,
   },

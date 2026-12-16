@@ -1164,6 +1164,9 @@ function mergeSource(r: ResolvedAgg, n: number, args: CHType[]) {
 }
 
 /** Return type of an aggregate call; combinators apply from the outermost (last) one in. */
+/** A Nullable anywhere inside a Tuple makes the whole value nullable. */
+const nullableDeep = (t: CHType): boolean => hasNullable(t) || (bare(t).base === 'Tuple' && tupleElements(bare(t)).some((e) => nullableDeep(e.type)))
+
 export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[], n = r.combinators.length, env?: Env): CHType {
   const outer = r.combinators[n - 1]
   const next = (a: CHType[], p = params) => aggregateType(r, a, p, n - 1, env)
@@ -1177,7 +1180,15 @@ export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[],
         params,
         env
       )
-      if (args.some((t) => hasNullable(t)) && !r.def.notNullable && !r.def.nullAware && !r.combinators.includes('OrDefault')) return makeNullable(ret)
+      // From 26.x a Nullable inside a Tuple makes the whole result Nullable; earlier only a top-level one does.
+      const major = Number.parseInt(env?.version ?? '', 10)
+      const nullableArg = major >= 26 ? args.some((t) => nullableDeep(t)) : args.some((t) => hasNullable(t))
+      if (nullableArg && !r.def.notNullable && !r.def.nullAware && !r.combinators.includes('OrDefault')) {
+        const wrapped = makeNullable(ret)
+        // 26.x wraps a Tuple whose elements are all Nullable (the tuple itself can be NULL); -If does not.
+        const allNullableTuple = ret.base === 'Tuple' && tupleElements(ret).every((e) => hasNullable(e.type))
+        return major >= 26 && allNullableTuple && !r.combinators.includes('If') && wrapped === ret ? { base: 'Nullable', args: [ret] } : wrapped
+      }
       return ret
     }
     case 'If':

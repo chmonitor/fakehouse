@@ -58,14 +58,16 @@ export function civil(secs: number, tz = 'UTC') {
   }
 }
 
+const padYear = (y: number) => String(y).padStart(4, '0')
+
 export function formatDate(days: number): string {
   const d = new Date(days * DAY * 1000)
-  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`
+  return `${padYear(d.getUTCFullYear())}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`
 }
 
 export function formatDateTime(secs: number, tz = 'UTC'): string {
   const c = civil(secs, tz)
-  return `${c.y}-${pad(c.m)}-${pad(c.d)} ${pad(c.h)}:${pad(c.mi)}:${pad(c.s)}`
+  return `${padYear(c.y)}-${pad(c.m)}-${pad(c.d)} ${pad(c.h)}:${pad(c.mi)}:${pad(c.s)}`
 }
 
 /** DateTime64 shows the 1900..2299 range the server's date tables cover, until 26.x widened it. */

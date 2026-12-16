@@ -566,7 +566,18 @@ export class Parser {
       const tok = this.cur
       if (tok.kind === 'op' && COMPARISON[tok.value]) {
         this.i++
-        e = { k: 'fn', name: COMPARISON[tok.value] as string, args: [e, this.concat()], op: true }
+        const op = COMPARISON[tok.value] as string
+        // x op ANY/SOME/ALL (subquery): equality becomes IN, the others compare with the extreme element.
+        const quant = this.isKw('ANY') || this.isKw('SOME') ? 'any' : this.isKw('ALL') ? 'all' : null
+        if (quant && this.isOp('(', this.peek(1)) && this.startsQuery(2)) {
+          this.i++
+          const subq = this.inRhs()
+          if (subq.k === 'subq') {
+            e = this.quantified(op, quant, e, subq)
+            continue
+          }
+        }
+        e = { k: 'fn', name: op, args: [e, this.concat()], op: true }
         continue
       }
       let neg = false
@@ -593,9 +604,42 @@ export class Parser {
     return this.concat()
   }
 
+  /** The rewrite ClickHouse gives `x op ANY|ALL (subquery)`. */
+  private quantified(op: string, quant: 'any' | 'all', x: Expr, subq: Expr & { k: 'subq' }): Expr {
+    if (op === 'equals' && quant === 'any') return { k: 'fn', name: 'in', args: [x, subq], op: true }
+    if (op === 'notEquals' && quant === 'all') return { k: 'fn', name: 'notIn', args: [x, subq], op: true }
+    // = ALL and != ANY only hold when the subquery has one distinct value, so they compare with the full groups.
+    if (op === 'equals' || op === 'notEquals') return { k: 'fn', name: op === 'equals' ? 'in' : 'notIn', args: [x, this.fullGroups(subq)], op: true }
+    const agg = op === 'less' || op === 'lessOrEquals' ? (quant === 'any' ? 'max' : 'min') : quant === 'any' ? 'min' : 'max'
+    return {
+      k: 'fn',
+      name: op,
+      args: [
+        x,
+        {
+          k: 'subq',
+          q: { ...subq.q, selects: subq.q.selects.map((s) => ({ ...s, columns: s.columns.map((c) => ({ k: 'fn', name: agg, args: [c] }) as Expr) })) },
+        },
+      ],
+      op: true,
+    }
+  }
+
+  /** `(SELECT ... GROUP BY col HAVING count() = (SELECT count() ...))`: the values that fill the whole subquery. */
+  private fullGroups(subq: Expr & { k: 'subq' }): Expr {
+    const sel = subq.q.selects[0] as Select
+    const total: Expr = { k: 'subq', q: { ...subq.q, selects: [{ ...sel, columns: [{ k: 'fn', name: 'count', args: [] }] }] } }
+    const grouped: Select = { ...sel, groupBy: sel.columns, having: { k: 'fn', name: 'equals', args: [{ k: 'fn', name: 'count', args: [] }, total] } }
+    return { k: 'subq', q: { ...subq.q, selects: [grouped] } }
+  }
+
   private concat(): Expr {
     let e = this.additive()
-    while (this.acceptOp('||')) e = { k: 'fn', name: 'concat', args: [e, this.additive()], op: true }
+    // a || b || c is one variadic concat call, not nested pairs.
+    while (this.acceptOp('||')) {
+      const r = this.additive()
+      e = e.k === 'fn' && e.name === 'concat' && e.op ? { ...e, args: [...e.args, r] } : { k: 'fn', name: 'concat', args: [e, r], op: true }
+    }
     return e
   }
 

@@ -81,9 +81,11 @@ function family(name: string, t: CHType, parse: Parse, out: Record<string, Scala
   for (const mode of modes) {
     const isDefault = mode === 'default'
     out[`to${name}${{ throw: '', zero: 'OrZero', null: 'OrNull', default: 'OrDefault' }[mode]}`] = {
-      ret: (a) => {
+      ret: (a, env) => {
         if (!isDefault) need(a)
-        const tz = zone && a[1]?.konst && typeof a[1].value === 'string' ? a[1].value : ''
+        // A DateTime argument keeps its time zone from 26.x on; before that the result is a plain DateTime.
+        const own = zone && env && Number.parseInt(env.version, 10) >= 26 ? typeTimezone((a[0] as Arg).type) : undefined
+        const tz = zone && a[1]?.konst && typeof a[1].value === 'string' ? a[1].value : (own ?? '')
         return mode === 'null' ? makeNullable(t) : tz ? T(`${name}('${tz}')`) : t
       },
       run: (v, a, _r, env) => {
@@ -320,11 +322,13 @@ for (const name of ['Float32', 'Float64']) {
   family(
     name,
     T(name),
-    (x) => {
+    (x, a) => {
       if (typeof x === 'string') return x.trim() === '' || Number.isNaN(Number(x)) ? undefined : Number(x)
       const n = Number(x)
-      // Only exactly representable values convert.
-      return (name === 'Float32' ? Math.fround(n) === n : typeof x !== 'bigint' || BigInt(n) === x) ? n : undefined
+      // A big integer and a Float64 narrowed to Float32 must convert exactly.
+      if (typeof x === 'bigint' && BigInt(n) !== x) return undefined
+      if (name === 'Float32' && bare((a[0] as Arg).type).base === 'Float64' && Math.fround(n) !== n) return undefined
+      return n
     },
     CONVERT_FUNCTIONS,
     ['default']
@@ -336,6 +340,7 @@ family(
   T('DateTime'),
   (x, a, tz, major) => {
     if (typeof x === 'string') return parseDateTime(x, tz) ?? undefined
+    if (major >= 26 && isFloat(bare((a[0] as Arg).type))) return undefined
     const n = toNumber(x)
     if (major < 24 && !/^Date/.test(bare((a[0] as Arg).type).base)) return undefined
     if (bare((a[0] as Arg).type).base === 'Date') return n * DAY - tzOffset(n * DAY, tz)

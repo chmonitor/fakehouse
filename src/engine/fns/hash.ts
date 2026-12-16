@@ -51,17 +51,17 @@ function int32(x: bigint): bigint {
 const XP = [11400714785074694791n, 14029467366897019727n, 1609587929392839161n, 9650029242287828579n, 2870177450012600261n] as const
 const xxRound = (a: bigint, v: bigint) => mul(rotl((a + v * (XP[1] as bigint)) & M, 31n), XP[0])
 
-const xxHash64: Impl = (b) => {
+const xxHash64Seed = (b: Bytes, seed: bigint): bigint => {
   const d = view(b)
   const n = b.length
   let i = 0
   let h: bigint
   if (n >= 32) {
-    const v = [XP[0] + XP[1], XP[1], 0n, -XP[0]].map((x) => BigInt.asUintN(64, x))
+    const v = [seed + XP[0] + XP[1], seed + XP[1], seed, seed - XP[0]].map((x) => BigInt.asUintN(64, x))
     for (; i + 32 <= n; i += 32) for (let k = 0; k < 4; k++) v[k] = xxRound(v[k] as bigint, d.getBigUint64(i + 8 * k, true))
     h = (rotl(v[0] as bigint, 1n) + rotl(v[1] as bigint, 7n) + rotl(v[2] as bigint, 12n) + rotl(v[3] as bigint, 18n)) & M
     for (const x of v) h = (mul(h ^ xxRound(0n, x), XP[0]) + XP[3]) & M
-  } else h = XP[4]
+  } else h = (seed + XP[4]) & M
   h = (h + BigInt(n)) & M
   for (; i + 8 <= n; i += 8) h = (mul(rotl(h ^ xxRound(0n, d.getBigUint64(i, true)), 27n), XP[0]) + XP[3]) & M
   if (i + 4 <= n) {
@@ -73,6 +73,7 @@ const xxHash64: Impl = (b) => {
   h = mul(h ^ (h >> 29n), XP[2])
   return h ^ (h >> 32n)
 }
+const xxHash64: Impl = (b) => xxHash64Seed(b, 0n)
 
 const XQ = [2654435761, 2246822519, 3266489917, 668265263, 374761393] as const
 const xxHash32: Impl = (b) => {
@@ -1301,3 +1302,14 @@ for (const [name, impl, fold, pod] of FAMILIES)
           U64,
           (r) => r
         )
+
+// Spark's xxHash64 seeds with 42 and returns the signed value; a NULL argument answers the seed.
+const sparkHash = anyHash({ h: (b) => xxHash64Seed(b, 42n), seed: int64, fold: fold64 }, T('Int64'), (r) => BigInt.asIntN(64, r))
+HASH_FUNCTIONS.xxHash64Spark = {
+  nulls: 'skip',
+  ret: (a) => {
+    args1('xxHash64Spark', a.length === 1, a.length)
+    return T('Int64')
+  },
+  run: (v, a, ret, env) => (v[0] === null ? 42n : sparkHash.run(v, a, ret, env)),
+}

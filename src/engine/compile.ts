@@ -589,11 +589,24 @@ const KEYED: Record<string, Keyed> = {
 /** f(lambda, arrays) is f(arrayMap(lambda, arrays)). */
 const MAPPED = new Set(['arraySum', 'arrayAvg', 'arrayProduct', 'arrayMax', 'arrayMin', 'arrayCumSum', 'arrayCumSumNonNegative', 'arrayDifference'])
 
+/** Predicates whose lambda may be left out: the element itself is the key. */
+const IDENTITY_KEYED = new Set(['arrayAll', 'arrayExists', 'arrayCount', 'arrayFilter'])
+
 function compileHigherOrder(e: Expr & { k: 'fn' }, sc: Scope): Compiled | null {
-  const lam = e.args[0]
   const name = e.name
+  // arrayAll(arr) is arrayAll(x -> x, arr).
+  const first = e.args[0]
+  // A NULL in the lambda position gives NULL, as any scalar function with a Nothing argument does.
+  if (first?.k === 'lit' && first.v === null && (KEYED[name] || MAPPED.has(name) || name === 'arrayFold'))
+    return { type: T('Nullable(Nothing)'), ev: () => null }
+  if (!first || first.k !== 'lambda') {
+    if (!IDENTITY_KEYED.has(name) || e.args.length !== 1 || !first) return null
+    const x = '__x'
+    return compileHigherOrder({ ...e, args: [{ k: 'lambda', params: [x], body: { k: 'id', parts: [x] } }, first] }, sc)
+  }
+  const lam = first
   const fold = name === 'arrayFold'
-  if (lam?.k !== 'lambda' || !(fold || KEYED[name] || MAPPED.has(name))) return null
+  if (!(fold || KEYED[name] || MAPPED.has(name))) return null
   if (!serverHasFunction(sc.s.env.version, name)) throw unknownFunction(sc.s, name, exprName(e))
   // arrayPartialSort(f, limit, arr): the limit only bounds which elements must be sorted.
   const rest = e.args.slice(/^arrayPartial/.test(name) ? 2 : 1).map((a) => compile(a, sc))
@@ -767,13 +780,33 @@ function compileLogical(e: Expr & { k: 'fn' }, sc: Scope, op: 'and' | 'or'): Com
   }
 }
 
+/**
+ * The common type of if() branches. Unlike other supertypes, Int64 and UInt64
+ * stay Int64 (the server's ResultOfIf), also inside arrays.
+ */
+function ifSupertype(ts: CHType[], version: string): CHType | null {
+  const [x, y] = ts.map(bare)
+  if (ts.length === 2 && x && y) {
+    if (x.base === 'Array' && y.base === 'Array') {
+      const e = ifSupertype([inner(x), inner(y)], version)
+      return e ? { base: 'Array', args: [e] } : null
+    }
+    // 23.x has no common type for Int64 and UInt64; from 24.8 it is Int64.
+    if ((x.base === 'Int64' && y.base === 'UInt64') || (x.base === 'UInt64' && y.base === 'Int64')) return Number.parseInt(version, 10) < 24 ? null : T('Int64')
+  }
+  return supertype(ts)
+}
+
 function compileIf(conds: Compiled[], branches: Compiled[], sc: Scope, foldConst = false): Compiled {
   // The old planner folds a literal condition before typing the branches.
   if (foldConst && conds.length === 1 && Number.parseInt(sc.s.env.version, 10) < 24) {
     const chosen = branches[truthy(evalConst(conds[0] as Compiled)) ? 0 : 1]
     if (chosen) return chosen
   }
-  const st = supertype(branches.map((b) => b.type))
+  const st = ifSupertype(
+    branches.map((b) => b.type),
+    sc.s.env.version
+  )
   if (!st) {
     throw new CHError(
       386,
