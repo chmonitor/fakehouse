@@ -1115,7 +1115,7 @@ export function resolveAggregate(name: string): ResolvedAgg | null {
     const alias = ALIASES[rest] ?? ALIASES[rest.toLowerCase()] ?? (rest.toLowerCase() === 'countdistinct' ? 'uniqExact' : undefined)
     const def = baseAgg(alias ?? rest)
     if (def) return { base: alias ?? rest, def, combinators: combos.reverse() }
-    const m = /(If|Distinct|OrNull|OrDefault|Array|ForEach|State|Merge|SimpleState|Resample)$/.exec(rest)
+    const m = /(If|Distinct|OrNull|OrDefault|Array|ForEach|State|Merge|SimpleState|Resample|ArgMin|ArgMax)$/.exec(rest)
     if (!m || m.index === 0) return null
     combos.push(m[1] as string)
     rest = rest.slice(0, m.index)
@@ -1194,6 +1194,16 @@ export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[],
     case 'If':
       if (!args.length) throw new CHError(42, `Aggregate function ${r.base}If requires at least one argument`)
       return next(args.slice(0, -1))
+    case 'ArgMin':
+    case 'ArgMax': {
+      // The ArgMin/ArgMax combinators arrived in 24.1.
+      if (Number.parseInt(env?.version ?? '', 10) < 24) throw new CHError(46, `Aggregate function ${r.base}${outer} does not exist`)
+      // The last argument is the key: the aggregate runs on the rows holding its extreme value.
+      if (args.length < 2) throw new CHError(42, `Aggregate function ${r.base}${outer} requires at least two arguments`)
+      if (stateOf(args[args.length - 1] as CHType))
+        throw new CHError(43, `Illegal type ${typeToString(args[args.length - 1] as CHType)} of argument for aggregate function ${r.base}${outer}`)
+      return next(args.slice(0, -1))
+    }
     case 'Array':
     case 'ForEach': {
       const bad = args.find((t) => !isArray(t))
@@ -1244,6 +1254,20 @@ export function runAggregate(r: ResolvedAgg, rows: unknown[][], params: unknown[
         rows.filter((row) => truthy(row[row.length - 1] ?? 0)).map((row) => row.slice(0, -1)),
         args.slice(0, -1)
       )
+    case 'ArgMin':
+    case 'ArgMax': {
+      const dir = outer === 'ArgMax' ? 1 : -1
+      let best: unknown
+      for (const row of rows) {
+        const k = row[row.length - 1]
+        if (best === undefined || compareValues(k, best) * dir > 0) best = k
+      }
+      const kept = best === undefined ? [] : rows.filter((row) => compareValues(row[row.length - 1], best) === 0)
+      return next(
+        kept.map((row) => row.slice(0, -1)),
+        args.slice(0, -1)
+      )
+    }
     case 'Array':
       return next(
         rows.flatMap((row) => {

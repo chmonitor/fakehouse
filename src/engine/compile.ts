@@ -194,7 +194,13 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
   }
   // Nested is an array of named tuples in expression context.
   if (t.base === 'Nested') return castValue(v, from, { base: 'Array', args: [{ base: 'Tuple', args: t.args }] }, env)
-  if (t.base === 'Tuple') return v
+  if (t.base === 'Tuple') {
+    // A tuple target casts element-wise; a non-array source keeps the server's pass-through.
+    if (!Array.isArray(v)) return v
+    const src = isTuple(f) ? tupleElements(f) : null
+    const el = isArray(f) ? inner(f) : T('String')
+    return tupleElements(t).map((x, i) => castValue(v[i], src ? (src[i]?.type ?? el) : el, x.type, env))
+  }
   if (t.base === 'Map' && !(v instanceof Map)) {
     if (isArray(f)) return new Map(v as [unknown, unknown][])
     if (isTuple(f)) {
@@ -431,6 +437,9 @@ function guarded<R>(name: string, nargs: number, f: () => R): R {
   }
 }
 
+/** Functions whose zero-argument call answers UNSUPPORTED_METHOD (35), not an argument-count error. */
+const ZERO_ARG_UNSUPPORTED = new Set(['JSON_EXISTS', 'JSON_QUERY', 'JSON_VALUE'])
+
 const zones = new Map<string, boolean>()
 function validZone(tz: string): boolean {
   let ok = zones.get(tz)
@@ -455,6 +464,8 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     // A known function with a NULL argument answers Nullable(Nothing) even without an implementation.
     if (args.some((a) => bare(a.type).base === 'Nothing')) return konst(T('Nullable(Nothing)'), null)
     // The real server has it: a call without arguments fails its argument check, anything else is a gap in fakehouse.
+    // The JSON path functions report UNSUPPORTED_METHOD rather than an argument count.
+    if (args.length === 0 && ZERO_ARG_UNSUPPORTED.has(name.toUpperCase())) throw new CHError(35, `Unsupported method for function ${name}`)
     if (args.length === 0) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
     throw new CHError(48, `fakehouse does not implement function ${name}`)
   }
@@ -476,6 +487,9 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
   }
   // arrayReduce and its kin name an aggregate; one this version's server lacks is unknown there.
   if (/^(arrayReduce|arrayReduceInRanges|initializeAggregation)$/.test(name) && args[0]?.konst) {
+    // From 24.1 the aggregate name must be a plain String: Nullable or LowCardinality is illegal.
+    if (name === 'arrayReduce' && Number.parseInt(sc.s.env.version, 10) >= 24 && (hasNullable(args[0].type) || isLowCardinality(args[0].type)))
+      throw new CHError(43, `Illegal type ${typeToString(args[0].type)} of first argument for function arrayReduce`)
     const fn = /^\w+/.exec(String(evalConst(args[0])))?.[0]
     if (fn && resolveAggregate(fn) && !serverAggregate(sc, fn)) throw new CHError(63, `Unknown aggregate function ${fn}`)
   }
@@ -741,6 +755,20 @@ const IN_FAMILY: Record<string, [boolean, boolean]> = {
 function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe = false): Compiled {
   if (e.args.length !== 2) throw new CHError(42, `Number of arguments for function ${e.name} doesn't match: passed ${e.args.length}, should be 2`)
   const left = compile(e.args[0] as Expr, sc)
+  // A Dynamic or JSON left operand (also nested) has no set to test against: the server rejects it.
+  const hasBase = (t: CHType, names: string[]): boolean => {
+    const b = bare(t)
+    if (names.includes(b.base)) return true
+    return b.args.some((x) => 'base' in x && hasBase(x, names))
+  }
+  if (hasBase(left.type, ['Dynamic', 'JSON'])) {
+    // The error code for an unsupported left operand changed across releases.
+    const major = Number.parseInt(sc.s.env.version, 10)
+    if (major >= 25) throw new CHError(43, `Illegal type ${typeToString(left.type)} of argument of function ${e.name}`)
+    if (major >= 24) throw new CHError(44, `Illegal column ${typeToString(left.type)} of argument of function ${e.name}`)
+    if (hasBase(left.type, ['JSON'])) throw new CHError(44, `Illegal column ${typeToString(left.type)} of argument of function ${e.name}`)
+    throw new CHError(50, `Unknown type of column: ${typeToString(left.type)}`)
+  }
   const rhs = e.args[1] as Expr
   const leftTime = isDate(left.type) || isDateTime(left.type)
   const norm = (v: unknown) => {
@@ -1053,11 +1081,18 @@ function compileNode(e: Expr, sc: Scope): Compiled {
     }
     case 'cast': {
       const x = compile(e.e, sc)
+      let typeText = e.type
+      // cast(x, expr): a constant string expression names the type, like a bare type name.
+      if (e.typeExpr) {
+        const te = compile(e.typeExpr, sc)
+        const tv = te.konst ? te.ev({ row: [] }) : undefined
+        if (typeof tv === 'string') typeText = tv
+      }
       // Before 24.8 a trailing comma in the type text was a syntax error.
-      if (!meetsMinVersion(sc.s.version, 24, 8) && /,\s*\)/.test(e.type)) throw new CHError(62, 'Syntax error: trailing comma in type')
+      if (!meetsMinVersion(sc.s.version, 24, 8) && /,\s*\)/.test(typeText)) throw new CHError(62, 'Syntax error: trailing comma in type')
       let to: CHType
       try {
-        to = parseType(e.type)
+        to = parseType(typeText)
       } catch (err) {
         if (err instanceof CHError) throw err
         throw new CHError(62, `Syntax error: ${String(err)}`)

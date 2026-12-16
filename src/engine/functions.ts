@@ -42,7 +42,7 @@ import {
   typeToString,
 } from '../types'
 import { CONSTANTS_FUNCTIONS } from './fns/constants'
-import { CONVERT_FUNCTIONS } from './fns/convert'
+import { CONVERT_FUNCTIONS, ip6Bytes } from './fns/convert'
 import { DATES_FUNCTIONS } from './fns/dates'
 import { HASH_FUNCTIONS } from './fns/hash'
 import { MATH_FUNCTIONS } from './fns/math'
@@ -515,7 +515,14 @@ function tupleOfIntervalsDef(name: string, sign: number): ScalarDef {
 
 function arith(op: string): ScalarDef {
   return {
-    ret: (a, env) => arithmeticType(op, a[0]?.type as CHType, a[1]?.type as CHType, Number.parseInt(env?.version ?? '', 10)),
+    ret: (a, env) => {
+      // intDiv takes numbers only: a date or time argument is an illegal type.
+      if (op === 'intDiv') {
+        const bad = a.find((x) => isTimeLike(x.type))
+        if (bad) throw illegal('intDiv', bad.type, a.indexOf(bad) + 1)
+      }
+      return arithmeticType(op, a[0]?.type as CHType, a[1]?.type as CHType, Number.parseInt(env?.version ?? '', 10))
+    },
     run: (v, a, ret, env) => {
       const xt = bare((a[0] as Arg).type)
       const yt = bare((a[1] as Arg).type)
@@ -641,6 +648,14 @@ function comparable(a: unknown, at: CHType, b: unknown, bt: CHType, tz: string, 
   if (isTimeLike(at) && typeof b === 'string') return [toEpochSeconds(a, at, tz), toEpochSeconds(b, isDate(at) ? T('DateTime') : at, tz)]
   if (isTimeLike(bt) && typeof a === 'string') return [toEpochSeconds(a, isDate(bt) ? T('DateTime') : bt, tz), toEpochSeconds(b, bt, tz)]
   if (isTimeLike(at) && isTimeLike(bt) && isDate(at) !== isDate(bt)) return [toEpochSeconds(a, at, tz), toEpochSeconds(b, bt, tz)]
+  // IPv4 compares with IPv6 as its IPv4-mapped address (::ffff:a.b.c.d); before 24.1 the types do not mix.
+  if ((ia === 'IPv4' && ib === 'IPv6') || (ia === 'IPv6' && ib === 'IPv4')) {
+    if (version && Number.parseInt(version, 10) < 24) throw new CHError(43, `Illegal types ${typeToString(at)}, ${typeToString(bt)} for comparison`)
+    const [x, y] = ia === 'IPv4' ? [a, b] : [b, a]
+    const xb = ip6Bytes(String(x))
+    const yb = ip6Bytes(String(y))
+    if (xb && yb) return [xb, yb]
+  }
   if (typeof a === 'boolean') a = a ? 1 : 0
   if (typeof b === 'boolean') b = b ? 1 : 0
   if (typeof a === 'string' && typeof b === 'number') return [Number(a), b]
@@ -919,9 +934,17 @@ function toInt(name: string, mode: 'throw' | 'zero' | 'null'): ScalarDef {
   const t = T(name)
   return {
     ret: () => (mode === 'null' ? makeNullable(t) : t),
-    run: (v, a) => {
+    run: (v, a, ret) => {
       const x = v[0]
       const at = bare((a[0] as Arg).type)
+      // A Nullable argument turns a failed conversion into NULL instead of an error.
+      const nullable = hasNullable(ret)
+      const fail = (): unknown => {
+        if (mode === 'zero') return 0
+        if (mode === 'null') return null
+        if (nullable) return null
+        throw new CHError(6, `Cannot parse string '${String(x)}' as ${name}`)
+      }
       let n: number
       if (isDecimal(at)) {
         // A Decimal converts by its integer part, which must fit the target.
@@ -934,6 +957,7 @@ function toInt(name: string, mode: 'throw' | 'zero' | 'null'): ScalarDef {
         if (ip < lo || ip > hi) {
           if (mode === 'zero') return 0
           if (mode === 'null') return null
+          if (nullable) return null
           throw new CHError(407, 'Decimal value is out of range')
         }
         return narrow(ip)
@@ -942,18 +966,19 @@ function toInt(name: string, mode: 'throw' | 'zero' | 'null'): ScalarDef {
       if (typeof x === 'string' && at.base.startsWith('Enum')) n = enumValues(at).get(x) ?? 0
       else if (typeof x === 'string') {
         const s = x.trim()
-        if (/^[+-]?\d+$/.test(s) && !Number.isSafeInteger(Number(s))) return wrapBig(BigInt(s), t)
-        n = /^[+-]?\d+$/.test(s) ? Number(s) : Number.NaN
-        if (Number.isNaN(n)) {
-          if (mode === 'zero') return 0
-          if (mode === 'null') return null
-          throw new CHError(6, `Cannot parse string '${x}' as ${name}`)
-        }
+        if (!/^[+-]?\d+$/.test(s)) return fail()
+        const b = BigInt(s)
+        const bits = INT_BITS[t.base] as number
+        const lo = isUnsigned(t) ? 0n : -(2n ** BigInt(bits - 1))
+        const hi = isUnsigned(t) ? 2n ** BigInt(bits) - 1n : 2n ** BigInt(bits - 1) - 1n
+        if (b < lo || b > hi) return fail()
+        return narrow(b)
       } else if (isDate(at)) n = Number(x)
       else n = toNumber(x)
       if (!Number.isFinite(n)) {
         if (mode === 'null') return null
         if (mode === 'zero') return 0
+        if (nullable) return null
         throw new CHError(70, `Value ${n} cannot be converted to ${name}`)
       }
       return wrapInt(Math.trunc(n), t)
@@ -1482,6 +1507,8 @@ function rankedArray(name: string, dense: boolean): ScalarDef {
         throw new CHError(Number.parseInt(env?.version ?? '', 10) < 24 ? 42 : 35, `Number of arguments for function ${name} doesn't match: passed 0`)
       const t = bare((a[0] as Arg).type)
       if (!isArray(t) && !isNothing(t)) throw illegal(name, (a[0] as Arg).type)
+      // The depth argument must be a constant.
+      if (a.slice(1).some((x) => !x.konst)) throw new CHError(36, `Argument #2 of function ${name} must be a constant`)
       return T('Array(UInt32)')
     },
     run: (v) => {
@@ -2089,7 +2116,24 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
     run: (v) => [...str(v[0]).matchAll(re2(str(v[1]), true))].map((m) => m.slice(1).map((x) => x ?? '')),
   },
-  splitByChar: splitText('splitByChar', (s, sep) => s.split(sep)),
+  splitByChar: (() => {
+    const d = splitText('splitByChar', (s, sep) => s.split(sep))
+    const checkSep = (sep: unknown) => {
+      if (typeof sep === 'string' && new TextEncoder().encode(sep).length !== 1)
+        throw new CHError(36, 'Illegal separator for function splitByChar. Must be exactly one byte.')
+    }
+    const ret = d.ret
+    d.ret = (a, env) => {
+      if (typeof a[0]?.value === 'string') checkSep(a[0].value)
+      return ret(a, env)
+    }
+    const run = d.run as NonNullable<ScalarDef['run']>
+    d.run = (v, a, r, env) => {
+      checkSep(v[0])
+      return run(v, a, r, env)
+    }
+    return d
+  })(),
   splitByString: splitText('splitByString', (s, sep) => (sep ? s.split(sep) : [...s])),
   arrayStringConcat: {
     ret: fixed(S),
@@ -2124,10 +2168,12 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       return typeof (a[1] as Arg | undefined)?.value === 'string' ? T(`DateTime64(3, '${(a[1] as Arg).value}')`) : T('DateTime64(3)')
     },
     run: (v) => {
+      // ULID is 26 Crockford base32 characters; other bytes are rejected.
       const s = String(v[0]).toUpperCase()
       const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+      if (s.length !== 26 || [...s].some((ch) => !alphabet.includes(ch))) throw new CHError(36, `Invalid ULID string '${String(v[0])}'`)
       let n = 0n
-      for (let i = 0; i < 10; i++) n = (n << 5n) | BigInt(Math.max(0, alphabet.indexOf(s[i] ?? '')))
+      for (let i = 0; i < 10; i++) n = (n << 5n) | BigInt(alphabet.indexOf(s[i] as string))
       return Number(n & ((1n << 48n) - 1n)) / 1000
     },
   },
@@ -2432,14 +2478,26 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   range: {
-    ret: (a) => {
+    // range needs the raw argument types: Nullable is rejected, and a NULL argument short-circuits.
+    nulls: 'skip',
+    ret: (a, env) => {
+      if (a.some((x) => bare(x.type).base === 'Nothing')) return T('Nullable(Nothing)')
+      // Before 24.1 any Nullable argument is rejected; later only a NULL value inside one is.
+      if (Number.parseInt(env?.version ?? '', 10) < 24 && a.some((x) => hasNullable(x.type)))
+        throw new CHError(43, 'Arguments of function range cannot be Nullable')
       // Only integers up to 64 bits are accepted; 128/256-bit arguments are an illegal column.
       if (a.some((x) => /^U?Int(128|256)$/.test(bare(x.type).base))) throw new CHError(44, 'Illegal type of argument of function range')
       const t = supertype(a.map((x) => bare(x.type)))
       if (!t || !a.every((x) => isInt(x.type) || bare(x.type).base === 'Bool')) throw illegal('range', (a.find((x) => !isInt(x.type)) ?? (a[0] as Arg)).type)
       return { base: 'Array', args: [t] }
     },
-    run: (v, _a, ret) => {
+    run: (v, a, ret) => {
+      // A NULL value: plain NULL returns NULL, a NULL inside a Nullable argument is an error (36 from 24.1).
+      if (v.some((x) => x === null)) {
+        if (v.some((x, i) => x === null && hasNullable((a[i] as Arg).type) && bare((a[i] as Arg).type).base !== 'Nothing'))
+          throw new CHError(36, 'Arguments of function range cannot be Nullable')
+        return null
+      }
       const [s, e, step] = (v.length === 1 ? [0, v[0], 1] : [v[0], v[1], v[2] ?? 1]).map((x) => BigInt(x as bigint))
       if (!step) throw new CHError(36, 'The third argument of function range must not be zero')
       const n = (e as bigint) > (s as bigint) ? ((e as bigint) - (s as bigint) + (step as bigint) - 1n) / (step as bigint) : 0n

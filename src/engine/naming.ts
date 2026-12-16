@@ -132,11 +132,18 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
       return castName(e, sub, old)
     case 'lambda':
       return `lambda(tuple(${e.params.join(', ')}), ${sub(e.body)})`
-    case 'case':
+    case 'case': {
+      // The analyzer names a CASE with a base caseWithExpression; a searched CASE stays multiIf.
+      if (e.base && aliasNames) {
+        const parts = [sub(e.base), ...e.whens.flatMap(([w, t]) => [sub(w), sub(t)])]
+        if (e.else) parts.push(sub(e.else))
+        return `caseWithExpression(${parts.join(', ')})`
+      }
       return `multiIf(${e.whens
         .flatMap(([w, t]) => [sub(w), sub(t)])
         .concat(e.else ? [sub(e.else)] : ['NULL'])
         .join(', ')})`
+    }
     case 'fn': {
       // A negated literal cast is named with the sign inside the CAST argument.
       if (/^negate$/i.test(e.name) && e.args.length === 1) {
@@ -177,7 +184,7 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
 }
 
 /** Name of a CAST expression; `compact` joins an all-literal array without spaces. */
-function castName(e: Expr & { k: 'cast' }, sub: (e: Expr) => string, old: boolean, compact = false): string {
+function castName(e: Expr & { k: 'cast' }, sub: (e: Expr) => string, _old: boolean, compact = false): string {
   // `x::T` prints literal operands (and tuple/array literals) as a string field; everything else stays an expression.
   // Elements keep their own literal form here: [-1.1, 2, -3] is not re-typed like a bare array argument.
   let inner =
@@ -196,8 +203,8 @@ function castName(e: Expr & { k: 'cast' }, sub: (e: Expr) => string, old: boolea
     !/^'.*'$/s.test(inner)
   )
     inner = `'${inner.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
-  // The old planner inlines the type argument; the analyzer names it by its alias.
-  const type = !old && e.typeExpr?.alias ? e.typeExpr.alias : `'${e.type.replace(/[\\']/g, '\\$&')}'`
+  // The type argument is named as written: an alias or identifier keeps its name, a literal its text.
+  const type = e.typeExpr ? sub(e.typeExpr) : `'${e.type.replace(/[\\']/g, '\\$&')}'`
   return `CAST(${inner}, ${type})`
 }
 

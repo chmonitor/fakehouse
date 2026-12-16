@@ -257,6 +257,7 @@ CONVERT_FUNCTIONS.bitSlice = {
     need(a, 2)
     if (a.length > 3) throw new CHError(42, `Number of arguments for function bitSlice doesn't match: passed ${a.length}`)
     if (!/String$/.test(bare((a[0] as Arg).type).base)) throw bad('bitSlice', (a[0] as Arg).type)
+    for (const x of a.slice(1)) if (!isInt(x.type)) throw bad('bitSlice', x.type)
     return S
   },
   run: (v, a) => {

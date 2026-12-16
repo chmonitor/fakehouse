@@ -266,7 +266,15 @@ MATH_FUNCTIONS.bitTest = {
     noFloat('bitTest', a)
     return T('UInt8')
   },
-  run: (v) => Number((big(v[0]) >> big(v[1])) & 1n),
+  run: (v, a, _r, env) => {
+    // Before 24.1 an out-of-bound position wrapped instead of erroring.
+    if (Number.parseInt(env.version, 10) >= 24) {
+      const width = BigInt(bitsOf((a[0] as Arg).type))
+      const pos = big(v[1])
+      if (pos < 0n || pos >= width) throw new CHError(12, `Argument index ${pos} is out of range for bitTest`)
+    }
+    return Number((big(v[0]) >> big(v[1])) & 1n)
+  },
 }
 
 /** Powers of two or ten as UInt64, 0 below zero and saturated at the top. */
@@ -342,7 +350,15 @@ for (const [name, all] of [
       check(name, a, a.length)
       return T('UInt8')
     },
-    run: (v) => {
+    run: (v, a, _r, env) => {
+      // Before 24.1 an out-of-bound position wrapped instead of erroring.
+      if (Number.parseInt(env.version, 10) >= 24) {
+        const width = BigInt(bitsOf((a[0] as Arg).type))
+        for (const p of v.slice(1)) {
+          const pos = big(p)
+          if (pos < 0n || pos >= width) throw new CHError(12, `Argument index ${pos} is out of range for ${name}`)
+        }
+      }
       const hit = v.slice(1).map((p) => ((big(v[0]) >> big(p)) & 1n) === 1n)
       return Number(all ? hit.every(Boolean) : hit.some(Boolean))
     },
