@@ -12,7 +12,7 @@ import { mkdtempSync, readdirSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const SCRIPT_GZIP_KIB = 285
+const SCRIPT_GZIP_KIB = 288
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -23,8 +23,9 @@ const SCRIPT_GZIP_KIB = 285
 // then to 814 KiB for wide-integer bitCount/array functions and exact toDecimalString formatting,
 // then to 825 KiB for precision-aware rounding, ASOF joins, LIMIT validation and the general supertype fixes,
 // then to 836 KiB for the ngram/wordShingle MinHash and SimHash family,
-// then to 841 KiB for ngramDistance/ngramSearch.
-const SOURCE_KIB = 841
+// then to 841 KiB for ngramDistance/ngramSearch,
+// then to 852 KiB for partitionId's SipHash and field hashing and the Time/Time64 type with toTime and kqlToTimespan.
+const SOURCE_KIB = 852
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

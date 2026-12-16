@@ -1,8 +1,25 @@
 // Import values only from ../../types, ../values and ../text; import types from ../functions with `import type` (it imports this file).
 import { CHError } from '../../errors'
-import { bare, type CHType, dt64Precision, isDate, isInt, isNumber, isStringType, isTimeLike, makeNullable, T, typeTimezone, typeToString } from '../../types'
+import {
+  bare,
+  type CHType,
+  dt64Precision,
+  hasNullable,
+  isDate,
+  isDateTime,
+  isDateTime64,
+  isInt,
+  isNothing,
+  isNumber,
+  isStringType,
+  isTimeLike,
+  makeNullable,
+  T,
+  typeTimezone,
+  typeToString,
+} from '../../types'
 import type { Arg, Env, ScalarDef } from '../functions'
-import { civil, DAY, parseDateTime, toEpochSeconds, toNumber, tzOffset } from '../values'
+import { civil, DAY, parseDateTime, parseTime, toEpochSeconds, toNumber, tzOffset } from '../values'
 import { MONTHS, narrow } from './util'
 
 const WDAYS = 'Monday Tuesday Wednesday Thursday Friday Saturday Sunday'.split(' ')
@@ -765,6 +782,108 @@ for (const base of ['Date', 'Date32', 'DateTime', 'DateTime64']) {
   }
 }
 DATES_FUNCTIONS.DATE = dateFamily('Date', 'strict')
+
+/** Time/Time64 hold seconds since midnight, within +/-999:59:59. */
+const TIME_MAX = 999 * 3600 + 59 * 60 + 59
+
+/** A time argument as seconds: a Date is midnight, a DateTime keeps its time of day, text parses H:MM[:SS]. */
+function timeOfDay(v: unknown, t: CHType, tz: string): number | undefined {
+  if (v === null || v === undefined) return undefined
+  if (isDate(t)) return 0
+  if (isDateTime(t) || isDateTime64(t)) {
+    const s = toNumber(v)
+    return s - Math.floor((s + tzOffset(s, tz)) / DAY) * DAY
+  }
+  if (isStringType(t)) return parseTime(v as string) ?? undefined
+  return toNumber(v)
+}
+
+/**
+ * toTime/toTime64 with OrNull and OrZero. The second argument is a scale: without one
+ * toTime is a Time and toTime64 a Time64(3); with one both return Time64(scale).
+ */
+function timeFamily(base: 'Time' | 'Time64', mode: 'strict' | 'null' | 'zero'): ScalarDef {
+  const name = `${base}${mode === 'strict' ? '' : mode === 'null' ? 'OrNull' : 'OrZero'}`
+  // Before 26, toTime was toTimeWithFixedDate: a DateTime on 1970-01-02 plus the time of day (use_legacy_to_time).
+  const legacy = (env?: Env) => base === 'Time' && mode === 'strict' && env !== undefined && major(env) < 26
+  return {
+    ret: (a, env) => {
+      sig(name, a, 1, 2)
+      if (a[1] && !a[1].konst) throw wrong(name, 1)
+      if (legacy(env)) {
+        if (a[1] && !isStringType(a[1].type)) throw wrong(name, 1)
+        return dtType((a[1]?.value as string | undefined) ?? typeTimezone((a[0] as Arg).type) ?? env?.tz)
+      }
+      if (a[1] && !isNumber(a[1].type)) throw wrong(name, 1)
+      const scale = a[1] ? Math.trunc(toNumber(a[1].value)) : base === 'Time' ? undefined : 3
+      return mode === 'null' ? makeNullable(scale === undefined ? T('Time') : T(`Time64(${scale})`)) : scale === undefined ? T('Time') : T(`Time64(${scale})`)
+    },
+    run: (v, a, _r, env) => {
+      const t = (a[0] as Arg).type
+      if (legacy(env)) {
+        const tz = (a[1]?.value as string | undefined) ?? typeTimezone(t) ?? env.tz
+        const s = isDate(t) ? 0 : Math.floor(toNumber(v[0]))
+        return 86400 + ((((s + tzOffset(s, tz)) % DAY) + DAY) % DAY)
+      }
+      const scale = a[1] ? Math.trunc(toNumber(a[1].value)) : base === 'Time' ? 0 : 3
+      const secs = timeOfDay(v[0], t, typeTimezone(t) ?? env.tz)
+      if (secs === undefined) {
+        if (mode === 'null') return null
+        if (mode === 'strict') throw new CHError(6, `Cannot parse time: ${String(v[0])}`)
+      }
+      const limit = scale ? TIME_MAX + 1 - 10 ** -scale : TIME_MAX
+      const x = Math.max(-limit, Math.min(limit, secs ?? 0))
+      return Math.trunc(x * 10 ** scale) / 10 ** scale
+    },
+  }
+}
+DATES_FUNCTIONS.toTime = timeFamily('Time', 'strict')
+DATES_FUNCTIONS.toTimeOrNull = timeFamily('Time', 'null')
+DATES_FUNCTIONS.toTimeOrZero = timeFamily('Time', 'zero')
+DATES_FUNCTIONS.toTime64 = timeFamily('Time64', 'strict')
+DATES_FUNCTIONS.toTime64OrNull = timeFamily('Time64', 'null')
+DATES_FUNCTIONS.toTime64OrZero = timeFamily('Time64', 'zero')
+
+/** KQL timespan text → days, or undefined: a unit suffix (1.5d, 2h, 30m, 10s, 5ms) or [d.]hh:mm:ss[.ffff]. */
+function kqlDays(text: string): number | undefined {
+  const s = text.trim()
+  const unit = /^(\d+(?:\.\d+)?)(tick|ms|us|ns|d|h|m|s)$/i.exec(s)
+  if (unit) {
+    const per: Record<string, number> = {
+      d: 1,
+      h: 1 / 24,
+      m: 1 / 1440,
+      s: 1 / 86400,
+      ms: 1 / 86400000,
+      us: 1 / 86400000000,
+      ns: 1 / 86400000000000,
+      tick: 1 / 8640000000,
+    }
+    return Number(unit[1]) * (per[unit[2]!.toLowerCase()] as number)
+  }
+  const clock = /^(-)?(?:(\d+)\.)?(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/.exec(s)
+  if (!clock) return undefined
+  const [, sign, d, h, m, sec, frac] = clock
+  const days = Number(d ?? 0) + Number(h) / 24 + Number(m) / 1440 + (Number(sec ?? 0) + Number(`0.${frac ?? 0}`)) / 86400
+  return sign ? -days : days
+}
+
+DATES_FUNCTIONS.kqlToTimespan = {
+  ret: (a) => {
+    sig('kqlToTimespan', a, 1, 1)
+    const t = (a[0] as Arg).type
+    return isStringType(t) || hasNullable(t) || isNothing(bare(t)) ? makeNullable(T('IntervalNanosecond')) : T('IntervalNanosecond')
+  },
+  nulls: 'skip',
+  run: (v, a) => {
+    if (v[0] === null || v[0] === undefined) return null
+    if (isStringType((a[0] as Arg).type)) {
+      const days = kqlDays(v[0] as string)
+      return days === undefined ? null : Math.round(days * 86400e9)
+    }
+    return Math.round(toNumber(v[0]) * 86400e9)
+  },
+}
 
 /** fromUnixTimestamp64Second ... Nano and toUnixTimestamp64Second ... Nano. */
 for (const [unit, k] of [

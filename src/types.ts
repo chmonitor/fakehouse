@@ -108,7 +108,7 @@ function canonType(base: string, args: TypeArg[]): CHType {
   const alias = TYPE_ALIASES[base.toUpperCase()]
   if (alias) return { base: alias, args: [] }
   // DateTime64's precision defaults to 3, and the type always prints with it.
-  if (base === 'DateTime64' && args.length === 0) return { base, args: [{ lit: '3' }] }
+  if ((base === 'DateTime64' || base === 'Time64') && args.length === 0) return { base, args: [{ lit: '3' }] }
   const p = DECIMAL_PRECISION[base]
   if (p) return { base: 'Decimal', args: [{ lit: p }, args[0] ?? { lit: '0' }] }
   // Enum values print as 'a' = 1.
@@ -204,6 +204,10 @@ export function decimalScale(t: CHType): number {
 }
 
 export function dt64Precision(t: CHType): number {
+  return Number((bare(t).args[0] as { lit: string } | undefined)?.lit ?? 3)
+}
+
+export function time64Scale(t: CHType): number {
   return Number((bare(t).args[0] as { lit: string } | undefined)?.lit ?? 3)
 }
 

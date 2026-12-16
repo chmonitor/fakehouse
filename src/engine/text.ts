@@ -1,7 +1,7 @@
 /** Plain-text rendering of values (toString semantics and text formats). */
 
-import { bare, type CHType, decimalScale, dt64Precision, inner, isNullable, tupleElements, typeTimezone } from '../types'
-import { formatDate, formatDateTime, formatDateTime64 } from './values'
+import { bare, type CHType, decimalScale, dt64Precision, inner, isNullable, time64Scale, tupleElements, typeTimezone } from '../types'
+import { formatDate, formatDateTime, formatDateTime64, formatTime } from './values'
 
 export function floatText(v: number, float32 = false): string {
   if (Number.isNaN(v)) return 'nan'
@@ -57,6 +57,10 @@ export function valueText(v: unknown, t: CHType, tz: string, nested = false): st
       return quoteIf(formatDateTime(Number(v), typeTimezone(b) ?? tz), nested)
     case 'DateTime64':
       return quoteIf(formatDateTime64(Number(v), dt64Precision(b), typeTimezone(b) ?? tz), nested)
+    case 'Time':
+      return quoteIf(formatTime(Number(v)), nested)
+    case 'Time64':
+      return quoteIf(formatTime(Number(v), time64Scale(b)), nested)
     case 'Bool':
       return v ? 'true' : 'false'
     case 'Array': {

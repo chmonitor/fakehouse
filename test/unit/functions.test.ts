@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { query } from './http'
+import { json, query } from './http'
 
 // Clients branch on error codes. A function the real server has must never
 // look unknown (46): that tells the user it does not exist in ClickHouse.
@@ -24,4 +24,30 @@ test('a function no ClickHouse version has stays error 46', async () => {
 test('wrong argument kinds are error 43, not an internal error', async () => {
   // arrayZip over a string fails inside the implementation; ClickHouse rejects it while analysing.
   expect(await code("SELECT arrayZip('a', 'b')")).toBe(43)
+})
+
+test('partitionId renders integer keys as text and SipHash-128s everything else', async () => {
+  const r = await json(
+    "SELECT partitionId(10, 3) AS a, partitionId('hello') AS b, partitionId([1, 2, 3]) AS c, partitionId(toUUID('61f0c404-5cb3-11e7-907b-a6006ad3dba0')) AS d"
+  )
+  expect(r.data).toEqual([{ a: '10-3', b: '21818ffeee1ae033898614f81c7c3c75', c: '5ddc6428345b9ae5c4c7b87d1415997f', d: '48406fdb38e23228b776558b4edfa795' }])
+})
+
+test('partitionId: a Date is YYYYMMDD, a DateTime its Unix time', async () => {
+  const r = await json(
+    "SELECT partitionId(toDate('2024-03-15')) AS a, partitionId(toDateTime('2024-03-15 10:20:30', 'UTC')) AS b, partitionId(toDate('2024-03-15'), 7) AS c"
+  )
+  expect(r.data).toEqual([{ a: '20240315', b: '1710498030', c: '20240315-7' }])
+})
+
+test('Time and Time64 print as times of day, clamped to 999:59:59', async () => {
+  const r = await json("SELECT toTime(37230) AS a, toTime(3.5, 2) AS b, toTime(toUInt64(18446744073709551615)) AS c, toTimeOrNull('hello') AS d", {
+    headers: { 'X-ClickHouse-Version': '26.10' },
+  })
+  expect(r.data).toEqual([{ a: '10:20:30', b: '00:00:03.50', c: '999:59:59', d: null }])
+})
+
+test('kqlToTimespan reads a number as days and unparsable text as NULL', async () => {
+  const r = await json("SELECT kqlToTimespan(1) AS a, kqlToTimespan('hello') AS b", { headers: { 'X-ClickHouse-Version': '26.10' } })
+  expect(r.data).toEqual([{ a: '86400000000000', b: null }])
 })

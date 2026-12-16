@@ -86,6 +86,26 @@ export function formatDateTime64(secs: number, precision: number, tz = 'UTC'): s
   return precision > 0 ? `${base}.${String(frac).padStart(precision, '0')}` : base
 }
 
+/** Time of day text: [-]HHH:MM:SS[.fff], hours keeping at least two digits. */
+export function formatTime(secs: number, precision = 0): string {
+  const scale = 10 ** precision
+  const ticks = Math.trunc(Math.abs(secs) * scale)
+  const whole = Math.floor(ticks / scale)
+  const frac = ticks - whole * scale
+  const h = Math.floor(whole / 3600)
+  const m = Math.floor(whole / 60) % 60
+  const s = whole % 60
+  return `${secs < 0 ? '-' : ''}${pad(h)}:${pad(m)}:${pad(s)}${precision > 0 ? `.${String(frac).padStart(precision, '0')}` : ''}`
+}
+
+/** Time text → seconds, or null: H:MM[:SS[.fff]] with an optional sign. */
+export function parseTime(text: string): number | null {
+  const m = /^\s*([+-]?)(\d{1,3}):(\d{1,2})(?::(\d{1,2})(\.\d+)?)?\s*$/.exec(text)
+  if (!m) return null
+  const secs = Number(m[2]) * 3600 + Number(m[3]) * 60 + Number(m[4] ?? 0) + Number(m[5] ?? 0)
+  return m[1] === '-' ? -secs : secs
+}
+
 /** Local wall-clock text → epoch seconds in a timezone. */
 export function parseDateTime(text: string, tz = 'UTC'): number | null {
   const m = /^\s*(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?)?\s*(Z)?\s*$/.exec(text)

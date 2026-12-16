@@ -4,6 +4,7 @@ import { jsonValue } from '../../formats/values'
 import {
   bare,
   type CHType,
+  decimalScale,
   dt64Precision,
   enumValues,
   hasNullable,
@@ -12,9 +13,12 @@ import {
   intType,
   isArray,
   isDate,
+  isDateTime,
+  isDateTime64,
   isDecimal,
   isFloat,
   isInt,
+  isMap,
   isNothing,
   isNumber,
   isStringType,
@@ -24,6 +28,7 @@ import {
   makeNullable,
   stripLC,
   T,
+  time64Scale,
   tupleElements,
   typeTimezone,
   typeToString,
@@ -644,12 +649,152 @@ function streams(t: CHType, path: string[] = []): string[] {
   return [...(b.base === 'String' ? [at('InlinedStringSizes()')] : []), at('Regular')]
 }
 
-/** One partitionId key part; the others are hashed on the server (sipHash128 of the serialised value). */
+const M64 = (1n << 64n) - 1n
+const rotl64 = (x: bigint, b: bigint) => ((x << b) | (x >> (64n - b))) & M64
+
+/** SipHash-2-4 round on the four 64-bit state words, as ClickHouse's SipHash::round. */
+function sipRound(s: bigint[]): void {
+  s[0] = (s[0]! + s[1]!) & M64
+  s[1] = rotl64(s[1]!, 13n) ^ s[0]!
+  s[0] = rotl64(s[0]!, 32n)
+  s[2] = (s[2]! + s[3]!) & M64
+  s[3] = rotl64(s[3]!, 16n) ^ s[2]!
+  s[0] = (s[0]! + s[3]!) & M64
+  s[3] = rotl64(s[3]!, 21n) ^ s[0]!
+  s[2] = (s[2]! + s[1]!) & M64
+  s[1] = rotl64(s[1]!, 17n) ^ s[2]!
+  s[2] = rotl64(s[2]!, 32n)
+}
+
+/** ClickHouse's SipHash with the default key, 128-bit: lo = v0 ^ v1, hi = v2 ^ v3, each word written little-endian as hex. */
+function sipHash128Hex(bytes: number[]): string {
+  const s = [0x736f6d6570736575n, 0x646f72616e646f6dn, 0x6c7967656e657261n, 0x7465646279746573n]
+  const data = bytes.slice()
+  const rem = data.length % 8
+  while (data.length % 8) data.push(0)
+  if (!rem) data.push(0, 0, 0, 0, 0, 0, 0, 0)
+  data[data.length - 1] = bytes.length & 0xff
+  for (let i = 0; i < data.length; i += 8) {
+    let word = 0n
+    for (let j = 7; j >= 0; j--) word = (word << 8n) | BigInt(data[i + j]!)
+    s[3] = s[3]! ^ word
+    sipRound(s)
+    sipRound(s)
+    s[0] = s[0]! ^ word
+  }
+  s[2] = s[2]! ^ 0xffn
+  for (let i = 0; i < 4; i++) sipRound(s)
+  const word = (x: bigint) => x.toString(16).padStart(16, '0').match(/../g)!.reverse().join('')
+  return word(s[0]! ^ s[1]!) + word(s[2]! ^ s[3]!)
+}
+
+/** Field::Types::Which tags that LegacyFieldVisitorHash feeds to the hash before each value. */
+const TAG = { UInt64: 1, Int64: 2, Float64: 3, UInt128: 4, String: 16, Array: 17, Tuple: 18, Decimal32: 19, Decimal64: 20, Map: 26, IPv4: 30 } as const
+
+const pushU64 = (out: number[], x: bigint) => {
+  for (let i = 0; i < 8; i++) out.push(Number((x >> BigInt(8 * i)) & 0xffn))
+}
+
+const scaled = (v: unknown, scale: number) => BigInt(Math.round(toNumber(v) * 10 ** scale))
+
+/** LegacyFieldVisitorHash: a type tag, then the value's bytes (a String also hashes its length, a container its size). */
+function fieldBytes(out: number[], v: unknown, t: CHType): void {
+  const b = bare(t)
+  if (isInt(t)) {
+    // 128- and 256-bit integers have their own Field types.
+    if ((INT_BITS[b.base] as number) > 64) throw new CHError(48, `fakehouse cannot hash a ${typeToString(t)} for partitionId`)
+    out.push(isUnsigned(t) ? TAG.UInt64 : TAG.Int64)
+    pushU64(out, BigInt.asUintN(64, BigInt(v as number | bigint)))
+  } else if (b.base === 'Bool') {
+    out.push(TAG.UInt64)
+    pushU64(out, v ? 1n : 0n)
+  } else if (isDate(t)) {
+    // Date is a UInt16 day count, Date32 an Int32 one.
+    out.push(b.base === 'Date32' ? TAG.Int64 : TAG.UInt64)
+    pushU64(out, BigInt.asUintN(64, BigInt(v as number)))
+  } else if (b.base === 'Time') {
+    out.push(TAG.Int64)
+    pushU64(out, BigInt.asUintN(64, BigInt(Math.trunc(toNumber(v)))))
+  } else if (b.base === 'Time64') {
+    out.push(TAG.Decimal64)
+    pushU64(out, BigInt.asUintN(64, scaled(v, time64Scale(b))))
+  } else if (isDateTime(t)) {
+    out.push(TAG.UInt64)
+    pushU64(out, BigInt(v as number))
+  } else if (b.base === 'IPv4') {
+    out.push(TAG.IPv4)
+    const n = (v as string).split('.').reduce((x, y) => x * 256 + Number(y), 0)
+    for (let i = 0; i < 4; i++) out.push((n >> (8 * i)) & 0xff)
+  } else if (isStringType(t)) {
+    out.push(TAG.String)
+    const bytes = [...new TextEncoder().encode(v as string)]
+    pushU64(out, BigInt(bytes.length))
+    out.push(...bytes)
+  } else if (isFloat(t)) {
+    out.push(TAG.Float64)
+    const buf = new ArrayBuffer(8)
+    new DataView(buf).setFloat64(0, toNumber(v), true)
+    out.push(...new Uint8Array(buf))
+  } else if (isDateTime64(t)) {
+    out.push(TAG.Decimal64)
+    pushU64(out, BigInt.asUintN(64, scaled(v, dt64Precision(t))))
+  } else if (isDecimal(t)) {
+    const p = b.base === 'Decimal' ? Number((b.args[0] as { lit: string }).lit) : Number(b.base.replace('Decimal', ''))
+    if (p > 18) throw new CHError(48, `fakehouse cannot hash a ${typeToString(t)} for partitionId`)
+    out.push(p > 9 ? TAG.Decimal64 : TAG.Decimal32)
+    const x = BigInt.asUintN(p > 9 ? 64 : 32, scaled(v, decimalScale(t)))
+    for (let i = 0; i < (p > 9 ? 8 : 4); i++) out.push(Number((x >> BigInt(8 * i)) & 0xffn))
+  } else if (b.base === 'UUID') {
+    out.push(TAG.UInt128)
+    const hex = (v as string).replace(/-/g, '')
+    for (const half of [hex.slice(0, 16), hex.slice(16)]) for (let i = 14; i >= 0; i -= 2) out.push(Number.parseInt(half.slice(i, i + 2), 16))
+  } else if (isArray(t)) {
+    const xs = v as unknown[]
+    out.push(TAG.Array)
+    pushU64(out, BigInt(xs.length))
+    for (const x of xs) fieldBytes(out, x, inner(t))
+  } else if (isTuple(t)) {
+    const xs = v as unknown[]
+    const el = tupleElements(b)
+    out.push(TAG.Tuple)
+    pushU64(out, BigInt(xs.length))
+    for (let i = 0; i < xs.length; i++) fieldBytes(out, xs[i], el[i]!.type)
+  } else if (isMap(t)) {
+    const m = v as Map<unknown, unknown>
+    out.push(TAG.Map)
+    pushU64(out, BigInt(m.size))
+    for (const [k, x] of m) {
+      out.push(TAG.Tuple)
+      pushU64(out, 2n)
+      fieldBytes(out, k, inner(b, 0))
+      fieldBytes(out, x, inner(b, 1))
+    }
+  } else throw new CHError(48, `fakehouse cannot hash a ${typeToString(t)} for partitionId`)
+}
+
+/** Field types MergeTreePartition::getID renders as text instead of hashing: UInt64, Int64, IPv4 and the types stored as them. */
+const isSimpleField = (t: CHType) => {
+  const b = bare(t)
+  return (
+    (isInt(t) && (INT_BITS[b.base] as number) <= 64) ||
+    isDate(t) ||
+    isDateTime(t) ||
+    b.base === 'Bool' ||
+    b.base === 'IPv4' ||
+    b.base === 'Time' ||
+    /^Enum(8|16)$/.test(b.base)
+  )
+}
+
+/** One partitionId key part of the text path. */
 function partKey(v: unknown, t: CHType): string {
-  const b = bare(t).base
-  if (isInt(t) || b === 'Bool' || b === 'DateTime') return b === 'Bool' ? (v ? '1' : '0') : String(v)
-  if (isDate(t)) return formatDate(v as number).replace(/-/g, '')
-  if (b === 'IPv4') return String((v as string).split('.').reduce((n, x) => n * 256 + Number(x), 0))
+  const b = bare(t)
+  if (b.base === 'Bool') return v ? '1' : '0'
+  // Date is written YYYYMMDD; Date32 is its Int32 day count.
+  if (isDate(b)) return b.base === 'Date32' ? String(v) : formatDate(v as number).replace(/-/g, '')
+  if (isInt(b) || isDateTime(b) || b.base === 'Time') return String(v)
+  if (b.base === 'IPv4') return String((v as string).split('.').reduce((n, x) => n * 256 + Number(x), 0))
+  if (/^Enum(8|16)$/.test(b.base)) return String(enumValues(b).get(String(v)))
   throw new CHError(48, `fakehouse cannot hash a ${typeToString(t)} for partitionId`)
 }
 
@@ -1329,7 +1474,13 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
       if (!a.length) throw new CHError(42, "Number of arguments for function partitionId doesn't match: passed 0")
       return S
     },
-    run: (v, a) => v.map((x, i) => partKey(x, (a[i] as Arg).type)).join('-'),
+    run: (v, a) => {
+      const args = a as Arg[]
+      if (args.every((x) => isSimpleField(x.type))) return v.map((x, i) => partKey(x, args[i]!.type)).join('-')
+      const bytes: number[] = []
+      for (let i = 0; i < v.length; i++) fieldBytes(bytes, v[i], args[i]!.type)
+      return sipHash128Hex(bytes)
+    },
   },
   arrayROCAUC: auc('arrayROCAUC', true),
   arrayAUC: auc('arrayAUC', true, 2),
