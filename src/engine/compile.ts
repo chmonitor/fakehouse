@@ -18,6 +18,7 @@ import {
   decimalScale,
   defaultValue,
   hasNullable,
+  hasWideInt,
   INT_BITS,
   inner,
   isArray,
@@ -34,6 +35,7 @@ import {
   isUnsigned,
   literalIntType,
   makeNullable,
+  narrowWide,
   parseType,
   removeLowCardinality,
   stripLC,
@@ -45,7 +47,7 @@ import {
   typeToString,
 } from '../types'
 import { type ClickHouseVersion, meetsMinVersion } from '../versions'
-import { AggState, aggregateType, type ResolvedAgg, resolveAggregate, runAggregate, stateOf, stateRows } from './aggregates'
+import { AGGREGATES, AggState, aggregateType, type ResolvedAgg, resolveAggregate, runAggregate, stateOf, stateRows } from './aggregates'
 import { narrow } from './fns/util'
 import { type Arg, CASE_INSENSITIVE, defaultFor, type Env, lookupFunction, rejectsZeroArgs } from './functions'
 import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError, unknownSetting } from './messages'
@@ -206,6 +208,7 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
   if (isDate(t)) {
     if (typeof v === 'string') return parseDate(v) ?? cannotParse(v, to)
     if (isDateTime(f) || isDateTime64(f)) return Math.floor(toNumber(v) / DAY)
+    // A plain number is already a day count in a CAST.
     return toNumber(v)
   }
   if (isDateTime(t) || isDateTime64(t)) {
@@ -242,7 +245,44 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     return isInt(t) ? Math.trunc(n) : n
   }
   if (t.base.startsWith('Enum') || t.base === 'UUID' || t.base.startsWith('IPv')) return String(v)
+  if (t.base === 'AggregateFunction' && typeof v === 'string') {
+    // The any family's state is a flag byte then the value: 0 empty, 1 has a value, 2 a NULL.
+    const st = stateOf(to)
+    const def = st?.r.def
+    if (
+      st &&
+      (def === AGGREGATES.any || def === AGGREGATES.anyLast || def === AGGREGATES.first_value_respect_nulls || def === AGGREGATES.last_value_respect_nulls)
+    ) {
+      const arg = st.args[0] as CHType
+      const flag = v.length ? v.charCodeAt(0) : 0
+      if (flag === 0) return new AggState([])
+      if (flag === 1) return new AggState([[readStateValue(v.slice(1), arg)]])
+      if (flag === 2) {
+        if (!hasNullable(arg)) throw new CHError(117, 'Incorrect data type of argument of aggregate function: NULL in a non-Nullable state')
+        return new AggState([[null]])
+      }
+    }
+  }
   return v
+}
+
+/** One value of an aggregate state, read little-endian from its bytes; missing bytes are zero. */
+function readStateValue(bytes: string, t: CHType): unknown {
+  const b = bare(t)
+  const raw = Array.from(bytes, (c) => c.charCodeAt(0) & 0xff)
+  if (isStringType(b)) return bytes
+  if (b.base === 'Bool' || isInt(b) || isDate(b) || isDateTime(b) || isDateTime64(b)) {
+    let n = 0n
+    for (let i = 0; i < Math.min(raw.length, 8); i++) n |= BigInt(raw[i] as number) << BigInt(8 * i)
+    return narrow(isUnsigned(b) ? BigInt.asUintN(64, n) : BigInt.asIntN(64, n))
+  }
+  if (isFloat(b)) {
+    const buf = new Uint8Array(8)
+    for (let i = 0; i < Math.min(raw.length, 8); i++) buf[i] = raw[i] as number
+    const view = new DataView(buf.buffer)
+    return b.base === 'Float32' ? view.getFloat32(0, true) : view.getFloat64(0, true)
+  }
+  return defaultValue(t)
 }
 
 function cannotParse(v: string, t: CHType): never {
@@ -412,6 +452,8 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
   // A function the version's server does not list is unknown there, whatever fakehouse implements.
   if (!def || !serverHasFunction(sc.s.env.version, name)) {
     if (!serverHasFunction(sc.s.env.version, name)) throw unknownFunction(sc.s, name, call ?? `${name}()`)
+    // A known function with a NULL argument answers Nullable(Nothing) even without an implementation.
+    if (args.some((a) => bare(a.type).base === 'Nothing')) return konst(T('Nullable(Nothing)'), null)
     // The real server has it: a call without arguments fails its argument check, anything else is a gap in fakehouse.
     if (args.length === 0) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
     throw new CHError(48, `fakehouse does not implement function ${name}`)
@@ -964,8 +1006,14 @@ function compileNode(e: Expr, sc: Scope): Compiled {
       throw new CHError(47, 'Asterisk is not allowed here')
     case 'array': {
       const items = e.items.map((x) => compile(x, sc))
-      const el = items.length ? supertype(items.map((x) => x.type)) : T('Nothing')
+      let el = items.length ? supertype(items.map((x) => x.type)) : T('Nothing')
       if (!el) throw new CHError(386, 'There is no supertype for array elements')
+      // A literal array narrows a 128/256-bit element type when every value fits 64 bits.
+      if (items.every((x) => x.konst) && !items.some((x) => hasWideInt(x.type)))
+        el = narrowWide(
+          el,
+          items.map((x) => x.ev({ row: [] }))
+        )
       const type: CHType = { base: 'Array', args: [el] }
       const env = sc.s.env
       const ev = (c: Ctx) =>
@@ -1005,7 +1053,15 @@ function compileNode(e: Expr, sc: Scope): Compiled {
     }
     case 'cast': {
       const x = compile(e.e, sc)
-      const to = parseType(e.type)
+      // Before 24.8 a trailing comma in the type text was a syntax error.
+      if (!meetsMinVersion(sc.s.version, 24, 8) && /,\s*\)/.test(e.type)) throw new CHError(62, 'Syntax error: trailing comma in type')
+      let to: CHType
+      try {
+        to = parseType(e.type)
+      } catch (err) {
+        if (err instanceof CHError) throw err
+        throw new CHError(62, `Syntax error: ${String(err)}`)
+      }
       const env = sc.s.env
       const ev = (c: Ctx) => castValue(x.ev(c), x.type, to, env)
       return x.konst ? konst(to, ev({ row: [] })) : { type: to, ev }
@@ -1041,11 +1097,16 @@ function compileGetSetting(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
 
 function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   if (e.respectNulls) {
-    // RESPECT NULLS (24.1+) picks the *_respect_nulls variant of any and anyLast; other functions reject it.
+    // RESPECT NULLS (24.1+) picks the *_respect_nulls variant of any, anyLast, first_value and last_value;
+    // every other function rejects it as not implemented.
     const r = resolveAggregate(e.name)
-    if (!meetsMinVersion(sc.s.version, 24) || (!e.over && !/^any(Last)?$/.test(r?.base ?? '')))
-      throw new CHError(62, `Syntax error: RESPECT NULLS after ${e.name}`)
-    if (r && !e.over) e = { ...e, name: `${r.base}_respect_nulls${r.combinators.join('')}`, respectNulls: false }
+    if (!meetsMinVersion(sc.s.version, 24) || !r) throw new CHError(62, `Syntax error: RESPECT NULLS after ${e.name}`)
+    const base = r.base
+    if (!/^(any|anyLast|first_value|last_value)$/.test(base)) throw new CHError(48, `Function ${e.name} does not support RESPECT NULLS`)
+    if (!e.over) {
+      const mapped = base === 'first_value' ? 'any' : base === 'last_value' ? 'anyLast' : base
+      e = { ...e, name: `${mapped}_respect_nulls${(r as ResolvedAgg).combinators.join('')}`, respectNulls: false }
+    }
   }
   if (e.over) return compileWindow(e, sc)
   const name = e.name

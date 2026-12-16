@@ -285,9 +285,22 @@ export class Parser {
 
   private selectList(): Expr[] {
     const out: Expr[] = []
-    do out.push(this.aliased(this.expr()))
-    while (this.acceptOp(','))
+    do {
+      out.push(this.aliased(this.expr()))
+    } while (this.acceptOp(',') && (!this.atLeast(24, 8) || !this.atListEnd()))
     return out
+  }
+
+  private atLeast(major: number, minor = 0): boolean {
+    return !this.version || compareVersions(this.version, parseVersion(`${major}.${minor}`)) >= 0
+  }
+
+  /** A trailing comma is allowed: the list may end at a clause keyword, a closer or the end of input. */
+  private atListEnd(): boolean {
+    const tok = this.cur
+    if (tok.kind === 'eof' || this.isOp(')') || this.isOp(']')) return true
+    // Only words that cannot start an expression: many clause keywords are also column names.
+    return tok.kind === 'ident' && /^(FROM|WHERE|PREWHERE)$/i.test(String(tok.value))
   }
 
   private exprList(): Expr[] {
@@ -315,7 +328,10 @@ export class Parser {
       else this.acceptKw('ASC') || this.acceptKw('ASCENDING')
       if (this.acceptKw('NULLS', 'FIRST')) item.nullsFirst = true
       else if (this.acceptKw('NULLS', 'LAST')) item.nullsFirst = false
-      if (this.acceptKw('COLLATE')) this.i++
+      if (this.acceptKw('COLLATE')) {
+        item.collate = String(this.cur.value)
+        this.i++
+      }
       if (this.acceptKw('WITH', 'FILL')) {
         item.fill = {}
         for (;;) {
@@ -712,7 +728,31 @@ export class Parser {
       } while (depth > 0 && this.cur.kind !== 'eof')
     }
     const end = this.cur.pos
-    return this.sql.slice(start, end).trim()
+    // A trailing comma inside the argument list is accepted, and printed without it.
+    const raw = this.sql.slice(start, end).trim()
+    if (!this.atLeast(24, 8)) return raw
+    let out = ''
+    let q: string | null = null
+    for (let i = 0; i < raw.length; i++) {
+      const c = raw[i] as string
+      if (q) {
+        out += c
+        if (c === '\\') out += raw[++i] ?? ''
+        else if (c === q) q = null
+        continue
+      }
+      if (c === "'" || c === '"' || c === '`') q = c
+      if (c === ',') {
+        let j = i + 1
+        while (j < raw.length && /\s/.test(raw[j] as string)) j++
+        let k = i - 1
+        while (k >= 0 && /\s/.test(raw[k] as string)) k--
+        // Drop one trailing comma; a second one stays and is a syntax error.
+        if (raw[j] === ')' && raw[k] !== ',') continue
+      }
+      out += c
+    }
+    return out
   }
 
   private number(src: string): Expr {

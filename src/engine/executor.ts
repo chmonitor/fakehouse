@@ -777,7 +777,25 @@ function frameBounds(slot: WindowSlot, p: number, n: number, keys: string[]): [n
   return [Math.max(0, bound(f.start, true)), Math.min(n - 1, bound(f.end, false))]
 }
 
-function cmpOrder(a: unknown, b: unknown, desc: boolean, nullsFirst?: boolean): number {
+const collators = new Map<string, Intl.Collator>()
+function collatorFor(locale: string): Intl.Collator {
+  const key = locale.replace(/_/g, '-')
+  let c = collators.get(key)
+  if (!c) {
+    let known = false
+    try {
+      known = Intl.Collator.supportedLocalesOf([key]).length > 0
+    } catch {
+      known = false
+    }
+    if (!known) throw new CHError(186, `Unknown collation ${locale}`)
+    c = new Intl.Collator(key)
+    collators.set(key, c)
+  }
+  return c
+}
+
+function cmpOrder(a: unknown, b: unknown, desc: boolean, nullsFirst?: boolean, collator?: Intl.Collator): number {
   const an = a === null || a === undefined || (typeof a === 'number' && Number.isNaN(a))
   const bn = b === null || b === undefined || (typeof b === 'number' && Number.isNaN(b))
   if (an || bn) {
@@ -789,7 +807,7 @@ function cmpOrder(a: unknown, b: unknown, desc: boolean, nullsFirst?: boolean): 
   // direction-independent placement as the top-level ones.
   if (Array.isArray(a) && Array.isArray(b)) {
     for (let i = 0; i < Math.min(a.length, b.length); i++) {
-      const c = cmpOrder(a[i], b[i], desc, nullsFirst)
+      const c = cmpOrder(a[i], b[i], desc, nullsFirst, collator)
       if (c) return c
     }
     const c = a.length - b.length
@@ -800,14 +818,14 @@ function cmpOrder(a: unknown, b: unknown, desc: boolean, nullsFirst?: boolean): 
     const eb = [...b]
     for (let i = 0; i < Math.min(ea.length, eb.length); i++) {
       const c =
-        cmpOrder((ea[i] as [unknown, unknown])[0], (eb[i] as [unknown, unknown])[0], desc, nullsFirst) ||
-        cmpOrder((ea[i] as [unknown, unknown])[1], (eb[i] as [unknown, unknown])[1], desc, nullsFirst)
+        cmpOrder((ea[i] as [unknown, unknown])[0], (eb[i] as [unknown, unknown])[0], desc, nullsFirst, collator) ||
+        cmpOrder((ea[i] as [unknown, unknown])[1], (eb[i] as [unknown, unknown])[1], desc, nullsFirst, collator)
       if (c) return c
     }
     const c = ea.length - eb.length
     return desc ? -c : c
   }
-  const c = compareValues(a, b)
+  const c = collator && typeof a === 'string' && typeof b === 'string' ? collator.compare(a, b) : compareValues(a, b)
   return desc ? -c : c
 }
 
@@ -961,7 +979,8 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   )
   const orderSpec = orderItems.map((o) => {
     const oi = outputIndex(o.e)
-    return { o, oi, c: oi >= 0 ? null : compile(o.e, final) }
+    // A bad COLLATE locale is an error even when there is nothing to sort.
+    return { o, oi, c: oi >= 0 ? null : compile(o.e, final), coll: o.collate ? collatorFor(o.collate) : undefined }
   })
 
   if (having) ctxs = ctxs.filter((c) => truthy(having.ev(c)))
@@ -990,8 +1009,8 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     const idx = out.map((_, i) => i)
     idx.sort((a, b) => {
       for (let k = 0; k < orderSpec.length; k++) {
-        const { o } = orderSpec[k] as (typeof orderSpec)[number]
-        const c = cmpOrder((out[a] as (typeof out)[number]).keys[k], (out[b] as (typeof out)[number]).keys[k], o.desc, o.nullsFirst)
+        const { o, coll } = orderSpec[k] as (typeof orderSpec)[number]
+        const c = cmpOrder((out[a] as (typeof out)[number]).keys[k], (out[b] as (typeof out)[number]).keys[k], o.desc, o.nullsFirst, coll)
         if (c) return c
       }
       return a - b

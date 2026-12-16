@@ -164,14 +164,24 @@ export const CONVERT_FUNCTIONS: Record<string, ScalarDef> = {
       need(a)
       return T('Date32')
     },
-    run: (v, a) => {
+    run: (v, a, _r, env) => {
+      const t = bare((a[0] as Arg).type)
+      if (isDate(t)) return v[0]
       if (typeof v[0] === 'string') {
         const d = parseDate(v[0])
         if (d === null) throw new CHError(6, `Cannot parse string '${v[0]}' as Date32`)
         return d
       }
-      if (bare((a[0] as Arg).type).base.startsWith('DateTime')) return Math.floor(toNumber(v[0]) / DAY)
-      return Math.trunc(toNumber(v[0]))
+      const tz = typeof v[1] === 'string' ? v[1] : undefined
+      const n = toNumber(v[0])
+      if (isDateTime(t) || isDateTime64(t)) return Math.floor((n + tzOffset(n, tz ?? env.tz)) / DAY)
+      // Like toDate: a small number is a day count, a large one epoch seconds (local to a given zone).
+      if (tz !== undefined && n >= 65536) return Math.floor((n + tzOffset(n, tz)) / DAY)
+      if (n < 65536) return Math.trunc(n)
+      // 26.x saturates at the Date32 maximum; earlier versions wrap the number as Int32.
+      if (Number.parseInt(env.version, 10) >= 26) return Math.min(Math.floor(n / DAY), 2932896)
+      const w = typeof v[0] === 'bigint' ? Number(BigInt.asIntN(32, v[0])) : n | 0
+      return Math.floor(w / DAY)
     },
   },
   bin: {

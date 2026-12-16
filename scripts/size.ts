@@ -12,8 +12,8 @@ import { mkdtempSync, readdirSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-// Raised to 296 KiB with the SQL-suite function families and type rules above (gzip grows ~5x slower than source).
-const SCRIPT_GZIP_KIB = 296
+// Raised to 298 KiB with substringIndex/splitByRegexp validation, tuple intDiv/modulo, COLLATE sorting and UUIDv7.
+const SCRIPT_GZIP_KIB = 298
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -30,8 +30,10 @@ const SCRIPT_GZIP_KIB = 296
 // then to 872 KiB for SQL-suite arity and type validation (zero-argument calls, transform, UUID functions, aggregate parameters),
 // then to 875 KiB for exact binary strings in hashes and bit operations, IN tuple rows and IPv6 byte paths,
 // then to 910 KiB for the SQL-suite function families (iceberg partitions, maps, snowflake ids, punycode/IDNA,
-// tumbling/hop windows), the any/all subquery operators and version-aware CAST/aggregate result types.
-const SOURCE_KIB = 910
+// tumbling/hop windows), the any/all subquery operators and version-aware CAST/aggregate result types,
+// then to 928 KiB for the collation-aware ORDER BY, date_bin/time_bucket, greatCircleDistance, UUIDv7,
+// flatten, literal-container integer narrowing and the remaining text/date validation rules.
+const SOURCE_KIB = 928
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

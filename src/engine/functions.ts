@@ -13,6 +13,7 @@ import {
   dt64Precision,
   enumValues,
   hasNullable,
+  hasWideInt,
   INT_BITS,
   inner,
   intType,
@@ -31,6 +32,7 @@ import {
   isTuple,
   isUnsigned,
   makeNullable,
+  narrowWide,
   stripLC,
   stripNullable,
   supertype,
@@ -262,7 +264,8 @@ export function arithmeticType(op: string, a: CHType, b: CHType, major = 99): CH
     case 'divide':
       return F64
     case 'intDiv':
-      if (anyFloat) return intType(signedX || signedY, 64)
+      // A float operand makes the result signed; the width still comes from the first argument
+      // (intDiv(1, 0.3) is Int8, intDiv(1., 0.3) is Int64).
       return intType(signedX || signedY, bits(x))
     case 'modulo':
       if (anyFloat) return F64
@@ -775,8 +778,10 @@ function compileLike(pattern: string, flags: string): RegExp {
   let re = ''
   for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i] as string
-    if (c === '\\' && i + 1 < pattern.length) {
-      re += (pattern[++i] as string).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+    // The server only treats a backslash as an escape before %, _ or another backslash.
+    if (c === '\\' && i + 1 >= pattern.length) throw new CHError(25, 'Cannot parse escape sequence at the end of LIKE pattern')
+    if (c === '\\' && /[%_\\]/.test(pattern[i + 1] ?? '')) {
+      re += `\\${pattern[++i]}`
     } else if (c === '%') re += '[\\s\\S]*'
     else if (c === '_') re += '[\\s\\S]'
     else re += c.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
@@ -1753,7 +1758,10 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       // A time zone argument makes an epoch-seconds number a local date.
       const tz = argText(a[1])
       if (tz !== undefined && n >= 65536) return Math.floor((n + tzOffset(n, tz)) / DAY)
-      return n < 65536 ? n : Math.floor(n / DAY)
+      if (n < 65536) return n
+      // 26.x wraps the number as UInt32 before taking the day; earlier versions did not.
+      if (Number.parseInt(env.version, 10) < 26) return Math.floor(n / DAY)
+      return Math.floor((typeof v[0] === 'bigint' ? Number(BigInt.asUintN(32, v[0])) : n >>> 0) / DAY)
     },
   },
   toDateTime: {
@@ -2202,6 +2210,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       // the replacement values; no common type means ClickHouse rejects the call.
       const tx = (a[0] as Arg).type
       if (isDecimal(tx)) return tx
+      // A Decimal replacement array keeps its own type: the source does not widen its precision.
+      if (isDecimal(inner(bare((a[2] as Arg).type)))) return inner(bare((a[2] as Arg).type))
       const common = supertype([inner(bare((a[2] as Arg).type)), tx])
       if (!common) throw illegal('transform', tx, 1)
       return common
@@ -2465,14 +2475,50 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
     run: (v) => (v[0] as unknown[]).map((x) => (x === null ? null : -toNumber(x))),
   },
-  array: { ret: (a) => ({ base: 'Array', args: [supertype(a.map((x) => x.type)) ?? S] }), run: (v) => v, nulls: 'skip' },
+  array: {
+    ret: (a) => {
+      const el = supertype(a.map((x) => x.type)) ?? S
+      const narrow = a.every((x) => x.konst) && !a.some((x) => hasWideInt(x.type))
+      return {
+        base: 'Array',
+        args: [
+          narrow
+            ? narrowWide(
+                el,
+                a.map((x) => x.value)
+              )
+            : el,
+        ],
+      }
+    },
+    run: (v) => v,
+    nulls: 'skip',
+  },
   map: {
     // A NULL value is a NULL map element, not a NULL map.
     nulls: 'skip',
-    ret: (a) => ({
-      base: 'Map',
-      args: [supertype(a.filter((_, i) => i % 2 === 0).map((x) => x.type)) ?? S, supertype(a.filter((_, i) => i % 2 === 1).map((x) => x.type)) ?? S],
-    }),
+    ret: (a) => {
+      const all = a.every((x) => x.konst) && !a.some((x) => hasWideInt(x.type))
+      const k = supertype(a.filter((_, i) => i % 2 === 0).map((x) => x.type)) ?? S
+      const val = supertype(a.filter((_, i) => i % 2 === 1).map((x) => x.type)) ?? S
+      return {
+        base: 'Map',
+        args: [
+          all
+            ? narrowWide(
+                k,
+                a.filter((_, i) => i % 2 === 0).map((x) => x.value)
+              )
+            : k,
+          all
+            ? narrowWide(
+                val,
+                a.filter((_, i) => i % 2 === 1).map((x) => x.value)
+              )
+            : val,
+        ],
+      }
+    },
     run: (v) => {
       const m = new Map()
       for (let i = 0; i + 1 < v.length; i += 2) m.set(v[i], v[i + 1])
@@ -2542,6 +2588,107 @@ FUNCTIONS.intDivOrZero = {
       return n === 0 ? 0 : Math.trunc(toNumber(x) / n)
     })
   },
+}
+
+/** Element-wise intDiv/modulo of a tuple with a tuple or a number; OrZero turns a zero divisor into 0. */
+function tupleByNumber(name: string, op: string, byNumber: boolean, orZero: boolean): ScalarDef {
+  const base = arith(op)
+  return zeroArg(
+    {
+      ret: (a, env) => {
+        if (a.length !== 2) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}, should be 2`)
+        const t0 = bare((a[0] as Arg).type)
+        const t1 = bare((a[1] as Arg).type)
+        if (byNumber ? t0.base !== 'Tuple' : t0.base !== 'Tuple' && t1.base !== 'Tuple') throw illegal(name, (a[0] as Arg).type, 1)
+        const major = Number.parseInt(env?.version ?? '', 10)
+        const e0 = t0.base === 'Tuple' ? tupleElements(t0) : null
+        const e1 = t1.base === 'Tuple' ? tupleElements(t1) : null
+        const els = e0 ?? (e1 as NonNullable<typeof e1>)
+        return {
+          base: 'Tuple',
+          args: els.map((_e, i) =>
+            arithmeticType(op, e0 ? (e0[i] as { type: CHType }).type : (a[0] as Arg).type, e1 ? (e1[i] as { type: CHType }).type : (a[1] as Arg).type, major)
+          ),
+        }
+      },
+      run: (v, a, ret, env) => {
+        const div = v[1]
+        const zero = (d: unknown) => Number(d) === 0
+        if (orZero && (Array.isArray(div) ? div.some(zero) : zero(div))) {
+          const xs = Array.isArray(v[0]) ? (v[0] as unknown[]) : null
+          if (!xs) return 0
+          return xs.map((x, i) => {
+            const d = Array.isArray(div) ? div[i] : div
+            return zero(d) ? 0 : Math.trunc(toNumber(x) / Number(d))
+          })
+        }
+        return base.run!(v, a, ret, env)
+      },
+    },
+    (env) => (name === 'tupleIntDivOrZero' && Number.parseInt(env?.version ?? '', 10) >= 26 ? 35 : 42)
+  )
+}
+
+/** date_bin/time_bucket: toStartOfInterval anchored at an origin (the epoch by default). */
+function intervalBin(): ScalarDef {
+  const base = FUNCTIONS.toStartOfInterval as ScalarDef
+  return {
+    args: [2, 3],
+    ret: (a, env) => {
+      if (a.length < 2) throw new CHError(42, "Number of arguments for function date_bin doesn't match: passed 0")
+      const st = base.ret(a.slice(0, 2), env)
+      return a[2] ? (supertype([st, (a[2] as Arg).type]) ?? st) : st
+    },
+    run: (v, a, ret, env) => {
+      if (v.length < 3) return base.run(v, a, ret, env)
+      const t = bare((a[0] as Arg).type)
+      const ot = bare((a[2] as Arg).type)
+      const it = (a[1] as Arg).type
+      const kind = bare(it).base.replace(/^Interval/, '')
+      const count = toNumber(v[1])
+      const tz = typeTimezone(t) ?? argText(a[2]) ?? env.tz
+      const x = toEpochSeconds(v[0], t, tz)
+      const o = toEpochSeconds(v[2], ot, tz)
+      // The origin keeps its own units (days for a Date); comparisons are in seconds.
+      const at = (units: number) => addInterval(toNumber(v[2]), ot, units, it, 1, ret, tz)
+      const secs = (z: number) => (isDate(ret) ? z * DAY : z)
+      if (CAL_UNITS.has(kind)) {
+        const cx = civil(x, tz)
+        const co = civil(o, tz)
+        const perUnit = kind === 'Year' ? 12 : kind === 'Quarter' ? 3 : 1
+        let units = Math.floor(((cx.y - co.y) * 12 + (cx.m - co.m)) / perUnit)
+        while (units > 0 && secs(at(units)) > x) units--
+        return at(Math.floor(units / count) * count)
+      }
+      let units = Math.floor((x - o) / intervalSeconds(it))
+      units = Math.floor(units / count) * count
+      return at(units)
+    },
+  }
+}
+
+let uuidLastMs = -1
+let uuidCounter = 0 /** UUIDv7 with a monotonic counter, so calls in the same millisecond still compare in call order. */
+const uuidV7Run: NonNullable<ScalarDef['run']> = (v) => {
+  const ms = Math.floor(toNumber(v[0]) * 1000)
+  if (ms === uuidLastMs) uuidCounter++
+  else {
+    uuidLastMs = ms
+    uuidCounter = 0
+  }
+  const bytes = new Uint8Array(16)
+  let t = ms
+  for (let i = 5; i >= 0; i--) {
+    bytes[i] = t & 0xff
+    t = Math.floor(t / 256)
+  }
+  const counter = uuidCounter & 0xfff
+  bytes[6] = 0x70 | (counter >> 8)
+  bytes[7] = counter & 0xff
+  bytes[8] = 0x80 | Math.floor(Math.random() * 0x40)
+  for (let i = 9; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256)
+  const h = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
 }
 
 const MORE_FUNCTIONS: Record<string, ScalarDef> = {
@@ -2721,6 +2868,78 @@ const MORE_FUNCTIONS: Record<string, ScalarDef> = {
   // The zero-argument error is 35 here, and the element-wise work is the ordinary arithmetic.
   tupleIntDiv: zeroArg(arith('intDiv'), (env) => (Number.parseInt(env?.version ?? '', 10) < 26 ? 42 : 35)),
   tupleModulo: zeroArg(arith('modulo'), (env) => (Number.parseInt(env?.version ?? '', 10) < 26 ? 42 : 35)),
+  tupleIntDivOrZero: tupleByNumber('tupleIntDivOrZero', 'intDiv', false, true),
+  tupleIntDivByNumber: tupleByNumber('tupleIntDivByNumber', 'intDiv', true, false),
+  tupleIntDivOrZeroByNumber: tupleByNumber('tupleIntDivOrZeroByNumber', 'intDiv', true, true),
+  tupleModuloByNumber: tupleByNumber('tupleModuloByNumber', 'modulo', true, false),
+  timeDiff: {
+    args: [2, 2],
+    ret: fixed(I64),
+    run: (v, a, _r, env) =>
+      Math.floor(toEpochSeconds(v[1], (a[1] as Arg).type, typeTimezone((a[1] as Arg).type) ?? env.tz)) -
+      Math.floor(toEpochSeconds(v[0], (a[0] as Arg).type, typeTimezone((a[0] as Arg).type) ?? env.tz)),
+  },
+  greatCircleDistance: {
+    args: [4, 4],
+    ret: (a, env) => {
+      if (a.length !== 4) throw new CHError(42, `Number of arguments for function greatCircleDistance doesn't match: passed ${a.length}, should be 4`)
+      a.forEach((x, i) => {
+        if (!isInt(x.type) && !isFloat(x.type)) throw illegal('greatCircleDistance', x.type, i + 1)
+      })
+      // 23.3 returned Float32.
+      return Number.parseInt(env?.version ?? '', 10) < 24 ? T('Float32') : F64
+    },
+    run: (v) => {
+      // Spherical distance in meters (Earth radius 6371 km).
+      const [lon1, lat1, lon2, lat2] = v.map((x) => (toNumber(x) * Math.PI) / 180) as [number, number, number, number]
+      const dLat = lat2 - lat1
+      const dLon = lon2 - lon1
+      const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2
+      return 2 * 6371000 * Math.asin(Math.sqrt(h))
+    },
+  },
+  // date_bin / time_bucket: toStartOfInterval anchored at an origin (the epoch by default).
+  date_bin: intervalBin(),
+  time_bucket: intervalBin(),
+  current_schemas: {
+    ret: (a) => {
+      if (a.length !== 1) throw new CHError(42, `Number of arguments for function current_schemas doesn't match: passed ${a.length}, should be 1`)
+      if (bare((a[0] as Arg).type).base !== 'Bool') throw illegal('current_schemas', (a[0] as Arg).type)
+      return { base: 'Array', args: [S] }
+    },
+    run: () => ['default'],
+  },
+  // flatten/arrayFlatten: nested arrays become one flat array.
+  flatten: {
+    args: [1, 1],
+    ret: (a) => {
+      const t = bare((a[0] as Arg).type)
+      if (!isArray(t)) throw illegal('flatten', t)
+      let el = inner(t)
+      while (bare(el).base === 'Array') el = inner(bare(el))
+      return { base: 'Array', args: [el] }
+    },
+    run: (v, a) => {
+      const out: unknown[] = []
+      const go = (x: unknown, t: CHType): void => {
+        const b = bare(t)
+        if (b.base === 'Array' && Array.isArray(x)) for (const y of x) go(y, inner(b))
+        else out.push(x)
+      }
+      go(v[0], (a[0] as Arg).type)
+      return out
+    },
+  },
+  // UUIDv7: a 48-bit millisecond timestamp, a version nibble, a monotonic counter and random bits.
+  dateTimeToUUIDv7: {
+    ret: (a) => {
+      if (a.length !== 1) throw new CHError(42, `Number of arguments for function dateTimeToUUIDv7 doesn't match: passed ${a.length}, should be 1`)
+      if (!isDateTime((a[0] as Arg).type) && !isDateTime64((a[0] as Arg).type)) throw illegal('dateTimeToUUIDv7', (a[0] as Arg).type)
+      return T('UUID')
+    },
+    run: uuidV7Run,
+    stateful: () => uuidV7Run,
+  },
   printf: {
     ret: (a) => {
       if (!a.length) throw new CHError(42, "Number of arguments for function printf doesn't match: passed 0")
@@ -2855,6 +3074,29 @@ const MORE_FUNCTIONS: Record<string, ScalarDef> = {
   },
 }
 Object.assign(FUNCTIONS, MORE_FUNCTIONS)
+FUNCTIONS.arrayFlatten = FUNCTIONS.flatten as ScalarDef
+FUNCTIONS.OCTET_LENGTH = { ...(FUNCTIONS.length as ScalarDef) }
+// The region functions need the geobase dictionary; the recorded servers have none configured.
+for (const name of [
+  'regionToName',
+  'regionToCity',
+  'regionToArea',
+  'regionToDistrict',
+  'regionToCountry',
+  'regionToContinent',
+  'regionToTopContinent',
+  'regionToPopulation',
+  'regionIn',
+  'regionHierarchy',
+])
+  FUNCTIONS[name] = {
+    ret: () => {
+      throw new CHError(156, `Function ${name} requires the geobase dictionary, which is not configured`)
+    },
+    run: () => {
+      throw new CHError(156, `Function ${name} requires the geobase dictionary, which is not configured`)
+    },
+  }
 
 /**
  * [min, max, array positions] of functions whose result-type rule would crash on a missing or mistyped argument; the check
@@ -2976,6 +3218,7 @@ export const CASE_INSENSITIVE = new Set([
   'lower',
   'upper',
   'length',
+  'octet_length',
   'abs',
   'floor',
   'ceil',
@@ -2993,6 +3236,9 @@ export const CASE_INSENSITIVE = new Set([
   'ucase',
   'locate',
   'datediff',
+  'timediff',
+  'date_bin',
+  'time_bucket',
   'log10',
   'log',
   'sqrt',

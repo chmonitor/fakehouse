@@ -1092,7 +1092,7 @@ function pairs(f: (m: N6) => number, matrix = false): AggDef {
 }
 
 const CI_AGG = new Set(['count', 'sum', 'avg', 'min', 'max', 'any', 'median'])
-const ALIASES: Record<string, string> = { countDistinct: 'uniqExact', COUNTDISTINCT: 'uniqExact', first_value: 'any', last_value: 'anyLast' }
+const ALIASES: Record<string, string> = { countDistinct: 'uniqExact', COUNTDISTINCT: 'uniqExact', first_value: 'any', last_value: 'anyLast', any_value: 'any' }
 
 export interface ResolvedAgg {
   base: string
@@ -1112,7 +1112,7 @@ export function resolveAggregate(name: string): ResolvedAgg | null {
   const combos: string[] = []
   let rest = name
   for (let guard = 0; guard < 6; guard++) {
-    const alias = ALIASES[rest] ?? (rest.toLowerCase() === 'countdistinct' ? 'uniqExact' : undefined)
+    const alias = ALIASES[rest] ?? ALIASES[rest.toLowerCase()] ?? (rest.toLowerCase() === 'countdistinct' ? 'uniqExact' : undefined)
     const def = baseAgg(alias ?? rest)
     if (def) return { base: alias ?? rest, def, combinators: combos.reverse() }
     const m = /(If|Distinct|OrNull|OrDefault|Array|ForEach|State|Merge|SimpleState|Resample)$/.exec(rest)

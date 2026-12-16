@@ -252,6 +252,66 @@ export function defaultValue(t: CHType): unknown {
   }
 }
 
+/** Does the type contain an integer wider than 64 bits (an explicit Int128/Int256)? */
+export function hasWideInt(t: CHType): boolean {
+  const b = bare(t)
+  if (isInt(b) && (INT_BITS[b.base] ?? 64) > 64) return true
+  return b.args.some((a) => 'base' in a && hasWideInt(a))
+}
+
+/** A literal container narrows a 128/256-bit integer type when every value fits in 64 bits. */
+export function narrowWide(t: CHType, values: unknown[]): CHType {
+  const b = bare(t)
+  // Only a 128-bit type narrows: an explicit Int256 stays Int256 even when the values are small.
+  if (b.base === 'Int128') {
+    const nums: bigint[] = []
+    const ok = values.every((v) => {
+      if (typeof v === 'bigint') return Boolean(nums.push(v))
+      if (typeof v === 'number' && Number.isInteger(v)) return Boolean(nums.push(BigInt(v)))
+      return v === null || v === undefined
+    })
+    if (!ok || !nums.length) return t
+    const min = nums.reduce((x, y) => (x < y ? x : y))
+    const max = nums.reduce((x, y) => (x > y ? x : y))
+    if (min >= -9223372036854775808n && max <= 9223372036854775807n) return T('Int64')
+    if (min >= 0n && max <= 18446744073709551615n) return T('UInt64')
+    return t
+  }
+  if (b.base === 'Array')
+    return {
+      base: 'Array',
+      args: [
+        narrowWide(
+          inner(b),
+          values.flatMap((v) => (Array.isArray(v) ? v : []))
+        ),
+      ],
+    }
+  if (b.base === 'Tuple')
+    return {
+      base: 'Tuple',
+      args: tupleElements(b).map((e, i) => {
+        const narrowed = narrowWide(
+          e.type,
+          values.map((v) => (Array.isArray(v) ? v[i] : v))
+        )
+        return e.name ? { field: e.name, type: narrowed } : narrowed
+      }),
+    }
+  if (b.base === 'Map') {
+    const ks: unknown[] = []
+    const vs: unknown[] = []
+    for (const v of values)
+      if (v instanceof Map)
+        for (const [k, x] of v) {
+          ks.push(k)
+          vs.push(x)
+        }
+    return { base: 'Map', args: [narrowWide(inner(b, 0), ks), narrowWide(inner(b, 1), vs)] }
+  }
+  return t
+}
+
 /** Smallest integer type holding a literal, as ClickHouse types number literals. */
 export function literalIntType(v: number | bigint): CHType {
   const n = typeof v === 'bigint' ? v : BigInt(v)

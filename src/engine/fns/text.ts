@@ -77,6 +77,43 @@ function rx(p: string, flags = 'u'): RegExp {
   return r
 }
 
+/**
+ * RE2 reads a lone `)`, `]`, `{` or `}` as a literal (POSIX-style), while JS
+ * rejects them in unicode mode. Escape only the closers that open nothing.
+ */
+function literalsForJs(p: string): string {
+  let out = ''
+  const stack: string[] = []
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i] as string
+    if (c === '\\') {
+      out += c + (p[i + 1] ?? '')
+      i++
+    } else if (stack[stack.length - 1] === '[') {
+      if (c === ']') stack.pop()
+      out += c
+    } else if (c === '[' || c === '(') {
+      stack.push(c)
+      out += c
+    } else if (c === ')') {
+      // RE2 stops at an unmatched ')': what came before it is the pattern.
+      if (stack.pop() === '(') out += c
+      else return out
+    } else if (c === ']') {
+      out += '\\]'
+    } else if (c === '{') {
+      const m = /^\{\d+(,\d*)?\}/.exec(p.slice(i))
+      if (m) {
+        out += m[0]
+        i += m[0].length - 1
+      } else out += '\\{'
+    } else if (c === '}') {
+      out += '\\}'
+    } else out += c
+  }
+  return out
+}
+
 /** Unsigned bit pattern of a number as stored in its column type (two's complement for signed, IEEE bits for floats). */
 function bitsOf(x: unknown, t: CHType): bigint {
   const b = bare(t)
@@ -97,10 +134,23 @@ const units = (utf8: boolean) =>
     : ([(s: string) => Array.from(enc.encode(s)), (a: unknown[]) => dec.decode(Uint8Array.from(a as number[]))] as const)
 
 /** Text before the count-th delimiter (after the |count|-th from the end when negative). */
-function substringIndex(): ScalarDef {
+function substringIndex(utf8 = false): ScalarDef {
   return {
     args: [3, 3],
-    ret: strs('substringIndex', S, 0, 1),
+    ret: (a) => {
+      const ret = strs('substringIndex', S, 0, 1)(a)
+      const count = a[2]?.type
+      if (count && !isNothing(count) && !(isInt(bare(count)) && (INT_BITS[bare(count).base] ?? 64) <= 64))
+        throw new CHError(43, `Illegal type ${typeToString(count)} of argument #3 of function substringIndex`)
+      const needle = a[1]
+      if (needle && !isNothing(needle.type)) {
+        if (!needle.konst) throw new CHError(44, 'Illegal column of argument #2 of function substringIndex')
+        const n = str(needle.value)
+        if ((utf8 ? [...n].length : enc.encode(n).length) !== 1)
+          throw new CHError(36, `Invalid arguments of function substringIndex: separator must be a single character`)
+      }
+      return ret
+    },
     run: (v) => {
       const parts = str(v[0]).split(str(v[1]))
       const n = toNumber(v[2])
@@ -324,15 +374,23 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
   },
   splitByRegexp: {
     args: [2, 3],
-    ret: (a) => typed('splitByRegexp', strs('splitByRegexp', AS, 0, 1)(a), isInt, 2)(a),
-    run: (v) => {
+    ret: (a, env) => {
+      const first = a[0]?.type
+      if (first && !isNothing(first) && !isStringType(first) && Number.parseInt(env?.version ?? '', 10) >= 24)
+        throw new CHError(44, `Illegal column of argument #1 of function splitByRegexp`)
+      return typed('splitByRegexp', strs('splitByRegexp', AS, 0, 1)(a, env), isInt, 2)(a, env)
+    },
+    run: (v, _a, _r, env) => {
       const s = str(v[1])
       const max = v[2] === undefined ? 0 : toNumber(v[2])
       const out: string[] = []
+      const p = str(v[0])
+      // Before 26.x a pattern with a trailing backslash matched nothing instead of failing to compile.
+      if (/(^|[^\\])(\\\\)*\\$/.test(p) && Number.parseInt(env.version, 10) < 26) return [s]
       if (!v[0]) out.push(...s)
       else {
         let from = 0
-        for (const m of s.matchAll(rx(str(v[0]), 'gu'))) {
+        for (const m of s.matchAll(rx(literalsForJs(p), 'gu'))) {
           if (!m[0]) continue
           out.push(s.slice(from, m.index))
           from = (m.index as number) + m[0].length
@@ -344,7 +402,7 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   substringIndex: substringIndex(),
-  substringIndexUTF8: substringIndex(),
+  substringIndexUTF8: substringIndex(true),
   SUBSTRING_INDEX: substringIndex(),
   repeat: { args: [2, 2], ret: strs('repeat', S, 0), run: (v) => str(v[0]).repeat(Math.max(0, toNumber(v[1]))), lc: true },
   leftPad: pad(true, false),

@@ -545,17 +545,3 @@ MATH_FUNCTIONS.sqr = {
     return wrap(ret, bitsOf(ret), n * n)
   },
 }
-
-MATH_FUNCTIONS.tupleIntDivOrZero = {
-  ret: (a, env) => {
-    if (a.length !== 2)
-      throw new CHError(
-        a.length < 2 && Number.parseInt(env?.version ?? '', 10) >= 26 ? 35 : 42,
-        `Number of arguments for function tupleIntDivOrZero doesn't match: passed ${a.length}, should be 2`
-      )
-    if (!isTuple((a[0] as Arg).type)) throw new CHError(43, `Illegal type ${typeToString((a[0] as Arg).type)} of argument #1 of function tupleIntDivOrZero`)
-    return { base: 'Tuple', args: (bare((a[0] as Arg).type).args as CHType[]).map(() => T('Int64')) }
-  },
-  run: (v) =>
-    (v[0] as number[]).map((x, i) => (Number(Array.isArray(v[1]) ? v[1][i] : v[1]) === 0 ? 0 : Math.trunc(x / Number(Array.isArray(v[1]) ? v[1][i] : v[1])))),
-}

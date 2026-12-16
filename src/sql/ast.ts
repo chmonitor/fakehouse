@@ -37,6 +37,8 @@ export interface OrderItem {
   e: Expr
   desc: boolean
   nullsFirst?: boolean
+  /** COLLATE 'locale': compare strings with that locale's collation. */
+  collate?: string
   fill?: { from?: Expr; to?: Expr; step?: Expr }
 }
 
