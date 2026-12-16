@@ -214,10 +214,15 @@ function tableFunction(ref: TableRef & { k: 'func' }, s: Session, ctes: Map<stri
   switch (name.toLowerCase()) {
     case 'numbers':
     case 'numbers_mt': {
+      // 23.3 needs at least one argument and takes at most two; the empty and stepped forms came in 24.
+      const old = s.version.major < 24
+      if (old && (args.length === 0 || args.length > 2)) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${args.length}`)
       const a = args.map((x) => toNumber(constArg(x, s)))
       const start = a.length > 1 ? (a[0] as number) : 0
       const count = a.length > 1 ? a[1] : a[0]
       const step = a.length > 2 ? (a[2] as number) : 1
+      // A zero step is an arity error in 23.3 and bad arguments from 24 on.
+      if (!step) throw new CHError(old ? 42 : 36, 'Third argument of function numbers must not be zero')
       // numbers() with no arguments is unbounded; LIMIT is what bounds it. With a step the count
       // spans the range [start, start+count), so it yields count/step rows.
       const rows = a.length > 2 ? Math.ceil((count ?? 0) / step) : (count ?? hint ?? 1_000_000)
@@ -226,6 +231,7 @@ function tableFunction(ref: TableRef & { k: 'func' }, s: Session, ctes: Map<stri
     }
     case 'zeros':
     case 'zeros_mt': {
+      if (s.version.major < 24 && args.length === 0) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
       const count = args.length ? toNumber(constArg(args[0], s)) : undefined
       const n = Math.min(count ?? hint ?? 1_000_000, 1_000_000)
       return { cols: [{ name: 'zero', type: T('UInt8'), quals: [] }], rows: Array.from({ length: n }, () => [0]) }

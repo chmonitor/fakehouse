@@ -219,8 +219,9 @@ const KINDS: Record<string, (t: CHType, first: CHType) => boolean> = {
   x: () => true,
 }
 
-function checkArgs(name: string, sig: string, args: CHType[], params: unknown[]) {
+function checkArgs(name: string, sig: string, args: CHType[], params: unknown[], version = '') {
   const [, early, body = '', win, pc, pn] = /^(!?)([a-z?*]*)(#?)(?:([:;])(\d))?/.exec(sig) as string[]
+  const major = Number.parseInt(version, 10) || 0
   const ks: string[] = []
   let min = 0
   let max = 0
@@ -244,6 +245,12 @@ function checkArgs(name: string, sig: string, args: CHType[], params: unknown[])
     if (j >= 0) throw new CHError(43, `Illegal type ${typeToString(args[j] as CHType)} of argument #${j + 1} for aggregate function ${name}`)
   }
   if (early) kinds()
+  // A window-only function called outside OVER is a bad-argument error before 26,
+  // where rank/denseRank instead report the argument count.
+  if (win && major && (major < 24 || (major < 26 && /^(rank|denseRank)$/.test(name))))
+    throw new CHError(36, `Window function ${name} can only be used with OVER`)
+  if (win && major >= 26 && /^(rank|denseRank)$/.test(name))
+    throw new CHError(42, `Number of arguments for aggregate function ${name} doesn't match: passed ${args.length}`)
   if (args.length < min || args.length > max) throw new CHError(42, `Number of arguments for aggregate function ${name} doesn't match: passed ${args.length}`)
   kinds()
   if (params.length < Number(pn ?? 0)) throw new CHError(pc === ';' ? 36 : 42, `Aggregate function ${name} requires ${pn} parameters`)
@@ -696,8 +703,17 @@ function expDecayed(kind: 'sum' | 'count' | 'avg' | 'max'): AggDef {
     return kind === 'sum' ? sum : kind === 'count' ? weight : kind === 'avg' ? (weight ? sum / weight : Number.NaN) : max
   }
   const def: AggDef = {
-    a: kind === 'count' ? 'x:1' : 'xx:1',
-    ret: () => F64,
+    // A missing value/time pair is bad arguments before 24, an arity error after.
+    a: 'x?x:0',
+    ret: (args, params, env) => {
+      const old = Number.parseInt(env?.version ?? '', 10) < 24
+      // Before 24 a missing parameter or argument is bad arguments; after, an error 42.
+      if (!params.length) throw new CHError(old ? 36 : 42, `Aggregate function exponentialTimeDecayed${kind} requires 1 parameter`)
+      // Count weighs each row by 1, so its time is the only argument.
+      if (args.length < (kind === 'count' ? 1 : 2))
+        throw new CHError(old ? 36 : 42, `Aggregate function exponentialTimeDecayed${kind} requires ${kind === 'count' ? 1 : 2} arguments`)
+      return F64
+    },
     run: (rows, params) => fold(rows, toNumber(params[0])),
   }
   // Sum, count and average are plain add/remove terms; max has no cheap removal.
@@ -1155,7 +1171,7 @@ export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[],
     case undefined: {
       // An argument that is only NULL makes every aggregate but count and uniq NULL.
       if (!/^(count|uniq)/.test(r.base) && args.some((t) => hasNullable(t) && isNothing(t))) return T('Nullable(Nothing)')
-      checkArgs(r.base, r.def.a ?? 'x', args.map(stripLC), params)
+      checkArgs(r.base, r.def.a ?? 'x', args.map(stripLC), params, env?.version)
       const ret = r.def.ret(
         args.map((t) => (r.def.nullAware ? t : stripNullable(t))),
         params,

@@ -45,7 +45,7 @@ import {
 } from '../types'
 import { type ClickHouseVersion, meetsMinVersion } from '../versions'
 import { AggState, aggregateType, type ResolvedAgg, resolveAggregate, runAggregate, stateOf, stateRows } from './aggregates'
-import { type Arg, CASE_INSENSITIVE, defaultFor, type Env, lookupFunction } from './functions'
+import { type Arg, CASE_INSENSITIVE, defaultFor, type Env, lookupFunction, rejectsZeroArgs } from './functions'
 import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError, unknownSetting } from './messages'
 import { exprName } from './naming'
 import { valueText } from './text'
@@ -439,6 +439,7 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     value: a.konst ? evalConst(a) : undefined,
   }))
   if (!skip && onlyNull) return konst(T('Nullable(Nothing)'), null)
+  if (args.length === 0 && rejectsZeroArgs(name, sc.s.env.version)) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
   if (args.length && def.args && (args.length < def.args[0] || args.length > def.args[1]))
     throw new CHError(
       42,

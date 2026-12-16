@@ -33,6 +33,12 @@ function check(fn: string, a: Arg[], n: number) {
   })
 }
 
+/** Bit operations take integers only; a Float argument is an illegal type. */
+const noFloat = (fn: string, a: Arg[]) => {
+  const j = a.findIndex((x) => isFloat(bare(x.type)))
+  if (j >= 0) throw new CHError(43, `Illegal type ${typeToString((a[j] as Arg).type)} of argument #${j + 1} of function ${fn}`)
+}
+
 const bitsOf = (t: CHType) => (bare(t).base === 'Bool' ? 8 : isFloat(t) ? (bare(t).base === 'Float32' ? 32 : 64) : (INT_BITS[bare(t).base] as number))
 const signed = (t: CHType) => isFloat(t) || (isInt(t) && !isUnsigned(t))
 /** Integer type a bit operation works in: floats become signed integers of their width, Bool becomes UInt8. */
@@ -153,6 +159,7 @@ for (const [name, f] of Object.entries(BIT2)) {
       if (a.length === 2 && a.every((x) => bare(x.type).base === 'FixedString' && typeToString(bare(x.type)) === typeToString(bare((a[0] as Arg).type))))
         return bare((a[0] as Arg).type)
       check(name, a, 2)
+      noFloat(name, a)
       return intType(
         a.some((x) => signed(x.type)),
         Math.max(...a.map((x) => bitsOf(x.type)))
@@ -203,6 +210,7 @@ for (const [name, f] of Object.entries(SHIFT)) {
       if (a.length === 2 && bare((a[0] as Arg).type).base === 'String') return T('String')
       if (a.length === 2 && bare((a[0] as Arg).type).base === 'FixedString') return bare((a[0] as Arg).type)
       check(name, a, 2)
+      noFloat(name, a)
       // The result is as wide as the widest operand, the shift count included.
       return intType(
         a.some((x) => signed(x.type)),
@@ -253,6 +261,7 @@ for (const [name, f] of [
 MATH_FUNCTIONS.bitTest = {
   ret: (a) => {
     check('bitTest', a, 2)
+    noFloat('bitTest', a)
     return T('UInt8')
   },
   run: (v) => Number((big(v[0]) >> big(v[1])) & 1n),
@@ -269,9 +278,12 @@ for (const [name, base] of [
       return T('UInt64')
     },
     run: (v, _a, _r, env) => {
+      const major = Number.parseInt(env.version, 10)
+      // 25.8 made NaN an argument error; earlier it fell through to the shift.
+      if (Number.isNaN(toNumber(v[0])) && (major > 25 || (major === 25 && Number.parseInt(env.version.split('.')[1] ?? '0', 10) >= 8)))
+        throw new CHError(36, `Argument for function ${name} cannot be NaN`)
       if (base === 10n && Number.isNaN(toNumber(v[0]))) return narrow(0n)
       const n = big(v[0])
-      const major = Number.parseInt(env.version, 10)
       const max = 2n ** 64n - 1n
       // 2^n: before 25 the shift count wraps modulo 64, 25 gives 0 from 64 up and 26 saturates. 10^n has no entry past 19.
       if (base === 2n) return narrow(major < 25 ? 1n << BigInt.asUintN(6, n) : n < 0n ? 0n : n >= 64n ? (major < 26 ? 0n : max) : 1n << n)

@@ -162,12 +162,15 @@ export const CONVERT_FUNCTIONS: Record<string, ScalarDef> = {
       need(a)
       return T('Date32')
     },
-    run: (v, a) =>
-      (typeof v[0] === 'string'
-        ? parseDate(v[0])
-        : bare((a[0] as Arg).type).base.startsWith('DateTime')
-          ? Math.floor(toNumber(v[0]) / DAY)
-          : Math.trunc(toNumber(v[0]))) ?? 0,
+    run: (v, a) => {
+      if (typeof v[0] === 'string') {
+        const d = parseDate(v[0])
+        if (d === null) throw new CHError(6, `Cannot parse string '${v[0]}' as Date32`)
+        return d
+      }
+      if (bare((a[0] as Arg).type).base.startsWith('DateTime')) return Math.floor(toNumber(v[0]) / DAY)
+      return Math.trunc(toNumber(v[0]))
+    },
   },
   bin: {
     ret: (a) => {
@@ -879,11 +882,36 @@ CONVERT_FUNCTIONS.UUIDNumToString = {
 CONVERT_FUNCTIONS.UUIDToNum = {
   ret: (a) => {
     need(a)
+    if (a.length > 2) throw new CHError(42, `Number of arguments doesn't match: passed ${a.length}, should be 1 or 2`)
+    if (bare((a[0] as Arg).type).base !== 'UUID') throw bad('UUIDToNum', (a[0] as Arg).type, 1)
+    const variant = a[1] as Arg | undefined
+    if (variant) {
+      if (!variant.konst) throw new CHError(44, 'Second argument of function UUIDToNum must be constant')
+      if (!isInt(bare(variant.type))) throw bad('UUIDToNum', variant.type, 2)
+      if (toNumber(variant.value) < 1 || toNumber(variant.value) > 2) throw new CHError(69, 'Second argument of function UUIDToNum must be 1 or 2')
+    }
     return FS16
   },
   run: (v) => {
     const b = ((uuidOf(String(v[0])) ?? '').replace(/-/g, '').match(/../g) ?? []).map((x) => Number.parseInt(x, 16))
     return chars(v[1] === 2 ? swapGroups(b) : b)
+  },
+}
+CONVERT_FUNCTIONS.UUIDv7ToDateTime = {
+  ret: (a) => {
+    need(a)
+    if (a.length > 2) throw new CHError(42, `Number of arguments doesn't match: passed ${a.length}, should be 1 or 2`)
+    if (bare((a[0] as Arg).type).base !== 'UUID') throw bad('UUIDv7ToDateTime', (a[0] as Arg).type, 1)
+    const zone = a[1] as Arg | undefined
+    if (!zone) return T('DateTime64(3)')
+    // A non-string or non-constant zone is an illegal column, not a bad time zone.
+    if (!isStringType(bare(zone.type)) || !zone.konst) throw new CHError(44, 'Second argument of function UUIDv7ToDateTime must be constant string')
+    return T(`DateTime64(3, '${String(zone.value)}')`)
+  },
+  // The first 48 bits of a v7 UUID are unix milliseconds; other versions give the epoch.
+  run: (v) => {
+    const hex = String(v[0]).replace(/-/g, '')
+    return Number.parseInt(hex[12] as string, 16) === 7 ? Number.parseInt(hex.slice(0, 12), 16) / 1000 : 0
   },
 }
 CONVERT_FUNCTIONS.toStringCutToZero = {

@@ -1273,7 +1273,7 @@ for (const [name, sign] of [
 }
 
 /** Capture groups of a constant pattern; the server checks the pattern while analysing the call. */
-function groupsOf(name: string, a: Arg[]): number {
+export function groupsOf(name: string, a: Arg[]): number {
   const p = a[1] as Arg
   if (!p.konst) throw new CHError(44, `Second argument for function ${name} must be constant string: regular expression`)
   const n = (rx(`${str(p.value)}|`).exec('') as RegExpExecArray).length - 1

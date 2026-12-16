@@ -47,7 +47,7 @@ import { MATH_FUNCTIONS } from './fns/math'
 import { MISC_FUNCTIONS } from './fns/misc'
 import { SHINGLE_FUNCTIONS } from './fns/shingle'
 import { SIMILARITY_FUNCTIONS } from './fns/similarity'
-import { normalizeQueryText, TEXT_FUNCTIONS } from './fns/text'
+import { groupsOf, normalizeQueryText, TEXT_FUNCTIONS } from './fns/text'
 import { floatText, valueText } from './text'
 import {
   civil,
@@ -110,6 +110,9 @@ const I64 = T('Int64')
 const F64 = T('Float64')
 
 const illegal = (fn: string, t: CHType, n = 1) => new CHError(43, `Illegal type ${typeToString(t)} of argument #${n} of function ${fn}`)
+const cannotParseDate = (v: string, t: string): never => {
+  throw new CHError(6, `Cannot parse string '${v}' as ${t}`)
+}
 
 /** splitByChar/splitByString: max_substrings keeps the first pieces; 0 or less keeps all. */
 const splitText = (fn: string, split: (s: string, sep: string) => string[]): ScalarDef => ({
@@ -1229,7 +1232,11 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   lessOrEquals: cmp((c) => c <= 0),
   greaterOrEquals: cmp((c) => c >= 0),
   not: {
-    ret: (a) => (bare(a[0]?.type ?? U8).base === 'Bool' ? T('Bool') : U8),
+    ret: (a, env) => {
+      // A call with no argument is an arity error until 26.10, an illegal type there.
+      if (!a.length) throw new CHError(Number.parseInt(env?.version ?? '', 10) >= 26 ? 43 : 42, "Number of arguments for function not doesn't match: passed 0")
+      return bare(a[0]?.type ?? U8).base === 'Bool' ? T('Bool') : U8
+    },
     run: (v, a) => {
       const b = truthy(v[0])
       return bare(a[0]?.type ?? U8).base === 'Bool' ? !b : b ? 0 : 1
@@ -1401,7 +1408,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v, a, _r, env) => {
       const t = bare((a[0] as Arg).type)
       if (isDate(t)) return v[0]
-      if (typeof v[0] === 'string') return parseDate(v[0]) ?? 0
+      if (typeof v[0] === 'string') return parseDate(v[0]) ?? cannotParseDate(v[0], 'Date')
       if (isDateTime(t) || isDateTime64(t)) {
         const tz = argText(a[1]) ?? typeTimezone(t) ?? env.tz
         const s = toNumber(v[0])
@@ -1699,7 +1706,11 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v) => [...str(v[0]).matchAll(re2(str(v[1]), true))].map((m) => (m.length > 1 ? (m[1] ?? '') : m[0])),
   },
   extractAllGroups: {
-    ret: fixed(T('Array(Array(String))')),
+    args: [2, 2],
+    ret: (a) => {
+      groupsOf('extractAllGroups', a)
+      return T('Array(Array(String))')
+    },
     run: (v) => [...str(v[0]).matchAll(re2(str(v[1]), true))].map((m) => m.slice(1).map((x) => x ?? '')),
   },
   splitByChar: splitText('splitByChar', (s, sep) => s.split(sep)),
@@ -1819,7 +1830,13 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (a.length < 3 || a.length > 4) throw new CHError(42, `Number of arguments for function transform doesn't match: passed ${a.length}, should be 3 or 4`)
       for (const i of [1, 2]) if (!isArray((a[i] as Arg).type)) throw illegal('transform', (a[i] as Arg).type, i + 1)
       if (a.length === 4) return supertype([inner(bare((a[2] as Arg).type)), (a[3] as Arg).type]) ?? (a[3] as Arg).type
-      return (a[0] as Arg).type
+      // Without a default the result type is the common type of the source and
+      // the replacement values; no common type means ClickHouse rejects the call.
+      const tx = (a[0] as Arg).type
+      if (isDecimal(tx)) return tx
+      const common = supertype([inner(bare((a[2] as Arg).type)), tx])
+      if (!common) throw illegal('transform', tx, 1)
+      return common
     },
     run: (v, a, _r, env) => {
       // A Decimal result needs a Decimal (23.3) or an integer narrower than 64 bits to replace; the code depends on the version.
@@ -2038,6 +2055,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   range: {
     ret: (a) => {
+      // Only integers up to 64 bits are accepted; 128/256-bit arguments are an illegal column.
+      if (a.some((x) => /^U?Int(128|256)$/.test(bare(x.type).base))) throw new CHError(44, 'Illegal type of argument of function range')
       const t = supertype(a.map((x) => bare(x.type)))
       if (!t || !a.every((x) => isInt(x.type) || bare(x.type).base === 'Bool')) throw illegal('range', (a.find((x) => !isInt(x.type)) ?? (a[0] as Arg)).type)
       return { base: 'Array', args: [t] }
@@ -2300,6 +2319,114 @@ export const CASE_INSENSITIVE = new Set([
   'xor',
 ])
 const LOWER = new Map(Object.keys(FUNCTIONS).map((k) => [k.toLowerCase(), k]))
+
+/**
+ * ClickHouse rejects an empty argument list for these functions. Their
+ * implementations are variadic, so the arity lives here rather than in each
+ * definition. Functions that legitimately take no arguments are left out.
+ */
+const ONE_OR_MORE = [
+  'bar',
+  'decodeURLComponent',
+  'empty',
+  'encodeURLComponent',
+  'endsWith',
+  'errorCodeToName',
+  'extract',
+  'extractAll',
+  'ilike',
+  'IPv4NumToString',
+  'isFinite',
+  'isNaN',
+  'isNotNull',
+  'isNull',
+  'JSONExtractBool',
+  'JSONExtractFloat',
+  'JSONExtractInt',
+  'JSONExtractKeysAndValues',
+  'JSONExtractRaw',
+  'JSONExtractString',
+  'JSONExtractUInt',
+  'JSONHas',
+  'left',
+  'length',
+  'lengthUTF8',
+  'like',
+  'locate',
+  'log',
+  'log10',
+  'lower',
+  'lowerUTF8',
+  'match',
+  'normalizedQueryHash',
+  'normalizeQuery',
+  'notEmpty',
+  'notILike',
+  'notLike',
+  'positionCaseInsensitive',
+  'pow',
+  'replaceAll',
+  'replaceOne',
+  'replaceRegexpAll',
+  'replaceRegexpOne',
+  'reverse',
+  'right',
+  'splitByChar',
+  'splitByString',
+  'sqrt',
+  'startsWith',
+  'substringUTF8',
+  'throwIf',
+  'toBool',
+  'toFloat32',
+  'toFloat64',
+  'toFloat64OrNull',
+  'toFloat64OrZero',
+  'toIntervalDay',
+  'toIntervalHour',
+  'toIntervalMicrosecond',
+  'toIntervalMillisecond',
+  'toIntervalMinute',
+  'toIntervalMonth',
+  'toIntervalNanosecond',
+  'toIntervalQuarter',
+  'toIntervalSecond',
+  'toIntervalWeek',
+  'toIntervalYear',
+  'toIPv4',
+  'toUUID',
+  'trimBoth',
+  'trimLeft',
+  'trimRight',
+  'upper',
+  'upperUTF8',
+] as const
+const ONE_ARG_MIN = new Set<string>(ONE_OR_MORE as readonly string[])
+
+/** Zero arguments allowed only from 24.8; 23.3 reports an arity error. */
+const ZERO_ARG_SINCE_24 = new Set(['concat', 'concatAssumeInjective', 'tuple', 'kafkaMurmurHash'])
+export const rejectsZeroArgs = (name: string, version: string) => ONE_ARG_MIN.has(name) || (ZERO_ARG_SINCE_24.has(name) && Number.parseInt(version, 10) < 24)
+/** Fixed arities that the variadic implementations above do not check. */
+const EXACT_ARGS: [string, [number, number]][] = [
+  ['currentDatabase', [0, 0]],
+  ['revision', [0, 0]],
+  ['splitByChar', [2, 3]],
+  ['splitByString', [2, 3]],
+]
+for (const [name, range] of EXACT_ARGS) {
+  const d = lookupFunction(name)
+  if (d && !d.args) d.args = range
+}
+
+/** `map` takes key/value pairs, so an odd argument list is an arity error. */
+{
+  const d = FUNCTIONS.map as ScalarDef
+  const ret = d.ret
+  d.ret = (a, env) => {
+    if (a.length % 2) throw new CHError(42, `Number of arguments for function map doesn't match: passed ${a.length}, should be even`)
+    return ret(a, env)
+  }
+}
 
 export function lookupFunction(name: string): ScalarDef | undefined {
   if (FUNCTIONS[name]) return FUNCTIONS[name]
