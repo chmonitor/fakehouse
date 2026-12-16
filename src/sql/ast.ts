@@ -19,7 +19,7 @@ export type Expr =
   | { k: 'lambda'; params: string[]; body: Expr; alias?: string }
   | { k: 'array'; items: Expr[]; alias?: string }
   | { k: 'tuple'; items: Expr[]; alias?: string }
-  | { k: 'subq'; q: Query; alias?: string }
+  | { k: 'subq'; q: Query; alias?: string; n?: number }
   | { k: 'param'; name: string; type: string; alias?: string }
   | { k: 'cast'; e: Expr; type: string; op?: boolean; alias?: string; typeExpr?: Expr }
   | { k: 'case'; base?: Expr; whens: [Expr, Expr][]; else?: Expr; alias?: string }

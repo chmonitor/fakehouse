@@ -106,7 +106,7 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
       return old && !e.items.every(isLit) ? `tuple(${items})` : `(${items})`
     }
     case 'subq':
-      return '_subquery'
+      return `_subquery_${e.n ?? 1}`
     case 'cast': {
       // `x::T` prints literal operands (and tuple/array literals) as a string field; everything else stays an expression.
       let inner = sub(e.e)
@@ -129,6 +129,20 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
         .concat(e.else ? [sub(e.else)] : ['NULL'])
         .join(', ')})`
     case 'fn': {
+      // A negated literal cast is named with the sign inside the CAST argument.
+      if (/^negate$/i.test(e.name) && e.args.length === 1) {
+        const a = e.args[0]
+        if (a && a.k === 'cast' && a.e.k === 'lit' && !a.e.alias) {
+          const v = a.e.v
+          if (typeof v === 'number') {
+            const raw = a.e.raw === undefined ? undefined : a.e.raw.startsWith('-') ? a.e.raw.slice(1) : `-${a.e.raw}`
+            return nameOf({ ...a, e: { ...a.e, v: -v, raw } }, sub, old)
+          }
+          if (typeof v === 'string') return nameOf({ ...a, e: { ...a.e, v: v.startsWith('-') ? v.slice(1) : `-${v}` } }, sub, old)
+        }
+      }
+      // EXISTS (subquery) is named as the server's in(1, subquery) rewrite.
+      if (/^exists$/i.test(e.name) && e.args.length === 1 && e.args[0]?.k === 'subq') return `in(1, ${sub(e.args[0])})`
       let name = e.distinct ? (/^count$/i.test(e.name) ? 'countDistinct' : `${e.name}Distinct`) : e.name
       // The old planner shows globalIn as in(), but keeps the name of the *IgnoreSet variants.
       if (!aliasNames && /^global(In|NotIn|NullIn|NotNullIn)$/i.test(name)) name = name.slice(6, 7).toLowerCase() + name.slice(7)

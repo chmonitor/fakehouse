@@ -58,16 +58,23 @@ const KINDS: Record<string, (t: CHType) => boolean> = {
 }
 
 /** Wrong argument count is error 42; `kinds` has a letter per position (see KINDS, else any type), a wrong kind is error 43. */
-function def(name: string, kinds: string, ret: CHType | ((a: Arg[]) => CHType), run: ScalarDef['run'], lo = kinds.length, hi = kinds.length): ScalarDef {
+function def(
+  name: string,
+  kinds: string,
+  ret: CHType | ((a: Arg[], env?: Env) => CHType),
+  run: ScalarDef['run'],
+  lo = kinds.length,
+  hi = kinds.length
+): ScalarDef {
   return {
     args: [lo, hi],
-    ret: (a) => {
+    ret: (a, env) => {
       if (a.length < lo || a.length > hi) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
       a.forEach((x, i) => {
         const ok = KINDS[kinds[i] as string]
         if (ok && !isNothing(x.type) && !ok(x.type)) throw new CHError(43, `Illegal type ${typeToString(x.type)} of argument #${i + 1} of function ${name}`)
       })
-      return typeof ret === 'function' ? ret(a) : ret
+      return typeof ret === 'function' ? ret(a, env) : ret
     },
     run,
   }
@@ -1457,10 +1464,14 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   arrayDifference: def(
     'arrayDifference',
     'a',
-    (a) => {
+    (a, env) => {
       const e = inner(bare((a[0] as Arg).type))
+      const bits = INT_BITS[bare(e).base] as number
+      // 23.3's array functions take 64-bit elements only.
+      if (bits > 64 && env && Number.parseInt(env.version, 10) < 24)
+        throw new CHError(43, `Illegal type ${typeToString(e)} of argument #1 of function arrayDifference`)
       // Unsigned elements widen to the next signed size, so a difference can be negative.
-      return T(`Array(${typeToString(isInt(e) && isUnsigned(e) ? intType(true, Math.min((INT_BITS[bare(e).base] as number) * 2, 64)) : e)})`)
+      return T(`Array(${typeToString(isInt(e) && isUnsigned(e) ? intType(true, bits > 64 ? bits : Math.min(bits * 2, 64)) : e)})`)
     },
     (v) => (v[0] as number[]).map((x, i, arr) => (i ? Number(x) - Number(arr[i - 1]) : 0))
   ),

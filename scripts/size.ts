@@ -19,8 +19,9 @@ const SCRIPT_GZIP_KIB = 280
 // Raised to 796 KiB for version-aware aggregate parameters and the modulo result type,
 // then to 798 KiB for the uniqCombined sketch,
 // then to 806 KiB for the ClickHouse-faithful HTML text tokenizer and polygon/multipolygon handling,
-// then to 810 KiB for time zone arguments, calendar toStartOfInterval grids, NaN/NULL min/max and Map ordering.
-const SOURCE_KIB = 810
+// then to 810 KiB for time zone arguments, calendar toStartOfInterval grids, NaN/NULL min/max and Map ordering,
+// then to 814 KiB for wide-integer bitCount/array functions and exact toDecimalString formatting.
+const SOURCE_KIB = 814
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

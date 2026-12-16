@@ -869,6 +869,12 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     return s.analyzer ? exprName(e) : exprNameInlined(e, selectAliases)
   }
   const outputs = selectItems.map((e) => ({ name: outputName(e), c: compile(e, final) }))
+  // 25.8 folds EXISTS to its constant and names the column after the value.
+  if (meetsMinVersion(s.version, 25, 8))
+    outputs.forEach((o, j) => {
+      const e = selectItems[j] as Expr
+      if (!e.alias && e.k === 'fn' && /^exists$/i.test(e.name) && e.args[0]?.k === 'subq' && o.c.konst) o.name = String(o.c.ev({ row: [] }))
+    })
   if (sel.groupMod && Array.isArray(groupExprs))
     outputs.forEach((o, j) => {
       const e = selectItems[j] as Expr

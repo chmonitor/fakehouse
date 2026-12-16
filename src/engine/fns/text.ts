@@ -448,11 +448,17 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
 
   bitCount: {
     args: [1, 1],
-    ret: (a) => {
+    ret: (a, env) => {
       const t = bare((a[0] as Arg).type)
-      return isStringType(t) ? U64 : typed('bitCount', (INT_BITS[t.base] ?? 0) > 64 ? T('UInt16') : U8, numericOnly, 0)(a)
+      const wide = (INT_BITS[t.base] ?? 0) > 128 && Number.parseInt(env?.version ?? '', 10) >= 24
+      return isStringType(t) ? U64 : typed('bitCount', wide ? T('UInt16') : U8, numericOnly, 0)(a)
     },
-    run: (v, a) => (typeof v[0] === 'string' ? enc.encode(v[0]).reduce((c, b) => c + popcount(BigInt(b)), 0) : popcount(bitsOf(v[0], (a[0] as Arg).type))),
+    run: (v, a, _r, env) => {
+      if (typeof v[0] === 'string') return enc.encode(v[0]).reduce((c, b) => c + popcount(BigInt(b)), 0)
+      const bits = bitsOf(v[0], (a[0] as Arg).type)
+      // Before 24.1 bitCount looked at the low 64-bit limb of the wide types only.
+      return popcount(Number.parseInt(env.version, 10) < 24 ? BigInt.asUintN(64, bits) : bits)
+    },
   },
   bitPositionsToArray: {
     args: [1, 1],

@@ -253,16 +253,45 @@ CONVERT_FUNCTIONS.bitSlice = {
     return bytesString(Uint8Array.from([...part.padEnd(Math.ceil(part.length / 8) * 8, '0').matchAll(/.{8}/g)].map((m) => Number.parseInt(m[0], 2))))
   },
 }
+/** Move a scaled integer from one scale to another, rounding halves away from zero. */
+function rescale(n: bigint, from: number, to: number): bigint {
+  if (to >= from) return n * 10n ** BigInt(to - from)
+  const p = 10n ** BigInt(from - to)
+  const r = n % p
+  const half = p / 2n
+  return n / p + (r >= half ? 1n : r <= -half ? -1n : 0n)
+}
+
+function scaledText(n: bigint, scale: number): string {
+  const neg = n < 0n
+  const digits = (neg ? -n : n).toString()
+  if (scale === 0) return `${neg ? '-' : ''}${digits}`
+  const padded = digits.padStart(scale + 1, '0')
+  return `${neg ? '-' : ''}${padded.slice(0, -scale)}.${padded.slice(-scale)}`
+}
+
 CONVERT_FUNCTIONS.toDecimalString = {
   ret: (a) => {
-    need(a, 2)
+    if (a.length !== 2) throw new CHError(42, `Number of arguments for function toDecimalString doesn't match: passed ${a.length}`)
     if (!isNumber((a[0] as Arg).type)) throw bad('toDecimalString', (a[0] as Arg).type)
+    const t = bare((a[1] as Arg).type)
+    if (!isInt(t)) throw bad('toDecimalString', (a[1] as Arg).type, 2)
+    // The scale must be a constant, not a column.
+    if (!(a[1] as Arg).konst) throw new CHError(44, `Illegal column ${typeToString(t)} of second argument of function toDecimalString`)
     return S
   },
-  run: (v) => {
+  run: (v, a, _r, env) => {
     const s = Number(v[1])
-    if (s > 77) throw new CHError(69, `Scale ${s} is out of bounds`)
-    return typeof v[0] === 'bigint' ? `${v[0]}${s ? `.${'0'.repeat(s)}` : ''}` : toNumber(v[0]).toFixed(s)
+    const t = bare((a[0] as Arg).type)
+    if (s < 0 || s > (isFloat(t) ? 60 : 77)) throw new CHError(28, `Scale ${s} is out of bounds`)
+    // Before 25.8 an integer input with scale 0 writes only the sign: the server's digit loop emits nothing.
+    if (isInt(t) && s === 0 && Number.parseInt(env.version, 10) < 25) return toNumber(v[0]) < 0 ? '-' : ''
+    if (isDecimal(t)) {
+      const ds = decimalScale(t)
+      return scaledText(rescale(scaleRound(Number(v[0]), ds), ds, s), s)
+    }
+    const x = isFloat(t) && t.base === 'Float32' ? Math.fround(toNumber(v[0])) : toNumber(v[0])
+    return scaledText(scaleRound(x, s), s)
   },
 }
 CONVERT_FUNCTIONS.isDecimalOverflow = {

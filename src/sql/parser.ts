@@ -879,6 +879,17 @@ export class Parser {
     return { k: 'fn', name: op, args: [date, interval] }
   }
 
+  /** 26.x prints a wide signed CAST argument as a quoted literal when it fits the target type. */
+  private wideCastQuoted(e: Expr, type: string): boolean {
+    if (this.before('26')) return false
+    const m = /^Int(128|256)$/.exec(type.trim())
+    if (!m || e.k !== 'lit') return false
+    const n = typeof e.v === 'bigint' ? e.v : typeof e.v === 'number' && Number.isInteger(e.v) ? BigInt(e.v) : null
+    if (n === null) return false
+    const bound = 1n << BigInt(Number(m[1]) - 1)
+    return n >= -bound && n < bound
+  }
+
   private functionCall(): Expr {
     const name = this.ident()
     const upper = name.toUpperCase()
@@ -910,13 +921,15 @@ export class Parser {
           type = this.typeText()
         }
         this.expectOp(')')
-        return { k: 'cast', e: alias ? { ...e, alias } : e, type }
+        const target = alias ? { ...e, alias } : e
+        return { k: 'cast', e: target, type, op: this.wideCastQuoted(target, type) || undefined }
       }
       this.aliased(e)
       this.expectOp(',')
       const t = this.aliased(this.expr())
       this.expectOp(')')
-      return { k: 'cast', e, type: String((t as { v: unknown }).v), typeExpr: t }
+      const type = String((t as { v: unknown }).v)
+      return { k: 'cast', e, type, typeExpr: t, op: this.wideCastQuoted(e, type) || undefined }
     }
     if (upper === 'EXTRACT' && this.cur.kind === 'ident' && INTERVAL_UNITS[this.cur.value.toUpperCase()] && this.isKw('FROM', this.peek())) {
       const unit = INTERVAL_UNITS[this.ident().toUpperCase()] as string

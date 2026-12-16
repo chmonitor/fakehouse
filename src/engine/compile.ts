@@ -18,6 +18,7 @@ import {
   decimalScale,
   defaultValue,
   hasNullable,
+  INT_BITS,
   inner,
   isArray,
   isDate,
@@ -225,6 +226,8 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
       if (v.trim() === '' || Number.isNaN(n)) return cannotParse(v, to)
       return isInt(t) ? Math.trunc(n) : n
     }
+    // A 128/256-bit target keeps a wide integer exact; narrower ones work in doubles.
+    if (typeof v === 'bigint' && isInt(t) && (INT_BITS[t.base] ?? 0) > 64) return v
     const n = toNumber(v)
     return isInt(t) ? Math.trunc(n) : n
   }

@@ -247,6 +247,24 @@ function parseFor(sql: string, v: ClickHouseVersion): Statement {
   }
 }
 
+/** SQL spellings the parser resolves to the canonical function name. */
+const PARSER_ALIASES: Record<string, string> = {
+  trim: 'trimBoth',
+  ltrim: 'trimLeft',
+  rtrim: 'trimRight',
+  position: 'position',
+  extract: 'extract',
+  exists: 'exists',
+}
+
+/** The analyzer names a subquery `_subquery_N`, numbered in the order they appear in the statement. */
+function numberSubqueries(node: unknown, counter = { n: 0 }): void {
+  if (!node || typeof node !== 'object') return
+  const e = node as Expr
+  if (e.k === 'subq') e.n = ++counter.n
+  for (const v of Object.values(node)) numberSubqueries(v, counter)
+}
+
 let canon: Map<ScalarDef, string> | undefined
 /**
  * The old planner names a call by the function's own name, not the alias or letter case it was
@@ -262,9 +280,12 @@ function canonicalNames(node: unknown, oldPlanner: boolean): void {
         .reverse()
         .map(([k, d]) => [d, k])
     )
+    // The parser resolves these SQL spellings to the function's own name in every version.
+    const alias = PARSER_ALIASES[f.name.toLowerCase()]
+    if (alias) f.name = alias
     const def = lookupFunction(f.name)
     // toTimeZone and toTimezone are two registered names of one function; keep the one written.
-    if (def && !/^totimezone$/i.test(f.name)) {
+    if (def && !alias && !/^totimezone$/i.test(f.name)) {
       if (oldPlanner) f.name = canon.get(def) ?? f.name
       else if (/^substring$/i.test(f.name)) f.name = 'substring'
     }
@@ -286,6 +307,7 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
   setAliasNames(analyzer)
   setDateTime64Clamped(compareVersions(version, parseVersion('26')) < 0)
   canonicalNames(statement.query, !analyzer)
+  numberSubqueries(statement.query)
   const session: Session = {
     env: {
       tz: merged.session_timezone || 'UTC',

@@ -902,7 +902,13 @@ const toDT64 = () => FUNCTIONS.toDateTime64 as ScalarDef
 
 function cumSum(nonNeg: boolean): ScalarDef {
   return {
-    ret: (a) => ({ base: 'Array', args: [sumType(inner(bare((a[0] as Arg).type)))] }),
+    ret: (a, env) => {
+      const e = inner(bare((a[0] as Arg).type))
+      // 23.3's array functions take 64-bit elements only.
+      if ((INT_BITS[bare(e).base] ?? 0) > 64 && env && Number.parseInt(env.version, 10) < 24)
+        throw new CHError(43, `Illegal type ${typeToString(e)} of argument #1 of function ${nonNeg ? 'arrayCumSumNonNegative' : 'arrayCumSum'}`)
+      return { base: 'Array', args: [sumType(e)] }
+    },
     run: (v) => {
       let s = 0
       return (v[0] as unknown[]).map((x) => {
