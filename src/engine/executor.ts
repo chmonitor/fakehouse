@@ -611,6 +611,14 @@ function arrayJoin(rel: Relation, items: Expr[], left: boolean, s: Session, alia
 
 function expandStar(e: Expr, cols: Col[]): Expr[] {
   const visible = cols.map((c, i) => ({ c, i })).filter(({ c }) => !c.hidden && !c.name.startsWith('__') && c.name !== '_table')
+  // A name that occurs more than once is listed qualified, by its source.
+  const counts = new Map<string, number>()
+  for (const { c } of visible) counts.set(c.name, (counts.get(c.name) ?? 0) + 1)
+  const aliasOf = (c: Col, qual?: string): string => {
+    if ((counts.get(c.name) ?? 0) < 2) return c.name
+    const q = qual ?? c.quals[c.quals.length - 1]
+    return q ? `${q}.${c.name}` : c.name
+  }
   if (e.k === 'star') {
     const qual = e.qual?.join('.')
     let list = visible.filter(({ c }) => !qual || c.quals.includes(qual))
@@ -625,7 +633,7 @@ function expandStar(e: Expr, cols: Col[]): Expr[] {
       })
     }
     if (e.except) list = list.filter(({ c }) => !e.except?.includes(c.name))
-    return list.map(({ c, i }) => ({ k: 'id', parts: [`__col${i}`], alias: c.name }) as Expr)
+    return list.map(({ c, i }) => ({ k: 'id', parts: [`__col${i}`], alias: aliasOf(c, qual) }) as Expr)
   }
   if (e.k === 'columns') {
     const re = new RegExp(e.re)

@@ -48,6 +48,7 @@ import {
 } from '../types'
 import { type ClickHouseVersion, meetsMinVersion } from '../versions'
 import { AGGREGATES, AggState, aggregateType, type ResolvedAgg, resolveAggregate, runAggregate, stateOf, stateRows } from './aggregates'
+import { ip6Bytes, ip6Text } from './fns/convert'
 import { narrow } from './fns/util'
 import { type Arg, CASE_INSENSITIVE, defaultFor, type Env, lookupFunction, rejectsZeroArgs } from './functions'
 import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError, unknownSetting } from './messages'
@@ -250,7 +251,22 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     const n = toNumber(v)
     return isInt(t) ? Math.trunc(n) : n
   }
-  if (t.base.startsWith('Enum') || t.base === 'UUID' || t.base.startsWith('IPv')) return String(v)
+  if (t.base === 'IPv4' || t.base === 'IPv6') {
+    const major = Number.parseInt(env.version, 10)
+    // A Nullable target takes the default before 24, NULL until 26, and fails from 26 on.
+    const badIp = (code: number) => {
+      if (!hasNullable(to) || major >= 26) throw new CHError(code, `Value ${String(v)} cannot be accurately converted into type ${typeToString(t)}`)
+      return major < 24 ? defaultValue(t) : null
+    }
+    if (t.base === 'IPv4') {
+      if (typeof v === 'number') return [24, 16, 8, 0].map((s) => Math.floor(v / 2 ** s) % 256).join('.')
+      if (!/^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)$/.test(String(v))) return badIp(675)
+      return v
+    }
+    const b = ip6Bytes(String(v))
+    return b ? ip6Text(b) : badIp(676)
+  }
+  if (t.base.startsWith('Enum') || t.base === 'UUID') return String(v)
   if (t.base === 'AggregateFunction' && typeof v === 'string') {
     // The any family's state is a flag byte then the value: 0 empty, 1 has a value, 2 a NULL.
     const st = stateOf(to)
@@ -407,6 +423,9 @@ function evalConst(c: Compiled): unknown {
 }
 
 const serverFunctions = new Map<string, Set<string>>()
+
+/** Data types whose name never takes parameters (containers and parametric types are not listed). */
+const NO_ARG_TYPES = new Set([...Object.keys(INT_BITS), 'Bool', 'Float32', 'Float64', 'String', 'Date', 'Date32', 'UUID', 'IPv4', 'IPv6', 'Nothing', 'Ring'])
 
 /**
  * Whether the recorded server of this version lists the function. Names are
@@ -1099,6 +1118,9 @@ function compileNode(e: Expr, sc: Scope): Compiled {
         if (err instanceof CHError) throw err
         throw new CHError(62, `Syntax error: ${String(err)}`)
       }
+      // Types that take no parameters reject them, as the server's type factory does.
+      const target = bare(to)
+      if (target.args.length && NO_ARG_TYPES.has(target.base)) throw new CHError(378, `Data type ${target.base} cannot have arguments`)
       const env = sc.s.env
       const ev = (c: Ctx) => castValue(x.ev(c), x.type, to, env)
       return x.konst ? konst(to, ev({ row: [] })) : { type: to, ev }

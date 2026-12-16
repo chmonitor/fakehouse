@@ -36,7 +36,13 @@ let arrayCommon = true
 export const setArrayCommonNames = (on: boolean): void => {
   arrayCommon = on
 }
-const OLD_PLANNER_NAMES: Record<string, string> = { ln: 'log', regexp_matches: 'match', regexp_replace: 'replaceRegexpAll', timediff: 'TimeDiff' }
+const OLD_PLANNER_NAMES: Record<string, string> = {
+  ln: 'log',
+  regexp_matches: 'match',
+  regexp_replace: 'replaceRegexpAll',
+  timediff: 'TimeDiff',
+  positive_modulo: 'positiveModulo',
+}
 
 /** The analyzer names a nested alias by its name; the old planner inlines the expression. */
 export const setAliasNames = (on: boolean): void => {

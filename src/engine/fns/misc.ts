@@ -27,6 +27,7 @@ import {
   isUnsigned,
   makeNullable,
   stripLC,
+  supertype,
   T,
   time64Scale,
   tupleElements,
@@ -150,11 +151,27 @@ const splitter = (name: string, sep: RegExp) =>
     2
   )
 
-const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' }
+const ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  lscr: '\u{1d4c1}',
+  iscr: '\u{1d4be}',
+  cscr: '\u{1d4b8}',
+  kscr: '\u{1d4c0}',
+  uscr: '\u{1d4ca}',
+  sscr: '\u{1d4c8}',
+}
 const decodeHtml = (s: string) =>
-  s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) =>
-    e[0] === '#' ? String.fromCodePoint(e[1] === 'x' || e[1] === 'X' ? Number.parseInt(e.slice(2), 16) : Number(e.slice(1))) : (ENTITIES[e] ?? m)
-  )
+  s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
+    if (e[0] !== '#') return ENTITIES[e] ?? m
+    const code = e[1] === 'x' || e[1] === 'X' ? Number.parseInt(e.slice(2), 16) : Number(e.slice(1))
+    // A code outside Unicode (or a surrogate) stays literal.
+    return code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : m
+  })
 
 /**
  * extractTextFromHTML: a port of ClickHouse's tokenizer (src/Functions/extractTextFromHTML.cpp).
@@ -1567,12 +1584,20 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
     (v) => {
       const p = geoPrecision(v[4])
       const [lonBits, latBits] = geoBits(p)
-      const [x0, x1] = [geoIndex(toNumber(v[0]), 180, lonBits), geoIndex(toNumber(v[2]), 180, lonBits)]
-      const [y0, y1] = [geoIndex(toNumber(v[1]), 90, latBits), geoIndex(toNumber(v[3]), 90, latBits)]
-      const n = Math.max(0, x1 - x0 + 1) * Math.max(0, y1 - y0 + 1)
+      // The box is half-open on the upper edge: a cell starting exactly at max is outside.
+      const lo = (x: number, range: number, bits: number) => Math.max(0, Math.min(Math.floor(((x + range) / (2 * range)) * 2 ** bits), 2 ** bits - 1))
+      const hi = (x: number, range: number, bits: number) => Math.max(0, Math.min(Math.ceil(((x + range) / (2 * range)) * 2 ** bits), 2 ** bits))
+      // A point box still covers the one cell it falls in.
+      const span = (min: number, max: number, range: number, bits: number) => {
+        const [a, b] = [lo(min, range, bits), hi(max, range, bits)]
+        return [a, max >= min && b <= a ? a + 1 : b] as const
+      }
+      const [x0, x1] = span(toNumber(v[0]), toNumber(v[2]), 180, lonBits)
+      const [y0, y1] = span(toNumber(v[1]), toNumber(v[3]), 90, latBits)
+      const n = Math.max(0, x1 - x0) * Math.max(0, y1 - y0)
       if (n > 10_000_000) throw new CHError(128, `Result of function geohashesInBox is too large: ${n} items`)
       const out: string[] = []
-      for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) out.push(geoCell(x, y, p))
+      for (let x = x0; x < x1; x++) for (let y = y0; y < y1; y++) out.push(geoCell(x, y, p))
       return out
     }
   ),
@@ -1605,12 +1630,22 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
     ...def(
       'arrayResize',
       'an.',
-      (a) => (a[2] && isNothing(elem(a[0] as Arg)) ? T(`Array(${typeToString(a[2].type)})`) : (a[0] as Arg).type),
-      (v, a, r, env) => {
+      (a, env) => {
+        const t = bare((a[0] as Arg).type)
+        // 23.3 accepts a Nullable size for a constant array and refuses it (48) otherwise; 24.x accepts it;
+        // 25.8 and later call it an illegal argument.
+        if (hasNullable((a[1] as Arg).type)) {
+          const major = Number.parseInt(env?.version ?? '', 10)
+          if (major >= 25) throw new CHError(43, 'arrayResize does not support a Nullable size')
+          if (major < 24 && !a[0]?.konst) throw new CHError(48, 'arrayResize does not support a Nullable size')
+        }
+        if (!a[2]) return (a[0] as Arg).type
+        // The fill value widens the element type.
+        const el = isArray(t) ? inner(t) : T('Nothing')
+        return { base: 'Array', args: [supertype([el, (a[2] as Arg).type]) ?? el] }
+      },
+      (v, _a, r) => {
         if (v.some((x) => x === null)) return null
-        // 23.3 does not take a Nullable size.
-        if (Number.parseInt(env.version, 10) < 24 && stripLC((a[1] as Arg).type).base === 'Nullable')
-          throw new CHError(48, 'arrayResize does not support a Nullable size')
         const arr = v[0] as unknown[]
         const n = toNumber(v[1])
         const m = Math.abs(n)

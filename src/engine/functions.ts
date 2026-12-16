@@ -9,6 +9,7 @@ import { CHError } from '../errors'
 import {
   bare,
   type CHType,
+  canBeInsideLowCardinality,
   decimalScale,
   dt64Precision,
   enumValues,
@@ -24,6 +25,7 @@ import {
   isDecimal,
   isFloat,
   isInt,
+  isLowCardinality,
   isMap,
   isNothing,
   isNumber,
@@ -1163,9 +1165,10 @@ function positiveModulo(name: string): ScalarDef {
     if (x.base === 'Array') return { base: 'Array', args: [modRet(inner(x), y)] }
     if (isFloat(x) || isFloat(y) || isDecimal(x) || isDecimal(y)) return F64
     if (isDate(x) || isDateTime(x) || isDate(y) || isDateTime(y)) return U8
-    return intType(false, Math.max(INT_BITS[x.base] ?? 8, INT_BITS[y.base] ?? 8))
+    // The result is below the divisor, so it takes the divisor's width, unsigned (it is never negative).
+    return intType(false, INT_BITS[y.base] ?? 8)
   }
-  const mod = (x: number, y: number) => ((x % y) + y) % y
+  const mod = (x: number, y: number) => ((x % y) + Math.abs(y)) % Math.abs(y)
   return {
     args: [2, 2],
     ret: (a) => {
@@ -1180,12 +1183,23 @@ function positiveModulo(name: string): ScalarDef {
 }
 
 /** Common type of least/greatest: Nothing arguments do not drag it down, but a NULL makes it Nullable. */
-const leastGreatestType = (a: Arg[]): CHType => {
+const leastGreatestType = (a: Arg[], env?: Env): CHType => {
+  // Before 25.x a NULL argument made the whole call Nullable(Nothing).
+  if (Number.parseInt(env?.version ?? '', 10) < 25 && a.some((x) => bare(x.type).base === 'Nothing')) return T('Nullable(Nothing)')
   const types = a.map((x) => x.type)
   const real = types.filter((t) => bare(t).base !== 'Nothing' && !(isArray(t) && inner(t).base === 'Nothing'))
   const st = supertype(real.length ? real : types) ?? (a[0] as Arg).type
   return types.some((t) => hasNullable(t) || bare(t).base === 'Nothing') && !hasNullable(st) ? makeNullable(st) : st
 }
+/** A least/greatest fold; a false comparison (NULL, NaN) keeps the later argument, as the server does. */
+const leastGreatest = (least: boolean): ScalarDef => ({
+  ret: (a, env) => leastGreatestType(a, env),
+  run: (v, a, _r, env) =>
+    Number.parseInt(env.version, 10) < 25 && a.some((x) => bare(x.type).base === 'Nothing')
+      ? null
+      : v.reduce((m, x) => ((least ? compareValues(m, x) < 0 : compareValues(m, x) > 0) ? m : x)),
+  nulls: 'skip',
+})
 
 /** 10^d, rejecting precisions whose scale does not fit a Float64 (the server raises code 69). */
 const pow10 = (d: number): number => {
@@ -1607,6 +1621,17 @@ const directed = (x: number, d: number, t: CHType, op: (n: number) => number): n
   return op(x * f) / f
 }
 
+/** empty(): arrays and strings by length, an IP address when every byte is zero. */
+function isEmptyValue(v: unknown, t: CHType): boolean {
+  const b = bare(t)
+  if (b.base === 'IPv4')
+    return String(v)
+      .split('.')
+      .every((x) => Number(x) === 0)
+  if (b.base === 'IPv6') return (ip6Bytes(String(v)) ?? []).every((x) => x === 0)
+  return (Array.isArray(v) ? v.length : str(v).length) === 0
+}
+
 export const FUNCTIONS: Record<string, ScalarDef> = {
   // Families in their own modules; definitions below take precedence.
   ...CONSTANTS_FUNCTIONS,
@@ -1686,8 +1711,19 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   isFinite: { ret: fixed(U8), run: (v) => (Number.isFinite(toNumber(v[0])) ? 1 : 0) },
   isNaN: { ret: fixed(U8), run: (v) => (Number.isNaN(toNumber(v[0])) ? 1 : 0) },
   ifNotFinite: {
-    ret: (a) => supertype([(a[0] as Arg).type, (a[1] as Arg).type]) ?? F64,
-    run: (v) => (Number.isFinite(toNumber(v[0])) ? v[0] : v[1]),
+    ret: (a, env) => {
+      const [x, y] = a.map((p) => p.type) as [CHType, CHType]
+      // Before 24.1 a NULL on the left gave the right type, a NULL on the right made the left Nullable.
+      if (Number.parseInt(env?.version ?? '', 10) < 24) {
+        if (bare(x).base === 'Nothing') return y
+        if (bare(y).base === 'Nothing') return makeNullable(x)
+        return supertype([x, y]) ?? F64
+      }
+      const st = supertype([x, y].filter((t) => bare(t).base !== 'Nothing')) ?? F64
+      return [x, y].some((t) => hasNullable(t) || bare(t).base === 'Nothing') ? makeNullable(st) : st
+    },
+    run: (v) => (v[0] === null ? v[1] : Number.isFinite(toNumber(v[0])) ? v[0] : v[1]),
+    nulls: 'skip',
   },
   nullIf: {
     ret: (a) => makeNullable((a[0] as Arg).type),
@@ -1703,7 +1739,11 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       const x = (a[0] as Arg).type
       const y = (a[1] as Arg).type
       if (bare(x).base === 'Nothing') return y
-      return supertype([stripNullable(x), y]) ?? stripNullable(x)
+      // A non-Nullable first argument can never be NULL, so the second one does not widen the result.
+      if (!hasNullable(x)) return x
+      const st = supertype([stripNullable(x), stripNullable(y)]) ?? stripNullable(x)
+      // The result is only NULL when the fallback can be NULL too.
+      return hasNullable(y) ? makeNullable(st) : st
     },
     run: (v) => (v[0] === null ? v[1] : v[0]),
     nulls: 'skip',
@@ -1711,10 +1751,14 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   coalesce: {
     ret: (a) => {
       const types = a.map((x) => x.type).filter((t) => bare(t).base !== 'Nothing')
-      if (!types.length) return makeNullable(T('Nothing'))
-      const allNullable = types.every((t) => bare(t) !== t && (t.base === 'Nullable' || (t.base === 'LowCardinality' && inner(t).base === 'Nullable')))
-      const st = supertype(types.map(stripNullable)) ?? stripNullable(types[0] as CHType)
-      return allNullable ? makeNullable(st) : st
+      const res = ((): CHType => {
+        if (!types.length) return makeNullable(T('Nothing'))
+        const allNullable = types.every((t) => bare(t) !== t && (t.base === 'Nullable' || (t.base === 'LowCardinality' && inner(t).base === 'Nullable')))
+        const st = supertype(types.map(stripNullable)) ?? stripNullable(types[0] as CHType)
+        return allNullable ? makeNullable(st) : st
+      })()
+      // Every real argument LowCardinality keeps the result LowCardinality.
+      return types.length && types.every(isLowCardinality) && canBeInsideLowCardinality(res) ? { base: 'LowCardinality', args: [res] } : res
     },
     run: (v) => v.find((x) => x !== null) ?? null,
     nulls: 'skip',
@@ -1735,14 +1779,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       return compareValues(x, hi) > 0 ? hi : x
     },
   },
-  least: {
-    ret: (a) => leastGreatestType(a),
-    run: (v) => v.reduce((m, x) => (compareValues(x, m) < 0 ? x : m)),
-  },
-  greatest: {
-    ret: (a) => leastGreatestType(a),
-    run: (v) => v.reduce((m, x) => (compareValues(x, m) > 0 ? x : m)),
-  },
+  least: leastGreatest(true),
+  greatest: leastGreatest(false),
   round: {
     ret: (a) => bare((a[0] as Arg).type),
     run: (v, a) => {
@@ -2092,8 +2130,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v) => (Array.isArray(v[0]) ? v[0].length : v[0] instanceof Map ? v[0].size : new TextEncoder().encode(str(v[0])).length),
   },
   lengthUTF8: { ret: fixed(U64), run: (v) => [...str(v[0])].length },
-  empty: { ret: fixed(U8), run: (v) => ((Array.isArray(v[0]) ? v[0].length : str(v[0]).length) === 0 ? 1 : 0) },
-  notEmpty: { ret: fixed(U8), run: (v) => ((Array.isArray(v[0]) ? v[0].length : str(v[0]).length) === 0 ? 0 : 1) },
+  empty: { ret: fixed(U8), run: (v, a) => (isEmptyValue(v[0], (a[0] as Arg).type) ? 1 : 0) },
+  notEmpty: { ret: fixed(U8), run: (v, a) => (isEmptyValue(v[0], (a[0] as Arg).type) ? 0 : 1) },
   concat: { ret: fixed(S), run: (v, a, _r, env) => v.map((x, i) => (typeof x === 'string' ? x : valueText(x, (a[i] as Arg).type, env.tz))).join(''), lc: true },
   substring: lcString((v) => {
     const s = str(v[0])
@@ -2228,13 +2266,16 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     args: [1, 2],
     ret: (a) => {
       if (a.length < 1 || a.length > 2) throw new CHError(42, `Number of arguments for function ULIDStringToDateTime doesn't match: passed ${a.length}`)
+      for (const [i, x] of a.entries())
+        if (!isStringType(bare(x.type))) throw new CHError(43, `Illegal type ${typeToString(x.type)} of argument #${i + 1} of function ULIDStringToDateTime`)
       return typeof (a[1] as Arg | undefined)?.value === 'string' ? T(`DateTime64(3, '${(a[1] as Arg).value}')`) : T('DateTime64(3)')
     },
     run: (v) => {
       // ULID is 26 Crockford base32 characters; other bytes are rejected.
       const s = String(v[0]).toUpperCase()
       const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
-      if (s.length !== 26 || [...s].some((ch) => !alphabet.includes(ch))) throw new CHError(36, `Invalid ULID string '${String(v[0])}'`)
+      if (s.length !== 26) throw new CHError(44, `Invalid ULID string '${String(v[0])}'`)
+      if ([...s].some((ch) => !alphabet.includes(ch))) throw new CHError(36, `Invalid ULID string '${String(v[0])}'`)
       let n = 0n
       for (let i = 0; i < 10; i++) n = (n << 5n) | BigInt(alphabet.indexOf(s[i] as string))
       return Number(n & ((1n << 48n) - 1n)) / 1000
@@ -2498,7 +2539,14 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   arraySort: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].sort(compareValues) },
   arrayReverseSort: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].sort((x, y) => compareValues(y, x)) },
   arrayReverse: { ret: (a) => bare((a[0] as Arg).type), run: (v) => [...(v[0] as unknown[])].reverse() },
-  arrayDistinct: { ret: (a) => bare((a[0] as Arg).type), run: (v) => uniqueValues(v[0] as unknown[]) },
+  arrayDistinct: {
+    // NULLs are dropped, so the element type is never Nullable.
+    ret: (a) => {
+      const t = bare((a[0] as Arg).type)
+      return isArray(t) ? { base: 'Array', args: [stripNullable(inner(t))] } : t
+    },
+    run: (v) => uniqueValues((v[0] as unknown[]).filter((x) => x !== null)),
+  },
   arraySlice: {
     ret: (a) => bare((a[0] as Arg).type),
     run: (v) => {
@@ -3322,14 +3370,15 @@ const MORE_FUNCTIONS: Record<string, ScalarDef> = {
       if (!a.length) throw new CHError(Number.parseInt(env?.version ?? '', 10) < 24 ? 43 : 35, "Number of arguments for function char doesn't match: passed 0")
       return S
     },
-    run: (v) =>
-      v
-        .map((x) => {
-          // A wide unsigned value wraps to Int64 first; the code is then the low byte.
-          const n = typeof x === 'bigint' ? Number(BigInt.asIntN(64, x)) : Math.trunc(toNumber(x))
-          return n >= 0 ? String.fromCharCode(n & 0xff) : '�'
-        })
-        .join(''),
+    run: (v) => {
+      // The arguments are the bytes of a UTF-8 string: a wide value wraps to Int64 first, then the low byte.
+      const bytes = v.map((x) => {
+        const n = typeof x === 'bigint' ? Number(BigInt.asIntN(64, x)) : Math.trunc(toNumber(x))
+        return n & 0xff
+      })
+      // Invalid bytes become U+FFFD, as the server's JSON output does.
+      return new TextDecoder().decode(Uint8Array.from(bytes))
+    },
   },
 }
 Object.assign(FUNCTIONS, MORE_FUNCTIONS)

@@ -105,7 +105,8 @@ export const isNullableType = isNullable
  * Raw bytes that were not valid UTF-8 live as lone low surrogates U+DC80-U+DCFF (surrogateescape,
  * set by the lexer). The server renders each such run as one replacement character.
  */
-export const INVALID_BYTES = /[\uDC80-\uDCFF]+/g
+// Lone low surrogates (bytes that were not valid UTF-8) become U+FFFD; the second half of a real pair stays.
+export const INVALID_BYTES = /(?<![\uD800-\uDBFF])[\uDC80-\uDCFF]+/g
 
 /** A string as the server renders it: runs of invalid bytes become one U+FFFD each. */
 export const validText = (s: string) => s.replace(INVALID_BYTES, String.fromCharCode(0xfffd))

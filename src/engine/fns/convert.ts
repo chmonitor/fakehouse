@@ -853,6 +853,52 @@ CONVERT_FUNCTIONS.IPv6NumToString = {
   },
   run: (v, a) => ip6Text(ip6Of(v[0], (a[0] as Arg).type) as number[]),
 }
+/** Charset names convertCharset knows, normalized to the labels the platform codecs use. */
+const CHARSETS: Record<string, string> = {
+  utf8: 'utf-8',
+  utf16le: 'utf-16le',
+  utf16: 'utf-16le',
+  ucs2: 'utf-16le',
+  utf16be: 'utf-16be',
+  latin1: 'latin1',
+  iso88591: 'latin1',
+  ascii: 'ascii',
+  usascii: 'ascii',
+}
+const charsetOf = (s: string): string | undefined => CHARSETS[s.toLowerCase().replace(/[^a-z0-9]/g, '')]
+
+CONVERT_FUNCTIONS.convertCharset = {
+  ret: (a) => {
+    need(a, 3)
+    return S
+  },
+  run: (v) => {
+    const [s, from, to] = v as [string, string, string]
+    const [f, t] = [charsetOf(from), charsetOf(to)]
+    if (!f) throw new CHError(360, `Cannot create charset converter from ${from}`)
+    if (!t) throw new CHError(360, `Cannot create charset converter to ${to}`)
+    let text: string
+    try {
+      text = new TextDecoder(f === 'latin1' ? 'iso-8859-1' : f).decode(stringBytes(s))
+    } catch {
+      throw new CHError(346, `Cannot convert string from ${from}`)
+    }
+    const code = (c: string) => c.codePointAt(0) as number
+    const bytes =
+      t === 'utf-8'
+        ? [...stringBytes(text)]
+        : t === 'latin1'
+          ? [...text].map((c) => code(c) & 0xff)
+          : t === 'ascii'
+            ? [...text].map((c) => code(c) & 0x7f)
+            : [...text].flatMap((c) => {
+                const u = code(c) > 0xffff ? [0xd800 + ((code(c) - 0x10000) >> 10), 0xdc00 + ((code(c) - 0x10000) & 0x3ff)] : [code(c)]
+                return u.flatMap((x) => (t === 'utf-16le' ? [x & 255, x >> 8] : [x >> 8, x & 255]))
+              })
+    return bytesString(Uint8Array.from(bytes))
+  },
+}
+
 CONVERT_FUNCTIONS.IPv4ToIPv6 = {
   ret: (a) => {
     need(a)
