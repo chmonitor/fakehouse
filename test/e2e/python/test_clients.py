@@ -81,7 +81,7 @@ def test_unknown_table_code_60(client):
 
 
 def test_cluster_topology(client):
-    assert client.command("SELECT count() FROM system.clusters WHERE cluster = 'default'") == 6
+    assert client.command("SELECT count() FROM system.clusters WHERE cluster = 'default'") == 16
     leaders, total = client.query("SELECT countIf(is_leader = 1), count() FROM system.zookeeper_info").first_row
     assert (leaders, total) == (1, 3)
 

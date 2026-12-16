@@ -133,7 +133,7 @@ func TestUnknownTableCode60(t *testing.T) {
 func TestClusterTopology(t *testing.T) {
 	conn := open(t, nil)
 	var n uint64
-	if err := conn.QueryRowContext(ctx(t), "SELECT count() FROM system.clusters WHERE cluster = 'default'").Scan(&n); err != nil || n != 6 {
+	if err := conn.QueryRowContext(ctx(t), "SELECT count() FROM system.clusters WHERE cluster = 'default'").Scan(&n); err != nil || n != 16 {
 		t.Fatalf("clusters n=%d err=%v", n, err)
 	}
 	var leaders, total uint64

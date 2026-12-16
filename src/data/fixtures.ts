@@ -541,7 +541,7 @@ function queryLog(ctx: FixtureCtx): Row[] {
 function processes(ctx: FixtureCtx): Row[] {
   const r = rng(hashString(`processes:${ctx.inst.index}`))
   // A busy instance: a mix of short and long-running queries from several users.
-  return Array.from({ length: 28 }, (_, i) => {
+  return Array.from({ length: 48 }, (_, i) => {
     const sample = SAMPLE_QUERIES[(i * 3 + ctx.inst.index) % SAMPLE_QUERIES.length] as (typeof SAMPLE_QUERIES)[number]
     const elapsed = Math.round((0.05 + r() * (i % 7 === 0 ? 240 : 20)) * 1e6) / 1e6
     const read = Math.floor(r() * 3e8)

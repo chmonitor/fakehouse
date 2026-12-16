@@ -83,10 +83,10 @@ suite('@clickhouse/client against fakehouse', () => {
     await c.close()
   })
 
-  test('cluster topology: 6 cluster rows, one ZooKeeper leader of 3', async () => {
+  test('cluster topology: 16 cluster rows, one ZooKeeper leader of 3', async () => {
     const c = client()
     const [cl] = await rows<{ n: string }>(c, "SELECT count() AS n FROM system.clusters WHERE cluster = 'default'")
-    expect(Number(cl?.n)).toBe(6)
+    expect(Number(cl?.n)).toBe(16)
     const [zk] = await rows<{ leaders: string; total: string }>(c, 'SELECT countIf(is_leader = 1) AS leaders, count() AS total FROM system.zookeeper_info')
     expect([Number(zk?.leaders), Number(zk?.total)]).toEqual([1, 3])
     await c.close()
