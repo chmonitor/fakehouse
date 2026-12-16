@@ -1492,8 +1492,20 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     const end = v[2] === undefined ? undefined : toNumber(v[2]) >= 0 ? start + toNumber(v[2]) : s.length + toNumber(v[2])
     return s.slice(start, end).join('')
   }),
-  left: lcString((v) => str(v[0]).slice(0, toNumber(v[1]))),
-  right: lcString((v) => str(v[0]).slice(-toNumber(v[1]))),
+  // left/right are byte-based (like substring): a negative count drops bytes from the other end.
+  left: lcString((v) => {
+    const bytes = new TextEncoder().encode(str(v[0]))
+    const n = toNumber(v[1])
+    return new TextDecoder().decode(bytes.slice(0, n >= 0 ? n : Math.max(bytes.length + n, 0)))
+  }),
+  right: lcString((v, a, env) => {
+    const s = str(v[0])
+    const n = toNumber(v[1])
+    // Before 25.8, right() with a const negative offset on a materialized string returned the whole string.
+    if (n < 0 && !a[0]!.konst && a[1]!.konst && Number.parseInt(env.version, 10) < 25) return s
+    const bytes = new TextEncoder().encode(s)
+    return new TextDecoder().decode(n >= 0 ? bytes.slice(Math.max(bytes.length - n, 0)) : bytes.slice(-n))
+  }),
   lower: lcString((v) => str(v[0]).replace(/[A-Z]/g, (c) => c.toLowerCase())),
   upper: lcString((v) => str(v[0]).replace(/[a-z]/g, (c) => c.toUpperCase())),
   lowerUTF8: lcString((v) => str(v[0]).toLowerCase()),

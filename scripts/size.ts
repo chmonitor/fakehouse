@@ -17,8 +17,9 @@ const SCRIPT_GZIP_KIB = 280
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
 // Raised to 796 KiB for version-aware aggregate parameters and the modulo result type,
-// then to 798 KiB for the uniqCombined sketch.
-const SOURCE_KIB = 798
+// then to 798 KiB for the uniqCombined sketch,
+// then to 806 KiB for the ClickHouse-faithful HTML text tokenizer and polygon/multipolygon handling.
+const SOURCE_KIB = 806
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

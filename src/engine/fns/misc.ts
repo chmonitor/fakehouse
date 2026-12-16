@@ -90,9 +90,11 @@ const uuidText = (s: unknown) =>
 const ZERO_UUID = '00000000-0000-0000-0000-000000000000'
 
 const side = (name: string, left: boolean) =>
-  def(name, 'sn', S, (v) => {
+  def(name, 'sn', S, (v, a, _t, env) => {
     const c = [...(v[0] as string)]
     const n = toNumber(v[1])
+    // Before 25.8, right() with a const negative offset on a materialized string returned the whole string.
+    if (!left && n < 0 && !a[0]!.konst && a[1]!.konst && Number.parseInt(env.version, 10) < 25) return v[0] as string
     return (left ? (n >= 0 ? c.slice(0, n) : c.slice(0, n)) : n >= 0 ? c.slice(Math.max(0, c.length - n)) : c.slice(-n)).join('')
   })
 
@@ -133,6 +135,138 @@ const decodeHtml = (s: string) =>
     e[0] === '#' ? String.fromCodePoint(e[1] === 'x' || e[1] === 'X' ? Number.parseInt(e.slice(2), 16) : Number(e.slice(1))) : (ENTITIES[e] ?? m)
   )
 
+/**
+ * extractTextFromHTML: a port of ClickHouse's tokenizer (src/Functions/extractTextFromHTML.cpp).
+ * Comments and script/style elements are dropped, CDATA is copied verbatim, other tags are
+ * skipped, and text whitespace is collapsed, with a space inserted between adjacent text runs.
+ */
+const htmlWs = ' \t\n\r\f\v'
+const isHtmlWs = (c: string) => htmlWs.includes(c)
+
+interface HtmlState {
+  i: number
+  out: string
+}
+/** The server requires the prefix to fit strictly inside the input (one byte of slack). */
+const htmlHas = (s: string, i: number, end: number, prefix: string) => i + prefix.length < end && s.startsWith(prefix, i)
+
+function htmlComment(s: string, st: HtmlState, end: number): boolean {
+  if (!htmlHas(s, st.i, end, '<!--')) return false
+  st.i += 4
+  while (true) {
+    const gt = s.indexOf('>', st.i)
+    if (gt < 0 || gt >= end) break
+    if (gt > st.i + 2 && s[gt - 1] === '-' && s[gt - 2] === '-') {
+      st.i = gt + 1
+      break
+    }
+    st.i = gt + 1
+  }
+  return true
+}
+
+function htmlCdata(s: string, st: HtmlState, end: number, copy: boolean): boolean {
+  if (!htmlHas(s, st.i, end, '<![CDATA[')) return false
+  st.i += 9
+  let gt = st.i
+  while (true) {
+    gt = s.indexOf('>', gt)
+    if (gt < 0 || gt >= end) break
+    if (s[gt - 1] === ']' && s[gt - 2] === ']') {
+      if (copy) st.out += s.slice(st.i, gt - 2)
+      st.i = gt + 1
+      break
+    }
+    gt++
+  }
+  return true
+}
+
+/** Skip a script/style element with its content; CDATA inside it hides closing tags. */
+function htmlSkipElement(s: string, st: HtmlState, end: number, tag: string): boolean {
+  const old = st.i
+  if (!(st.i < end && s[st.i] === '<')) return false
+  st.i++
+  if (!htmlHas(s, st.i, end, tag)) {
+    st.i = old
+    return false
+  }
+  st.i += tag.length
+  if (st.i >= end) return false
+  if (!(isHtmlWs(s[st.i] as string) || s[st.i] === '>')) {
+    st.i = old
+    return false
+  }
+  const gt = s.indexOf('>', st.i)
+  if (gt < 0 || gt >= end) return false
+  st.i = gt + 1
+  while (true) {
+    const lt = s.indexOf('<', st.i)
+    st.i = lt < 0 ? end : lt
+    if (st.i + 1 >= end) break
+    st.i++
+    if (s[st.i] === '!') {
+      st.i--
+      if (htmlCdata(s, st, end, false)) continue
+      st.i++
+    }
+    if (s[st.i] !== '/') continue
+    st.i++
+    if (htmlHas(s, st.i, end, tag)) {
+      st.i += tag.length
+      while (st.i < end && isHtmlWs(s[st.i] as string)) st.i++
+      if (st.i >= end) break
+      if (s[st.i] === '>') {
+        st.i++
+        break
+      }
+    }
+  }
+  return true
+}
+
+function htmlSkipTag(s: string, st: HtmlState, end: number): boolean {
+  if (st.i < end && s[st.i] === '<') {
+    const gt = s.indexOf('>', st.i)
+    st.i = gt < 0 ? end : gt
+    if (st.i < end) st.i++
+    return true
+  }
+  return false
+}
+
+function htmlCopyText(s: string, st: HtmlState, end: number, needsWhitespace: boolean): void {
+  while (st.i < end && isHtmlWs(s[st.i] as string)) st.i++
+  const found = s.indexOf('<', st.i)
+  const lt = found < 0 ? end : found
+  if (needsWhitespace && st.i < lt) st.out += ' '
+  while (true) {
+    let ws = st.i
+    while (ws < lt && !isHtmlWs(s[ws] as string)) ws++
+    st.out += s.slice(st.i, ws)
+    st.i = ws
+    while (st.i < lt && isHtmlWs(s[st.i] as string)) st.i++
+    if (st.i < lt) st.out += ' '
+    else break
+  }
+  st.i = lt
+}
+
+function extractHtml(s: string): string {
+  const end = s.length
+  const st: HtmlState = { i: 0, out: '' }
+  while (st.i < end) {
+    const needsWhitespace = st.out.length > 0 && st.out[st.out.length - 1] !== ' '
+    htmlCopyText(s, st, end, needsWhitespace)
+    htmlComment(s, st, end) ||
+      htmlCdata(s, st, end, true) ||
+      htmlSkipElement(s, st, end, 'script') ||
+      htmlSkipElement(s, st, end, 'style') ||
+      htmlSkipTag(s, st, end)
+  }
+  return st.out
+}
+
 const elem = (x: Arg) => inner(bare(x.type))
 const illegal = (name: string, i: number, t: CHType) => new CHError(43, `Illegal type ${typeToString(t)} of argument #${i + 1} of function ${name}`)
 
@@ -149,6 +283,40 @@ function locate(x: number, y: number, r: Ring): number {
     if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside
   }
   return inside ? 1 : 0
+}
+
+/** Nesting of a polygon argument by its values: 1 ring, 2 polygon, 3 multipolygon. */
+const polyDepth = (x: unknown): number => {
+  let d = 0
+  let v = x
+  while (Array.isArray(v) && v.length) {
+    d++
+    v = v[0]
+  }
+  return Math.max(d - 1, 0)
+}
+
+/** The server rejects self-intersecting rings with BAD_ARGUMENTS. */
+function assertSimple(r: Ring): void {
+  const n = r.length
+  const orient = (a: [number, number], b: [number, number], c: [number, number]) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+  const edge = (i: number) => [r[i] as [number, number], r[(i + 1) % n] as [number, number]] as const
+  const crosses = (a: [number, number], b: [number, number], c: [number, number], d: [number, number]) => {
+    const d1 = orient(c, d, a)
+    const d2 = orient(c, d, b)
+    const d3 = orient(a, b, c)
+    const d4 = orient(a, b, d)
+    return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
+  }
+  for (let i = 0; i < n; i++) {
+    const [a, b] = edge(i)
+    if (a[0] === b[0] && a[1] === b[1]) continue
+    for (let j = i + 1; j < n; j++) {
+      if (j === (i + 1) % n || (j + 1) % n === i) continue
+      const [c, d] = edge(j)
+      if (crosses(a, b, c, d)) throw new CHError(36, 'Polygon is not simple')
+    }
+  }
 }
 
 /** arrayROCAUC and arrayAUCPR: walk the scores from the highest, ties as one step; ROC sums trapezoids, PR weights precision by the recall gained. */
@@ -1106,30 +1274,41 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   pointInPolygon: {
-    ret: (a) => {
+    ret: (a, env) => {
       if (a.length < 2) throw new CHError(35, `Number of arguments for function pointInPolygon doesn't match: passed ${a.length}`)
       if (!isTuple((a[0] as Arg).type)) throw illegal('pointInPolygon', 0, (a[0] as Arg).type)
+      // Before 25.8 every array argument had to be a plain ring; polygons and multipolygons came later.
+      const old = Number.parseInt(env?.version ?? '0', 10) < 25
       a.slice(1).forEach((x, i) => {
         if (!isArray(x.type)) throw illegal('pointInPolygon', i + 1, x.type)
+        let t = x.type
+        let d = 0
+        while (isArray(t)) {
+          d++
+          t = inner(t)
+        }
+        if (old ? d !== 1 : d > 3) throw illegal('pointInPolygon', i + 1, x.type)
       })
       return T('UInt8')
     },
     run: (v) => {
       const [x, y] = (v[0] as unknown[]).map(toNumber) as [number, number]
-      // Every array is a ring or a polygon (array of rings); the first ring is the outline, the rest are holes.
-      const [outer, ...holes] = v.slice(1).flatMap((r) => (Array.isArray((r as unknown[][])[0]?.[0]) ? (r as unknown[]).map(ringOf) : [ringOf(r)]))
-      return outer && locate(x, y, outer) && holes.every((h) => locate(x, y, h) !== 1) ? 1 : 0
+      // Each argument is a ring, a polygon (rings, first is the outline) or a multipolygon (array of polygons).
+      const args = v.slice(1)
+      const polygons: Ring[][] = []
+      const depth = polyDepth(args[0])
+      if (depth <= 1) polygons.push(args.map(ringOf))
+      else if (depth === 2) for (const a of args) polygons.push((a as unknown[]).map(ringOf))
+      else for (const a of args) for (const p of a as unknown[]) polygons.push((p as unknown[]).map(ringOf))
+      for (const poly of polygons) for (const ring of poly) assertSimple(ring)
+      return polygons.some((p) => p[0] && locate(x, y, p[0]) && p.slice(1).every((h) => locate(x, y, h) !== 1)) ? 1 : 0
     },
   },
   pointInEllipses: def('pointInEllipses', 'nnnnnn', U8, (v) => {
     const [x, y, x1, y1, rx, ry] = v.map(toNumber) as [number, number, number, number, number, number]
     return ((x - x1) / rx) ** 2 + ((y - y1) / ry) ** 2 <= 1 ? 1 : 0
   }),
-  extractTextFromHTML: def('extractTextFromHTML', 's', S, (v) =>
-    decodeHtml((v[0] as string).replace(/<(script|style)\b[\s\S]*?<\/\1\s*>|<!--[\s\S]*?-->|<[^>]*>/gi, ' '))
-      .replace(/\s+/g, ' ')
-      .trim()
-  ),
+  extractTextFromHTML: def('extractTextFromHTML', 's', S, (v) => extractHtml(v[0] as string)),
   decodeHTMLComponent: def('decodeHTMLComponent', 's', S, (v) => decodeHtml(v[0] as string)),
   dumpColumnStructure: {
     ...def('dumpColumnStructure', '.', S, (v, a) => {

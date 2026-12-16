@@ -62,16 +62,16 @@ const arrs = (fn: string, ret: CHType | ((a: Arg[]) => CHType), ...pos: number[]
 const rxCache = new Map<string, RegExp>()
 /** RE2 pattern as a JS RegExp; RE2's leading (?ims) flags are the only syntax translated. */
 function rx(p: string, flags = 'u'): RegExp {
-  const key = flags + p
-  let r = rxCache.get(key)
+  let r = rxCache.get(flags + p)
   if (!r) {
     const m = /^\(\?([ims]+)\)/.exec(p)
+    const all = [...new Set((flags + (m ? m[1] : '')).split(''))].join('')
     try {
-      r = new RegExp(m ? p.slice(m[0].length) : p, flags + (m ? m[1] : ''))
+      r = new RegExp(m ? p.slice(m[0].length) : p, all)
     } catch (e) {
       throw new CHError(427, `OptimizedRegularExpression: cannot compile re2: ${p}, error: ${(e as Error).message}`)
     }
-    rxCache.set(key, r)
+    rxCache.set(flags + p, r)
   }
   r.lastIndex = 0
   return r
@@ -129,7 +129,11 @@ function pad(left: boolean, utf8: boolean): ScalarDef {
 
 /** Needle positions (0-based, -1 when absent) of every needle, as literals or as regular expressions. */
 const positions = (h: string, needles: unknown[], re: boolean, ci: boolean) =>
-  (needles as string[]).map((n) => (re ? h.search(rx(n, ci ? 'ui' : 'u')) : lower(h, ci).indexOf(lower(n, ci))))
+  (needles as string[]).map((n) => {
+    if (!re) return lower(h, ci).indexOf(lower(n, ci))
+    // Hyperscan compiles patterns as C strings (a NUL ends one) with HS_FLAG_DOTALL.
+    return h.search(rx(n.split('\0')[0] as string, ci ? 'sui' : 'su'))
+  })
 
 const multiKinds: Record<string, [CHType, (p: number[]) => unknown]> = {
   Any: [U8, (p) => (p.some((x) => x >= 0) ? 1 : 0)],

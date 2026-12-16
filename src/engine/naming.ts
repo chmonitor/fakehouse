@@ -3,9 +3,11 @@
 import type { Expr } from '../sql/ast'
 import { floatText, validText } from './text'
 
+const LIT_ESCAPES: Record<string, string> = { '\\': '\\\\', "'": "\\'", '\0': '\\0', '\b': '\\b', '\f': '\\f', '\n': '\\n', '\r': '\\r', '\t': '\\t' }
+
 function lit(v: unknown, raw?: string): string {
   if (v === null) return 'NULL'
-  if (typeof v === 'string') return `'${validText(v).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\0/g, '\\0')}'`
+  if (typeof v === 'string') return `'${validText(v).replace(/[\\'\0\b\f\n\r\t]/g, (c) => LIT_ESCAPES[c] as string)}'`
   if (typeof v === 'boolean') return v ? 'true' : 'false'
   if (typeof v === 'number' && Number.isNaN(v)) return 'nan'
   if (typeof v === 'number' && !Number.isFinite(v)) return v > 0 ? 'inf' : '-inf'
@@ -33,6 +35,8 @@ export const setAliasNames = (on: boolean): void => {
 const sub = (e: Expr): string => (aliasNames ? e.alias : undefined) ?? exprName(e)
 
 const isLit = (x: Expr): boolean => x.k === 'lit' || ((x.k === 'array' || x.k === 'tuple') && x.items.every(isLit))
+/** An array literal with a NULL is parsed as the array() function, so `::` does not quote it. */
+const hasNull = (x: Expr): boolean => (x.k === 'lit' ? x.v === null : (x.k === 'array' || x.k === 'tuple') && x.items.some(hasNull))
 
 export function exprName(e: Expr): string {
   return nameOf(e, sub, !aliasNames)
@@ -104,9 +108,14 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
     case 'subq':
       return '_subquery'
     case 'cast': {
-      // `x::T` prints literal operands (and tuple literals) as a string field; everything else stays an expression.
+      // `x::T` prints literal operands (and tuple/array literals) as a string field; everything else stays an expression.
       let inner = sub(e.e)
-      if (e.op && (e.e.k === 'lit' || e.e.k === 'tuple') && inner !== 'NULL' && !/^'.*'$/s.test(inner))
+      if (
+        e.op &&
+        (e.e.k === 'lit' || e.e.k === 'tuple' || (e.e.k === 'array' && !hasNull(e.e) && e.e.items.every(isLit))) &&
+        inner !== 'NULL' &&
+        !/^'.*'$/s.test(inner)
+      )
         inner = `'${inner.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
       // The old planner inlines the type argument; the analyzer names it by its alias.
       const type = !old && e.typeExpr?.alias ? e.typeExpr.alias : `'${e.type.replace(/[\\']/g, '\\$&')}'`
