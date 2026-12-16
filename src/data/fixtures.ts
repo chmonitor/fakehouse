@@ -12,6 +12,7 @@ import { hash64 } from '../engine/functions'
 import { DAY, hashString, rng } from '../engine/values'
 import { CHError } from '../errors'
 import { bare, type CHType, inner, isDate, isDateTime, isDateTime64, isFloat, isInt, parseType, tupleElements } from '../types'
+import { parseVersion } from '../versions'
 import { keeperCluster, zookeeper, zookeeperConnection, zookeeperInfo } from './keeper'
 import { DATABASES, ERROR_SAMPLES, isMergeTree, SAMPLE_QUERIES, USER_TABLES, USERS, type UserTable } from './model'
 import type { SchemaProfile } from './schema'
@@ -1249,6 +1250,48 @@ interface LazyTable {
 
 const cache = new Map<string, LazyTable>()
 const CACHE_LIMIT = 400
+
+const versionKey = (v: string) => {
+  const p = parseVersion(v)
+  return p.major * 100 + p.minor
+}
+
+/**
+ * Tables a recorded server answers with an error rather than rows, because
+ * the log or feature behind them is off in that server's configuration.
+ * `from` limits the error to the versions the SQL oracle recorded it on, so a
+ * version that runs the feature keeps serving rows.
+ */
+const TABLE_ERRORS: Record<string, { code: number; message: string; from?: string }> = {
+  symbols: { from: '24', code: 446, message: "Introspection functions are disabled, because setting 'allow_introspection_functions' is set to 0" },
+  jemalloc_arena_bins: { from: '26', code: 164, message: 'The jemalloc profiler is not enabled on this server' },
+  jemalloc_bins: { from: '26', code: 164, message: 'The jemalloc profiler is not enabled on this server' },
+  jemalloc_profile_text: { from: '26', code: 164, message: 'The jemalloc profiler is not enabled on this server' },
+  jemalloc_sampled_allocations: { from: '26', code: 164, message: 'The jemalloc profiler is not enabled on this server' },
+  jemalloc_stats: { from: '26', code: 164, message: 'The jemalloc profiler is not enabled on this server' },
+}
+
+/** The error a recorded server reports for system.<table>, or null when it serves rows. */
+export function systemTableError(name: string, profile: SchemaProfile): CHError | null {
+  const e = TABLE_ERRORS[name]
+  if (!e || (e.from && versionKey(profile.version) < versionKey(e.from))) return null
+  return new CHError(e.code, e.message)
+}
+
+/**
+ * Columns SELECT * leaves out: system.zookeeper's Keeper stat columns are
+ * MATERIALIZED. zookeeperName became a visible column in 26.1, as the
+ * recorded oracle shows.
+ */
+export function hiddenSystemColumns(name: string, profile: SchemaProfile): string[] {
+  if (name !== 'zookeeper') return []
+  const visible = new Set(['name', 'value', 'path'])
+  if (parseVersion(profile.version).major >= 26) visible.add('zookeeperName')
+  return (profile.columns['system.zookeeper'] ?? []).map(([c]) => c).filter((c) => !visible.has(c))
+}
+
+/** Before 24.1 system.zookeeper reports BAD_ARGUMENTS unless the query filters on path. */
+export const zookeeperRequiresPath = (profile: SchemaProfile) => versionKey(profile.version) < versionKey('24.1')
 
 /**
  * Rows for system.<table> projected onto the version schema. `demand` holds

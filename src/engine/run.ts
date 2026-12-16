@@ -1,5 +1,5 @@
 import { CLUSTER_NAME, CLUSTER_NAMES, type ClusterConfig, clusterInstances } from '../cluster'
-import { type FixtureCtx, type InstanceInfo, systemTable, userTable } from '../data/fixtures'
+import { type FixtureCtx, hiddenSystemColumns, type InstanceInfo, systemTable, systemTableError, userTable, zookeeperRequiresPath } from '../data/fixtures'
 import { informationSchemaTable, informationSchemaTableNames } from '../data/informationSchema'
 import { DATABASES, USER_TABLES } from '../data/model'
 import { profileFor } from '../data/schema'
@@ -81,8 +81,13 @@ class FixtureCatalog implements Catalog {
         )
       }
       if (!ctx.profile.columns[`system.${name}`]) throw unknownTable(s, db, name)
+      const tableError = systemTableError(name, ctx.profile)
+      if (tableError) throw tableError
+      // Old system.zookeeper can only read a path it was given.
+      if (name === 'zookeeper' && zookeeperRequiresPath(ctx.profile) && !/\bpath\b/i.test(s.sql))
+        throw new CHError(36, 'Cannot read system.zookeeper without a path condition')
       const t = systemTable(name, ctx, s.demand)
-      return relation(t.cols, t.rows, ctx.profile.aliasColumns?.[`system.${name}`])
+      return relation(t.cols, t.rows, [...(ctx.profile.aliasColumns?.[`system.${name}`] ?? []), ...hiddenSystemColumns(name, ctx.profile)])
     }
     // INFORMATION_SCHEMA is a virtual database: known names answer, unknown ones report unknown table, not unknown database.
     if (/^information_schema$/i.test(db)) {

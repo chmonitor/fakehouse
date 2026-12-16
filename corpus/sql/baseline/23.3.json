@@ -19366,6 +19366,7 @@
 "schema:system.workloads",
 "schema:system.zeros",
 "schema:system.zeros_mt",
+"schema:system.zookeeper",
 "schema:system.zookeeper_connection",
 "schema:system.zookeeper_connection_log",
 "schema:system.zookeeper_info",
