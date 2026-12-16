@@ -28,7 +28,7 @@ const CRC32C = (() => {
 })()
 
 /** The crc32 instruction: reflected CRC32C, the accumulator is the whole state (no final xor). */
-function crc32(crc: number, bytes: Uint8Array, caseInsensitive: boolean): number {
+export function crc32c(crc: number, bytes: Uint8Array, caseInsensitive = false): number {
   for (let i = 0; i < bytes.length; i++) {
     const x = caseInsensitive ? (bytes[i] as number) | 0x20 : (bytes[i] as number)
     crc = (crc >>> 8) ^ (CRC32C[(crc ^ x) & 0xff] as number)
@@ -37,14 +37,14 @@ function crc32(crc: number, bytes: Uint8Array, caseInsensitive: boolean): number
 }
 
 /** Hash of one shingle; an empty shingle keeps the initial all-ones accumulator. */
-const shingleHash = (bytes: Uint8Array, ci: boolean): bigint => (bytes.length ? BigInt(crc32(0xffffffff, bytes, ci)) : MAX64)
+const shingleHash = (bytes: Uint8Array, ci: boolean): bigint => (bytes.length ? BigInt(crc32c(0xffffffff, bytes, ci)) : MAX64)
 
 /** Hash of a word shingle: the words from `offset` on, then the ones before it. */
 function shingleHashWords(words: Uint8Array[], offset: number, ci: boolean): bigint {
   let crc = 0xffffffff
   for (let i = 0; i < words.length; i++) {
     const w = words[(i + offset) % words.length] as Uint8Array
-    if (w.length) crc = crc32(crc, w, ci)
+    if (w.length) crc = crc32c(crc, w, ci)
   }
   return BigInt(crc)
 }
