@@ -76,7 +76,7 @@ export interface Select {
   windows: Record<string, WindowSpec>
   qualify?: Expr
   orderBy?: OrderItem[]
-  limitBy?: { n: number; offset: number; by: Expr[] }
+  limitBy?: { n: Expr; offset: Expr; by: Expr[] }
   limit?: Expr
   offset?: Expr
   settings: Record<string, unknown>

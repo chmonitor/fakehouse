@@ -38,8 +38,10 @@ export function valueText(v: unknown, t: CHType, tz: string, nested = false): st
     case 'Float32':
       return floatText(Number(v), true)
     case 'Float64':
-    case 'BFloat16':
       return floatText(Number(v))
+    case 'BFloat16':
+      // BFloat16 is a Float32 with a short mantissa: the server prints the shortest Float32 text.
+      return floatText(Number(v), true)
     case 'Decimal':
     case 'Decimal32':
     case 'Decimal64':
@@ -47,6 +49,8 @@ export function valueText(v: unknown, t: CHType, tz: string, nested = false): st
     case 'Decimal256':
       return decimalText(Number(v), decimalScale(b))
     case 'Date':
+      // Date is a UInt16 day count: anything before the epoch saturates to 1970-01-01.
+      return quoteIf(formatDate(Math.max(0, Math.min(65535, Number(v)))), nested)
     case 'Date32':
       return quoteIf(formatDate(Number(v)), nested)
     case 'DateTime':

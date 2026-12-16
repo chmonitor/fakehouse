@@ -199,10 +199,37 @@ const SHIFT: Record<string, (x: bigint, n: bigint, bits: number) => bigint> = {
 for (const [name, f] of Object.entries(SHIFT)) {
   MATH_FUNCTIONS[name] = {
     ret: (a) => {
+      // Strings shift as one byte string and keep their type.
+      if (a.length === 2 && bare((a[0] as Arg).type).base === 'String') return T('String')
+      if (a.length === 2 && bare((a[0] as Arg).type).base === 'FixedString') return bare((a[0] as Arg).type)
       check(name, a, 2)
-      return intOf((a[0] as Arg).type)
+      // The result is as wide as the widest operand, the shift count included.
+      return intType(
+        a.some((x) => signed(x.type)),
+        Math.max(...a.map((x) => bitsOf(x.type)))
+      )
     },
-    run: (v, _a, ret) => wrap(ret, bitsOf(ret), f(big(v[0]), big(v[1]), bitsOf(ret))),
+    run: (v, _a, ret, env) => {
+      const n = big(v[1])
+      const major = Number.parseInt(env.version, 10)
+      // A negative count is an error from 24.8 on; before that it shifts everything out.
+      if (n < 0n && major >= 24) throw new CHError(69, `Shift count ${n} is out of bounds`)
+      if (ret.base === 'String' || ret.base === 'FixedString') {
+        const bytes = latin1(v[0] as string)
+        const width = bytes.length
+        const zero = ret.base === 'FixedString' ? '\0'.repeat(width) : ''
+        if (n < 0n || n >= BigInt(width * 8)) return zero
+        let x = 0n
+        for (const b of bytes) x = (x << 8n) | BigInt(b)
+        const bits = BigInt(width * 8)
+        const right = /Right$/.test(name)
+        const rotate = name.startsWith('bitRotate')
+        const k = rotate ? n % bits : n
+        const y = BigInt.asUintN(width * 8, rotate ? (right ? (x >> k) | (x << (bits - k)) : (x << k) | (x >> (bits - k))) : right ? x >> k : x << k)
+        return chars(Array.from({ length: width }, (_, i) => Number((y >> BigInt((width - 1 - i) * 8)) & 255n)))
+      }
+      return wrap(ret, bitsOf(ret), f(big(v[0]), n, bitsOf(ret)))
+    },
   }
 }
 MATH_FUNCTIONS.bitTest = {
@@ -239,10 +266,15 @@ MATH_FUNCTIONS.roundToExp2 = {
     check('roundToExp2', a, 1)
     return intOf((a[0] as Arg).type, true)
   },
-  run: (v) => {
+  run: (v, _a, ret) => {
     const x = toNumber(v[0])
+    if (isFloat(ret)) {
+      // Largest power of two not above |x|, with x's sign (0.9 -> 0.5, -0.2 -> -0.125).
+      if (x === 0 || !Number.isFinite(x)) return x || 0
+      const r = 2 ** Math.floor(Math.log2(Math.abs(x)))
+      return x < 0 ? -r : r
+    }
     if (!(x > 0)) return 0
-    if (x < 1) return 1
     return narrow(2n ** BigInt(big(v[0]).toString(2).length - 1))
   },
 }

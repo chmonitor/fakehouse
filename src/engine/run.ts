@@ -13,7 +13,7 @@ import { type Catalog, type Col, type Relation, ROW_ENV, type Session, type Tagg
 import { executeQuery } from './executor'
 import { FUNCTIONS, lookupFunction, type ScalarDef } from './functions'
 import { missingParam, syntaxError, unknownDatabase, unknownTable } from './messages'
-import { setAliasNames } from './naming'
+import { setAliasNames, setArrayCommonNames } from './naming'
 import { setDateTime64Clamped } from './values'
 
 export interface RunOptions {
@@ -305,6 +305,7 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
   const version = parseVersion(inst.version)
   const analyzer = analyzerOn(version, merged)
   setAliasNames(analyzer)
+  setArrayCommonNames(compareVersions(version, parseVersion('24.8')) >= 0)
   setDateTime64Clamped(compareVersions(version, parseVersion('26')) < 0)
   canonicalNames(statement.query, !analyzer)
   numberSubqueries(statement.query)

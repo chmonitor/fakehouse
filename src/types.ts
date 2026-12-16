@@ -293,8 +293,10 @@ function numericSupertype(types: CHType[]): CHType | null {
 /** Common supertype for if/multiIf/UNION/arrays; null when ClickHouse would reject the mix. */
 export function supertype(types: CHType[]): CHType | null {
   const real = types.filter((t) => !isNothing(t))
-  const anyNull = types.some((t) => hasNullable(t) || bare(t).base === 'Nothing')
-  if (real.length === 0) return types[0] ?? T('Nothing')
+  // A bare Nothing is the identity of the supertype (supertype(Nothing, String) is String);
+  // only an explicit Nullable makes the result nullable.
+  const anyNull = types.some((t) => hasNullable(t))
+  if (real.length === 0) return types.find((t) => t.base === 'Nullable') ?? types[0] ?? T('Nothing')
   const allLC = real.every(isLowCardinality)
   const strip = real.map((t) => bare(t))
   let out: CHType | null = null

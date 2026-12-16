@@ -210,6 +210,8 @@ export class Parser {
       } while (this.acceptOp(','))
     }
     this.expectKw('SELECT')
+    // TOP n is an old spelling of LIMIT n, before the column list.
+    if (this.acceptKw('TOP')) s.limit = this.unary()
     if (this.acceptKw('DISTINCT')) s.distinct = true
     else this.acceptKw('ALL')
     s.columns = this.selectList()
@@ -250,7 +252,7 @@ export class Parser {
         a = this.expr()
       } else if (this.acceptKw('OFFSET')) off = this.expr()
       if (this.acceptKw('BY')) {
-        s.limitBy = { n: Number((a as { v: number }).v), offset: off ? Number((off as { v: number }).v) : 0, by: this.exprList() }
+        s.limitBy = { n: a, offset: off ?? { k: 'lit', v: 0 }, by: this.exprList() }
         if (this.acceptKw('LIMIT')) {
           a = this.expr()
           if (this.acceptOp(',')) {

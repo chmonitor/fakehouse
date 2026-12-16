@@ -7,6 +7,7 @@
  *   String/FixedString/UUID/IPv4/IPv6/Enum → string
  */
 
+import { CHError } from '../errors'
 import { bare, type CHType, decimalScale, dt64Precision, typeTimezone } from '../types'
 
 const DAY = 86400
@@ -234,6 +235,7 @@ export function roundDecimal(x: number, digits: number, t: CHType, op: 'round' |
   const scale = decimalScale(t)
   const u = scaleRound(x, scale)
   const step = scale - digits
+  if (step > 308) throw new CHError(69, `Precision ${digits} is out of bounds`)
   if (step <= 0) return Number(`${u}e-${scale}`)
   const f = 10n ** BigInt(step)
   const q = u / f

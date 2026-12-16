@@ -16,6 +16,7 @@ function lit(v: unknown, raw?: string): string {
     // A negative zero prints as 0: the server keeps the integer value, not the sign.
     if (raw !== undefined && /^-?\d+$/.test(raw)) return Number(raw) === 0 ? '0' : raw
     if (raw !== undefined && /[.eE]/.test(raw)) {
+      if (Object.is(v, -0)) return '-0.'
       const t = floatText(v)
       return /[.eE]/.test(t) ? t : `${t}.`
     }
@@ -25,6 +26,11 @@ function lit(v: unknown, raw?: string): string {
 }
 
 let aliasNames = true
+/** Before 24.8 the name keeps each array element's own type ([1, 2., 3]); later it prints the common type ([1., 2., 3.]). */
+let arrayCommon = true
+export const setArrayCommonNames = (on: boolean): void => {
+  arrayCommon = on
+}
 const OLD_PLANNER_NAMES: Record<string, string> = { ln: 'log', regexp_matches: 'match', regexp_replace: 'replaceRegexpAll' }
 
 /** The analyzer names a nested alias by its name; the old planner inlines the expression. */
@@ -96,7 +102,17 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
     case 'param':
       return `_CAST(${e.name}, '${e.type}')`
     case 'array': {
-      const items = e.items.map(sub).join(', ')
+      // The name prints each element after conversion to the array's common type:
+      // a float element turns the integer ones into floats too ([1, 2., 3] is [1., 2., 3.]).
+      const floatish = arrayCommon && e.items.some((x) => x.k === 'lit' && typeof x.v === 'number' && (!Number.isInteger(x.v) || /[.eE]/.test(x.raw ?? '')))
+      const el = (x: Expr): string => {
+        if (floatish && x.k === 'lit' && typeof x.v === 'number' && Number.isInteger(x.v) && !/[.eE]/.test(x.raw ?? '')) {
+          const t = floatText(x.v)
+          return /[.eE]/.test(t) ? t : `${t}.`
+        }
+        return sub(x)
+      }
+      const items = e.items.map(el).join(', ')
       // The old planner writes a non-literal array as the array() call.
       return old && !e.items.every(litEl) ? `array(${items})` : `[${items}]`
     }
@@ -109,7 +125,8 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
       return `_subquery_${e.n ?? 1}`
     case 'cast': {
       // `x::T` prints literal operands (and tuple/array literals) as a string field; everything else stays an expression.
-      let inner = sub(e.e)
+      // Elements keep their own literal form here: [-1.1, 2, -3] is not re-typed like a bare array argument.
+      let inner = e.e.k === 'array' && e.e.items.every(isLit) ? `[${e.e.items.map(sub).join(', ')}]` : sub(e.e)
       if (
         e.op &&
         (e.e.k === 'lit' || e.e.k === 'tuple' || (e.e.k === 'array' && !hasNull(e.e) && e.e.items.every(isLit))) &&

@@ -843,7 +843,9 @@ function startOf(seconds: number): ScalarDef {
     ret: (a) => {
       const t = bare((a[0] as Arg).type)
       if (!isTimeLike(t)) throw illegal('toStartOf', t)
-      const tz = argText(a[1]) ?? typeTimezone(t)
+      const given = argText(a[1])
+      if (given === '') throw new CHError(43, 'An empty time zone is not allowed')
+      const tz = given ?? typeTimezone(t)
       return T(tz ? `DateTime('${tz}')` : 'DateTime')
     },
     run: (v, a, _r, env) => {
@@ -851,7 +853,8 @@ function startOf(seconds: number): ScalarDef {
       const tz = argText(a[1]) ?? typeTimezone(t) ?? env.tz
       const secs = Math.floor(toEpochSeconds(v[0], t, tz))
       const off = tzOffset(secs, tz)
-      return Math.floor((secs + off) / seconds) * seconds - off
+      // DateTime is unsigned: a result before the epoch saturates at 0.
+      return Math.max(0, Math.floor((secs + off) / seconds) * seconds - off)
     },
   }
 }
@@ -892,7 +895,11 @@ function toInt(name: string, mode: 'throw' | 'zero' | 'null'): ScalarDef {
         }
       } else if (isDate(at)) n = Number(x)
       else n = toNumber(x)
-      if (!Number.isFinite(n)) return 0
+      if (!Number.isFinite(n)) {
+        if (mode === 'null') return null
+        if (mode === 'zero') return 0
+        throw new CHError(70, `Value ${n} cannot be converted to ${name}`)
+      }
       return wrapInt(Math.trunc(n), t)
     },
   }
@@ -1088,6 +1095,43 @@ function positiveModulo(name: string): ScalarDef {
   }
 }
 
+/** Common type of least/greatest: Nothing arguments do not drag it down, but a NULL makes it Nullable. */
+const leastGreatestType = (a: Arg[]): CHType => {
+  const types = a.map((x) => x.type)
+  const real = types.filter((t) => bare(t).base !== 'Nothing' && !(isArray(t) && inner(t).base === 'Nothing'))
+  const st = supertype(real.length ? real : types) ?? (a[0] as Arg).type
+  return types.some((t) => hasNullable(t) || bare(t).base === 'Nothing') && !hasNullable(st) ? makeNullable(st) : st
+}
+
+/** 10^d, rejecting precisions whose scale does not fit a Float64 (the server raises code 69). */
+const pow10 = (d: number): number => {
+  if (d > 308 || d < -308) throw new CHError(69, `Precision ${d} is out of bounds`)
+  return 10 ** d
+}
+
+const intValue = (x: unknown): bigint => (typeof x === 'bigint' ? x : BigInt(Math.trunc(Number(x))))
+
+/** Round a whole number at a step `p` (a power of ten), keeping the sign rules of each mode. */
+const roundWhole = (q: bigint, p: number, mode: 'round' | 'floor' | 'ceil'): bigint => {
+  const step = BigInt(p)
+  const neg = q < 0n
+  const a = neg ? -q : q
+  const down = (a / step) * step
+  const up = ((a + step - 1n) / step) * step
+  const r = mode === 'round' ? ((a + step / 2n) / step) * step : mode === 'floor' ? (neg ? up : down) : neg ? down : up
+  return neg ? -r : r
+}
+
+/** floor/ceil of a float at `d` digits. Float32 does the scaling in float32, so 0.7f * 10 is exactly 7. */
+const directed = (x: number, d: number, t: CHType, op: (n: number) => number): number => {
+  if (t.base === 'Float32') {
+    const f = Math.fround(pow10(d))
+    return Math.fround(op(Math.fround(x * f)) / f)
+  }
+  const f = pow10(d)
+  return op(x * f) / f
+}
+
 export const FUNCTIONS: Record<string, ScalarDef> = {
   // Families in their own modules; definitions below take precedence.
   ...CONSTANTS_FUNCTIONS,
@@ -1191,12 +1235,26 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   assumeNotNull: { ret: (a) => stripNullable((a[0] as Arg).type), run: (v, _a) => v[0] ?? null, nulls: 'skip' },
   toNullable: { ret: (a) => makeNullable((a[0] as Arg).type), run: (v) => v[0], nulls: 'skip' },
+  clamp: {
+    ret: (a) => {
+      if (a.length !== 3) throw new CHError(42, `Number of arguments for function clamp doesn't match: passed ${a.length}, should be 3`)
+      const st = supertype(a.map((x) => x.type))
+      if (!st) throw new CHError(386, 'There is no supertype for the arguments of clamp')
+      return st
+    },
+    run: (v) => {
+      const [x, lo, hi] = v
+      if (compareValues(lo, hi) > 0) throw new CHError(36, 'The lowest bound must not be greater than the highest one')
+      if (compareValues(x, lo) < 0) return lo
+      return compareValues(x, hi) > 0 ? hi : x
+    },
+  },
   least: {
-    ret: (a) => supertype(a.map((x) => x.type)) ?? (a[0] as Arg).type,
+    ret: (a) => leastGreatestType(a),
     run: (v) => v.reduce((m, x) => (compareValues(x, m) < 0 ? x : m)),
   },
   greatest: {
-    ret: (a) => supertype(a.map((x) => x.type)) ?? (a[0] as Arg).type,
+    ret: (a) => leastGreatestType(a),
     run: (v) => v.reduce((m, x) => (compareValues(x, m) > 0 ? x : m)),
   },
   round: {
@@ -1206,8 +1264,11 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       const d = v.length > 1 ? toNumber(v[1]) : 0
       const t = bare((a[0] as Arg).type)
       if (isDecimal(t)) return roundDecimal(x, d, t, 'round')
-      if (isInt(t) && d >= 0) return v[0]
-      const f = 10 ** d
+      if (isInt(t) || t.base === 'Bool') {
+        if (d >= 0) return v[0]
+        return narrow(roundWhole(intValue(v[0]), pow10(-d), 'round'))
+      }
+      const f = pow10(d)
       // Banker's rounding for floats, as ClickHouse does.
       const y = x * f
       const r = Math.round(y)
@@ -1221,8 +1282,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       const t = bare((a[0] as Arg).type)
       const d = toNumber(v[1] ?? 0)
       if (isDecimal(t)) return roundDecimal(toNumber(v[0]), d, t, 'floor')
-      const f = 10 ** d
-      return Math.floor(toNumber(v[0]) * f) / f
+      if (isInt(t) || t.base === 'Bool') return d >= 0 ? v[0] : narrow(roundWhole(intValue(v[0]), pow10(-d), 'floor'))
+      return directed(toNumber(v[0]), d, t, Math.floor)
     },
   },
   ceil: {
@@ -1231,15 +1292,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       const t = bare((a[0] as Arg).type)
       const d = toNumber(v[1] ?? 0)
       if (isDecimal(t)) return roundDecimal(toNumber(v[0]), d, t, 'ceil')
-      const f = 10 ** d
-      return Math.ceil(toNumber(v[0]) * f) / f
+      if (isInt(t) || t.base === 'Bool') return d >= 0 ? v[0] : narrow(roundWhole(intValue(v[0]), pow10(-d), 'ceil'))
+      return directed(toNumber(v[0]), d, t, Math.ceil)
     },
   },
   log10: { ret: fixed(F64), run: (v) => Math.log10(toNumber(v[0])) },
   log: { ret: fixed(F64), run: (v) => Math.log(toNumber(v[0])) },
   ln: { ret: fixed(F64), run: (v) => Math.log(toNumber(v[0])) },
   sqrt: { ret: fixed(F64), run: (v) => Math.sqrt(toNumber(v[0])) },
-  exp: { ret: fixed(F64), run: (v) => Math.exp(toNumber(v[0])) },
+  exp: { args: [1, 1], ret: fixed(F64), run: (v) => Math.exp(toNumber(v[0])) },
   pow: {
     ret: (a, env) => {
       // Before 24.8 pow rejects Decimal arguments.
@@ -1582,7 +1643,11 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     ret: fixed(S),
     run: (v, a, _r, env) => {
       const el = inner(bare((a[0] as Arg).type))
-      return (v[0] as unknown[]).map((x) => (typeof x === 'string' ? x : valueText(x, el, env.tz))).join(v[1] === undefined ? '' : str(v[1]))
+      // NULL elements of a Nullable array are skipped, not printed.
+      return (v[0] as unknown[])
+        .filter((x) => x !== null && x !== undefined)
+        .map((x) => (typeof x === 'string' ? x : valueText(x, el, env.tz)))
+        .join(v[1] === undefined ? '' : str(v[1]))
     },
   },
   format: {
@@ -1683,7 +1748,10 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   transform: {
-    ret: (a) => {
+    ret: (a, env) => {
+      // Before 24.8 a NULL anywhere makes the result Nullable(Nothing), whatever the other arguments.
+      if (Number.parseInt(env?.version ?? '', 10) < 24 && a.some((x) => bare(x.type).base === 'Nothing')) return T('Nullable(Nothing)')
+      if (a.length < 3 || a.length > 4) throw new CHError(42, `Number of arguments for function transform doesn't match: passed ${a.length}, should be 3 or 4`)
       for (const i of [1, 2]) if (!isArray((a[i] as Arg).type)) throw illegal('transform', (a[i] as Arg).type, i + 1)
       if (a.length === 4) return supertype([inner(bare((a[2] as Arg).type)), (a[3] as Arg).type]) ?? (a[3] as Arg).type
       return (a[0] as Arg).type
@@ -1696,12 +1764,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         if (major < 24) throw new CHError(44, 'Illegal type of argument of function transform')
         if (/^U?Int(64|128|256)$/.test(x.base)) throw new CHError(major < 26 ? 36 : 48, 'There is no supertype for the transform arguments')
       }
+      // Before 24.8 a NULL argument makes the whole result NULL, even when a branch matches.
+      if (Number.parseInt(env.version, 10) < 24 ? v.some((x) => x === null) : v[0] === null) return null
       const from = v[1] as unknown[]
       const to = v[2] as unknown[]
       const i = from.findIndex((x) => compareValues(x, v[0]) === 0)
       if (i >= 0) return to[i]
       return v.length === 4 ? v[3] : v[0]
     },
+    nulls: 'skip',
   },
   JSONExtractString: {
     ret: fixed(S),
@@ -1797,6 +1868,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   has: {
     ret: fixed(U8),
     run: (v) => ((v[0] instanceof Map ? [...v[0].keys()] : (v[0] as unknown[])).some((x) => compareValues(x, v[1]) === 0) ? 1 : 0),
+    nulls: 'skip',
   },
   hasAny: { ret: fixed(U8), run: (v) => ((v[0] as unknown[]).some((x) => (v[1] as unknown[]).some((y) => compareValues(x, y) === 0)) ? 1 : 0) },
   indexOf: { ret: fixed(U64), run: (v) => (v[0] as unknown[]).findIndex((x) => compareValues(x, v[1]) === 0) + 1 },
@@ -1968,7 +2040,6 @@ const SHAPE: [string, number, number, number[]?][] = [
   ['abs', 1, 1],
   ['range', 1, 3],
   ['toString', 1, 2],
-  ['transform', 3, 4],
   ['tupleElement', 2, 3],
   ['greatest', 1, Infinity],
   ['arrayMax', 1, Infinity],
@@ -1988,13 +2059,13 @@ const SHAPE: [string, number, number, number[]?][] = [
 for (const [name, lo, hi, arrays = []] of SHAPE) {
   const def = FUNCTIONS[name] as ScalarDef
   const ret = def.ret
-  def.ret = (a) => {
+  def.ret = (a, env) => {
     if (a.length < lo || a.length > hi) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
     for (const i of arrays) {
       const t = a[i]?.type
       if (t && !isArray(t) && !isNothing(t) && !(isMap(t) && (name === 'has' || name === 'arrayElement'))) throw illegal(name, t, i + 1)
     }
-    return ret(a)
+    return ret(a, env)
   }
 }
 

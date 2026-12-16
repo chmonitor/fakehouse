@@ -9,6 +9,9 @@ import {
   inner,
   isArray,
   isDate,
+  isDecimal,
+  isFloat,
+  isInt,
   isMap,
   isTimeLike,
   isTuple,
@@ -212,9 +215,20 @@ function tableFunction(ref: TableRef & { k: 'func' }, s: Session, ctes: Map<stri
     case 'numbers':
     case 'numbers_mt': {
       const a = args.map((x) => toNumber(constArg(x, s)))
-      const [start, count] = a.length > 1 ? [a[0] as number, a[1] as number] : [0, a[0] as number]
-      const n = Math.min(count, 1_000_000)
-      return { cols: [{ name: 'number', type: T('UInt64'), quals: [] }], rows: Array.from({ length: n }, (_, i) => [start + i]) }
+      const start = a.length > 1 ? (a[0] as number) : 0
+      const count = a.length > 1 ? a[1] : a[0]
+      const step = a.length > 2 ? (a[2] as number) : 1
+      // numbers() with no arguments is unbounded; LIMIT is what bounds it. With a step the count
+      // spans the range [start, start+count), so it yields count/step rows.
+      const rows = a.length > 2 ? Math.ceil((count ?? 0) / step) : (count ?? hint ?? 1_000_000)
+      const n = Math.min(rows, 1_000_000)
+      return { cols: [{ name: 'number', type: T('UInt64'), quals: [] }], rows: Array.from({ length: n }, (_, i) => [start + i * step]) }
+    }
+    case 'zeros':
+    case 'zeros_mt': {
+      const count = args.length ? toNumber(constArg(args[0], s)) : undefined
+      const n = Math.min(count ?? hint ?? 1_000_000, 1_000_000)
+      return { cols: [{ name: 'zero', type: T('UInt8'), quals: [] }], rows: Array.from({ length: n }, () => [0]) }
     }
     case 'merge': {
       const db = constArg(args[0], s)
@@ -364,12 +378,23 @@ function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): 
   }
   let match: (l: unknown[], r: unknown[]) => boolean
   let pairs: (readonly [number, number])[] = []
+  let asofCol = -1
   const allRight = right.rows.map((_, i) => i)
   let candidates: (l: unknown[]) => readonly number[] = () => allRight
   if (j.using) {
     pairs = j.using.map((u) => [left.cols.findIndex((c) => c.name === u), right.cols.findIndex((c) => c.name === u)] as const)
     for (const [a, b] of pairs) if (a < 0 || b < 0) throw new CHError(47, 'Unknown identifier in USING clause')
-    match = (l, r) => pairs.every(([a, b]) => compareValues(l[a], r[b]) === 0)
+    if (j.strictness === 'ASOF') {
+      // The last USING column is the inequality (left >= right); the rest must be equal.
+      asofCol = (pairs[pairs.length - 1] as readonly [number, number])[1]
+      const first = pairs[pairs.length - 1] as readonly [number, number]
+      const lt = (left.cols[first[0]] as { type: CHType }).type
+      const rt = (right.cols[first[1]] as { type: CHType }).type
+      const ok = (t: CHType) => isInt(t) || isFloat(t) || isDecimal(t) || isTimeLike(t)
+      if (!ok(lt) || !ok(rt)) throw new CHError(169, `ASOF join over ${typeToString(lt)} and ${typeToString(rt)} is not supported`)
+      const eq = pairs.slice(0, -1)
+      match = (l, r) => eq.every(([a, b]) => compareValues(l[a], r[b]) === 0) && compareValues(l[first[0]], r[first[1]]) >= 0
+    } else match = (l, r) => pairs.every(([a, b]) => compareValues(l[a], r[b]) === 0)
   } else if (j.on) {
     if (!meetsMinVersion(s.version, 25, 8)) checkEquiJoin(j.on, left, right, s, ctes)
     const sc = scopeFor(s, cols, new Map(), ctes, null)
@@ -396,6 +421,22 @@ function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): 
   const strict = j.strictness
   for (const l of left.rows) {
     let hit = false
+    if (strict === 'ASOF') {
+      // Keep only the closest right row at or before the left one.
+      let best = -1
+      for (const ri of candidates(l)) {
+        const r = right.rows[ri] as unknown[]
+        if (!match(l, r)) continue
+        if (best < 0 || compareValues(r[asofCol], (right.rows[best] as unknown[])[asofCol]) > 0) best = ri
+      }
+      if (best >= 0) {
+        hit = true
+        rightUsed.add(best)
+        rows.push([...l, ...(right.rows[best] as unknown[])])
+      }
+      if (!hit && (j.kind === 'LEFT' || j.kind === 'FULL')) rows.push([...l, ...rightDefaults])
+      continue
+    }
     for (const ri of candidates(l)) {
       const r = right.rows[ri] as unknown[]
       if (!match(l, r)) continue
@@ -961,7 +1002,9 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
       return oi
     })
     const counts = new Map<string, number>()
-    const { n, offset } = sel.limitBy
+    const sc = scopeFor(s, [], new Map(), ctes, null)
+    const n = toNumber(evalConst(compile(sel.limitBy.n, sc)))
+    const offset = toNumber(evalConst(compile(sel.limitBy.offset, sc)))
     resultRows = resultRows.filter((r) => {
       const k = rowKey(by.map((i) => r[i]))
       const c = (counts.get(k) ?? 0) + 1
@@ -972,9 +1015,20 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   if (s.limitProbe?.sel === sel) s.limitProbe.rows = resultRows.length
   if (sel.limit || sel.offset) {
     const sc = scopeFor(s, [], new Map(), ctes, null)
-    const off = sel.offset ? toNumber(evalConst(compile(sel.offset, sc))) : 0
-    const lim = sel.limit ? toNumber(evalConst(compile(sel.limit, sc))) : Number.POSITIVE_INFINITY
-    resultRows = resultRows.slice(off, off + lim)
+    // LIMIT takes an integer count: a float keeps its value only when whole, and text or dates are refused.
+    const count = (e: Expr): number => {
+      const c = compile(e, sc)
+      const n = toNumber(evalConst(c))
+      const t = bare(c.type)
+      if (!(isInt(t) || t.base === 'Bool' || (isFloat(t) && Number.isInteger(n))))
+        throw new CHError(440, `Argument of LIMIT must be an integer, got ${typeToString(c.type)}`)
+      return n
+    }
+    const off = sel.offset ? count(sel.offset) : 0
+    const lim = sel.limit ? count(sel.limit) : Number.POSITIVE_INFINITY
+    // A negative count is an error before 26.10, and returns the last rows from then on.
+    if (lim < 0 && Number.parseInt(s.env.version, 10) < 26) throw new CHError(440, 'Argument of LIMIT must not be negative')
+    resultRows = lim < 0 ? resultRows.slice(Math.max(0, resultRows.length + lim)) : resultRows.slice(off, off + lim)
   }
   return { cols, rows: resultRows }
 }

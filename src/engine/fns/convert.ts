@@ -110,6 +110,8 @@ function intParser(t: CHType, strict: boolean): Parse {
   const uns = isUnsigned(t)
   return (x, a, _tz, major) => {
     const src = bare((a[0] as Arg).type).base
+    // inf and nan have no integer value: the server refuses them (CANNOT_CONVERT_TYPE).
+    if (src.startsWith('Float') && typeof x === 'number' && !Number.isFinite(x)) throw new CHError(70, `Value ${x} cannot be converted to ${t.base}`)
     if (strict && src.startsWith('Float') && !Number.isInteger(x)) return undefined
     const ip = bare((a[0] as Arg).type).base === 'IPv4' && typeof x === 'string'
     const uuid = bare((a[0] as Arg).type).base === 'UUID'

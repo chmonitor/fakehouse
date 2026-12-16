@@ -239,6 +239,7 @@ function lgamma(x: number, strict = false): number {
 
 function truncTo(x: unknown, digits: number, t: CHType): unknown {
   if (isDecimal(t)) return roundDecimal(toNumber(x), digits, t, 'trunc')
+  if (digits > 308 || digits < -308) throw new CHError(69, `Precision ${digits} is out of bounds`)
   if (typeof x === 'bigint' || (isInt(t) && Number.isInteger(x))) {
     if (digits >= 0) return x
     const p = 10n ** BigInt(-digits)
@@ -246,6 +247,10 @@ function truncTo(x: unknown, digits: number, t: CHType): unknown {
     return typeof x === 'bigint' ? r : Number(r)
   }
   if (typeof x !== 'number') return x
+  if (t.base === 'Float32') {
+    const p = Math.fround(10 ** digits)
+    return Math.fround(Math.trunc(Math.fround(x * p)) / p)
+  }
   const p = 10 ** digits
   return Math.trunc(x * p) / p
 }

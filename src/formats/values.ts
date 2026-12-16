@@ -57,7 +57,7 @@ export function jsonValue(v: unknown, t: CHType, o: JsonOpts): string {
   }
   if (isFloat(b)) {
     const n = Number(v)
-    return Number.isFinite(n) ? floatText(n, b.base === 'Float32') : 'null'
+    return Number.isFinite(n) ? (b.base === 'BFloat16' ? floatText(n, true) : floatText(n, b.base === 'Float32')) : 'null'
   }
   if (isDecimal(b)) return decimalText(Number(v), decimalScale(b))
   if (b.base === 'Array' || b.base === 'Tuple' || b.base === 'Map') return jsonComposite(v, b, o)
@@ -90,11 +90,11 @@ export function jsonWriter(t: CHType, o: JsonOpts): (v: unknown) => string {
     }
   }
   if (isFloat(b)) {
-    const f32 = b.base === 'Float32'
+    const text = (n: number) => floatText(n, b.base === 'Float32' || b.base === 'BFloat16')
     return (v) => {
       if (v === null || v === undefined) return 'null'
       const n = Number(v)
-      return Number.isFinite(n) ? floatText(n, f32) : 'null'
+      return Number.isFinite(n) ? text(n) : 'null'
     }
   }
   if (isDecimal(b)) {

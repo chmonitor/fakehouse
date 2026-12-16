@@ -558,7 +558,7 @@ const KEYED: Record<string, Keyed> = {
   arrayFilter: (t) => [t, (a, k) => a.filter((_, i) => truthy(k[i]))],
   arrayExists: () => [U8, (_a, k) => (k.some(truthy) ? 1 : 0)],
   arrayAll: () => [U8, (_a, k) => (k.every(truthy) ? 1 : 0)],
-  arrayCount: () => [T('UInt32'), (_a, k) => k.filter(truthy).length],
+  arrayCount: () => [T('UInt64'), (_a, k) => k.filter(truthy).length],
   arrayFirst: find(false, 'el'),
   arrayLast: find(true, 'el'),
   arrayFirstOrNull: find(false, 'null'),
@@ -640,7 +640,9 @@ function compileHigherOrder(e: Expr & { k: 'fn' }, sc: Scope): Compiled | null {
     if (!(isInt(kt) || kt.base === 'Bool' || (isNothing(kt) && !old))) throw new CHError(old ? 44 : 43, `Unexpected type of filter column of function ${name}`)
   }
   const arrT = bare((arrays[0] as Compiled).type)
-  const [type, run] = (KEYED[name] as Keyed)(arrT, inner(arrT), body.type)
+  const [keyedType, run] = (KEYED[name] as Keyed)(arrT, inner(arrT), body.type)
+  // arrayCount widened from UInt32 to UInt64 in 26.
+  const type = name === 'arrayCount' && !meetsMinVersion(sc.s.version, 26) ? T('UInt32') : keyedType
   return {
     type,
     ev: (c) => {
