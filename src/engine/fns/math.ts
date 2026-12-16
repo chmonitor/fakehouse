@@ -21,8 +21,9 @@ import {
   typeToString,
 } from '../../types'
 import type { Arg, ScalarDef } from '../functions'
+import { bytesString, stringBytes } from '../text'
 import { compareValues, toNumber } from '../values'
-import { chars, ip6Bytes, ip6Text, latin1 } from './convert'
+import { ip6Bytes, ip6Text } from './convert'
 import { F64, narrow } from './util'
 
 /** Every argument must be numeric (Bool included), and there must be exactly `n` of them. */
@@ -172,9 +173,9 @@ for (const [name, f] of Object.entries(BIT2)) {
         // From 25.x on two IPv6 values combine like their 16 bytes.
         if (ip && (major < 25 || a.some((x) => bare(x.type).base !== 'IPv6')))
           throw new CHError(major < 24 ? 43 : 48, `Illegal type IPv6 of argument of function ${name}`)
-        const [x, y] = v.map((s) => (ip ? ip6Bytes(s as string) : latin1(s as string))) as [number[], number[]]
+        const [x, y] = v.map((s) => (ip ? ip6Bytes(s as string) : [...stringBytes(s as string)])) as [number[], number[]]
         const r = x.map((p, i) => Number(f(BigInt(p), BigInt(y[i] as number))) & 255)
-        return ip ? ip6Text(r) : chars(r)
+        return ip ? ip6Text(r) : bytesString(Uint8Array.from(r))
       }
       return wrap(ret, bitsOf(ret), f(big(v[0]), big(v[1])))
     },
@@ -186,7 +187,8 @@ MATH_FUNCTIONS.bitNot = {
     check('bitNot', a, 1)
     return intOf((a[0] as Arg).type)
   },
-  run: (v, _a, ret) => (ret.base === 'FixedString' ? chars(latin1(v[0] as string).map((p) => p ^ 255)) : wrap(ret, bitsOf(ret), ~big(v[0]))),
+  run: (v, _a, ret) =>
+    ret.base === 'FixedString' ? bytesString(Uint8Array.from([...stringBytes(v[0] as string)].map((p) => p ^ 255))) : wrap(ret, bitsOf(ret), ~big(v[0])),
 }
 // Shifts and rotations: the first argument gives the type, a count past its width shifts everything out.
 const SHIFT: Record<string, (x: bigint, n: bigint, bits: number) => bigint> = {
@@ -223,7 +225,7 @@ for (const [name, f] of Object.entries(SHIFT)) {
       // A negative count is an error from 24.8 on; before that it shifts everything out.
       if (n < 0n && major >= 24) throw new CHError(69, `Shift count ${n} is out of bounds`)
       if (ret.base === 'String' || ret.base === 'FixedString') {
-        const bytes = latin1(v[0] as string)
+        const bytes = [...stringBytes(v[0] as string)]
         const width = bytes.length
         const zero = ret.base === 'FixedString' ? '\0'.repeat(width) : ''
         if (n < 0n || n >= BigInt(width * 8)) return zero
@@ -234,7 +236,7 @@ for (const [name, f] of Object.entries(SHIFT)) {
         const rotate = name.startsWith('bitRotate')
         const k = rotate ? n % bits : n
         const y = BigInt.asUintN(width * 8, rotate ? (right ? (x >> k) | (x << (bits - k)) : (x << k) | (x >> (bits - k))) : right ? x >> k : x << k)
-        return chars(Array.from({ length: width }, (_, i) => Number((y >> BigInt((width - 1 - i) * 8)) & 255n)))
+        return bytesString(Uint8Array.from(Array.from({ length: width }, (_, i) => Number((y >> BigInt((width - 1 - i) * 8)) & 255n))))
       }
       return wrap(ret, bitsOf(ret), f(big(v[0]), n, bitsOf(ret)))
     },
@@ -351,7 +353,13 @@ MATH_FUNCTIONS.bitHammingDistance = {
     check('bitHammingDistance', a, 2)
     return T('UInt8')
   },
-  run: (v) => (big(v[0]) ^ big(v[1])).toString(2).replace(/0/g, '').length,
+  // Before 24.1 only the low 64-bit limb of a wide type is compared.
+  run: (v, _a, _r, env) => {
+    const wide = Number.parseInt(env.version, 10) >= 24
+    const x = wide ? big(v[0]) : BigInt.asUintN(64, big(v[0]))
+    const y = wide ? big(v[1]) : BigInt.asUintN(64, big(v[1]))
+    return (x ^ y).toString(2).replace(/0/g, '').length
+  },
 }
 
 const wholeType = (fn: string, a: Arg[]) => {

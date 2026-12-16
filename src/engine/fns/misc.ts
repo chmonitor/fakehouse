@@ -34,6 +34,7 @@ import {
   typeToString,
 } from '../../types'
 import type { Arg, Env, ScalarDef } from '../functions'
+import { bytesString } from '../text'
 import { civil, DAY, formatDate, parseDate, parseDateTime, toEpochSeconds, toNumber, tzOffset } from '../values'
 import { DATES_FUNCTIONS } from './dates'
 import { H3_CORE } from './h3'
@@ -1572,7 +1573,8 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   JSONExtract: jsonExtract('JSONExtract', false),
   JSONExtractCaseInsensitive: jsonExtract('JSONExtractCaseInsensitive', true),
   ...jsonFamily(),
-  regexpQuoteMeta: def('regexpQuoteMeta', 's', S, (v) => (v[0] as string).replace(/[|()^$.[\]?*+{}:-]/g, '\\$&').replace(/\0/g, '\\0')),
+  // The server prefixes a backslash to these characters (NUL and '-' included, '}' not).
+  regexpQuoteMeta: def('regexpQuoteMeta', 's', S, (v) => (v[0] as string).replace(/[\0|()^$.[?*+{-]/g, '\\$&')),
   JSONArrayLength: def(
     'JSONArrayLength',
     's',
@@ -1710,7 +1712,7 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
     'UUIDStringToNum',
     'sn',
     T('FixedString(16)'),
-    (v) => (uuidText(v[0])?.replace(/-/g, '') ?? '0'.repeat(32)).replace(/../g, (h) => String.fromCharCode(Number.parseInt(h, 16))),
+    (v) => bytesString(Uint8Array.from((uuidText(v[0])?.replace(/-/g, '') ?? '0'.repeat(32)).match(/../g) ?? [], (h) => Number.parseInt(h, 16))),
     1,
     2
   ),

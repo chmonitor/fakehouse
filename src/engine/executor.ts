@@ -138,24 +138,25 @@ function collectAliases(exprs: (Expr | undefined)[], out: Map<string, Expr>): vo
 }
 
 /** Find arrayJoin() calls outside subqueries, lambdas and aggregates. */
-function findArrayJoins(e: Expr | undefined, out: Expr[], aliases: Map<string, Expr>, seen = new Set<string>()): void {
+function findArrayJoins(e: Expr | undefined, out: Expr[], aliases: Map<string, Expr>, seen = new Set<string>(), canonical?: Map<string, Expr>): void {
   if (!e) return
   if (e.k === 'fn') {
     if (e.name.toLowerCase() === 'arrayjoin' && !out.includes(e)) out.push(e)
-    for (const a of e.args) findArrayJoins(a, out, aliases, seen)
+    for (const a of e.args) findArrayJoins(a, out, aliases, seen, canonical)
   } else if (e.k === 'id' && e.parts.length === 1 && aliases.has(e.parts[0] as string) && !seen.has(e.parts[0] as string)) {
     seen.add(e.parts[0] as string)
-    findArrayJoins(aliases.get(e.parts[0] as string), out, aliases, seen)
+    // Follow the SELECT-list expression itself, so an alias and its expansion share one node.
+    findArrayJoins(canonical?.get(e.parts[0] as string) ?? aliases.get(e.parts[0] as string), out, aliases, seen, canonical)
   } else if (e.k === 'array' || e.k === 'tuple') {
-    for (const a of e.items) findArrayJoins(a, out, aliases, seen)
-  } else if (e.k === 'cast') findArrayJoins(e.e, out, aliases, seen)
+    for (const a of e.items) findArrayJoins(a, out, aliases, seen, canonical)
+  } else if (e.k === 'cast') findArrayJoins(e.e, out, aliases, seen, canonical)
   else if (e.k === 'case') {
-    findArrayJoins(e.base, out, aliases, seen)
+    findArrayJoins(e.base, out, aliases, seen, canonical)
     e.whens.forEach(([a, b]) => {
-      findArrayJoins(a, out, aliases, seen)
-      findArrayJoins(b, out, aliases, seen)
+      findArrayJoins(a, out, aliases, seen, canonical)
+      findArrayJoins(b, out, aliases, seen, canonical)
     })
-    findArrayJoins(e.else, out, aliases, seen)
+    findArrayJoins(e.else, out, aliases, seen, canonical)
   }
 }
 
@@ -830,7 +831,10 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
 
   // arrayJoin() in SELECT / WHERE / GROUP BY multiplies rows before anything else.
   const ajNodes: Expr[] = []
-  for (const e of [...sel.columns, sel.where, sel.prewhere, ...(Array.isArray(sel.groupBy) ? sel.groupBy : [])]) findArrayJoins(e, ajNodes, aliases)
+  const canonical = new Map<string, Expr>()
+  for (const c of sel.columns) if (c.alias) canonical.set(c.alias, c)
+  for (const e of [...sel.columns, sel.where, sel.prewhere, ...(Array.isArray(sel.groupBy) ? sel.groupBy : [])])
+    findArrayJoins(e, ajNodes, aliases, new Set(), canonical)
   const ajMap = new Map<Expr, number>()
   for (const node of ajNodes) {
     const sc = scopeFor(s, [...rel.cols, ...starCols], aliases, ctes, sel)
@@ -845,6 +849,12 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     for (const r of rel.rows) for (const v of (arg.ev({ row: [...r, ...r] }) as unknown[]) ?? []) rows.push([...r, v])
     rel = { cols: [...rel.cols, { name: `__arrayJoin${idx}`, type: elType, quals: [] }], rows }
     ajMap.set(node, idx)
+    // The alias-expanded copy of this expression (a shallow clone) compiles through the same column.
+    for (const [name, expr] of canonical)
+      if (expr === node) {
+        const copy = aliases.get(name)
+        if (copy) ajMap.set(copy, idx)
+      }
   }
   // Rows carry their values twice: as named columns and as __colN for *.
   const allCols = [...rel.cols, ...rel.cols.map((c, i) => ({ ...c, name: `__col${i}`, quals: [] }))]

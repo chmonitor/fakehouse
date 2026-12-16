@@ -31,6 +31,7 @@ import {
   isNothing,
   isStringType,
   isTuple,
+  isUnsigned,
   literalIntType,
   makeNullable,
   parseType,
@@ -45,6 +46,7 @@ import {
 } from '../types'
 import { type ClickHouseVersion, meetsMinVersion } from '../versions'
 import { AggState, aggregateType, type ResolvedAgg, resolveAggregate, runAggregate, stateOf, stateRows } from './aggregates'
+import { narrow } from './fns/util'
 import { type Arg, CASE_INSENSITIVE, defaultFor, type Env, lookupFunction, rejectsZeroArgs } from './functions'
 import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError, unknownSetting } from './messages'
 import { exprName } from './naming'
@@ -228,8 +230,14 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
       if (v.trim() === '' || Number.isNaN(n)) return cannotParse(v, to)
       return isInt(t) ? Math.trunc(n) : n
     }
-    // A 128/256-bit target keeps a wide integer exact; narrower ones work in doubles.
-    if (typeof v === 'bigint' && isInt(t) && (INT_BITS[t.base] ?? 0) > 64) return v
+    // A wide integer stays exact, wrapped to the target width like the server's cast.
+    if (isInt(t)) {
+      const bits = INT_BITS[t.base] ?? 64
+      if (typeof v === 'bigint' || bits > 64) {
+        const b = typeof v === 'bigint' ? v : Number.isFinite(toNumber(v)) ? BigInt(Math.trunc(toNumber(v))) : 0n
+        return narrow(isUnsigned(t) ? BigInt.asUintN(bits, b) : BigInt.asIntN(bits, b))
+      }
+    }
     const n = toNumber(v)
     return isInt(t) ? Math.trunc(n) : n
   }
@@ -694,8 +702,12 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
     keys = fromRelation(sc.run(sc.ctes.get(rhs.parts[0] as string) as Query, sc.ctes))
   else if (rhs.k === 'tuple') {
     const items = rhs.items.map((x) => compile(x, sc))
-    if (items.every((x) => x.konst)) keys = new Set(items.map((x) => toKey(evalConst(x))))
-    else dynamic = { type: T('Tuple(String)'), ev: (c) => items.map((x) => x.ev(c)) }
+    if (items.every((x) => x.konst)) {
+      const vals = items.map((x) => evalConst(x))
+      keys = new Set(vals.map((x) => toKey(x)))
+      // A parenthesized list is also one tuple row: (1, 2) IN (1, 2).
+      keys.add(toKey(vals))
+    } else dynamic = { type: T('Tuple(String)'), ev: (c) => items.map((x) => x.ev(c)) }
   } else {
     const r = compile(rhs, sc)
     if (r.konst) {
@@ -703,8 +715,8 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
       const t = bare(r.type)
       const rows = isArray(t) || isTuple(t) ? (v as unknown[]) : [v]
       keys = new Set(rows.map(toKey))
-      // A tuple of plain values is also one row: (1, 2) IN tuple(1, 2).
-      if (isTuple(t) && rows.every((x) => !Array.isArray(x))) keys.add(toKey(v))
+      // A tuple is also one row: (1, 2) IN tuple(1, 2), tuple(tuple(1)) IN tuple(tuple(1)).
+      if (isTuple(t)) keys.add(toKey(v))
     } else dynamic = r
   }
   return {

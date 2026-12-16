@@ -201,6 +201,8 @@ export const CONVERT_FUNCTIONS: Record<string, ScalarDef> = {
         const n = isFloat(t) ? floatBits(x as number, w) : BigInt.asUintN(w * 8, toBig(dec ? (x as number) * 10 ** decimalScale(t) : x) ?? 0n)
         const le = isFloat(t) || dec
         bytes = Array.from({ length: w }, (_, i) => Number((n >> BigInt(8 * (le ? i : w - 1 - i))) & 0xffn))
+        // Integers print their minimal big-endian bytes, like hex().
+        if (!isFloat(t) && !dec) while (bytes.length > 1 && bytes[0] === 0) bytes.shift()
       }
       return bytes.map((b) => b.toString(2).padStart(8, '0')).join('')
     },
@@ -214,14 +216,10 @@ export const CONVERT_FUNCTIONS: Record<string, ScalarDef> = {
       const s = String(v[0])
       const bytes: number[] = []
       for (let i = 0; i < s.length; i += 2) bytes.push(Number.parseInt(s.slice(i, i + 2), 16) || 0)
-      return new TextDecoder().decode(new Uint8Array(bytes))
+      return bytesString(Uint8Array.from(bytes))
     },
   },
 }
-
-/** Bytes of a value as the server would hold them, decoded the way fakehouse keeps binary strings. */
-// The server's JSON writer turns a run of invalid UTF-8 bytes into one replacement character.
-const bytesText = (b: number[]) => new TextDecoder().decode(new Uint8Array(b)).replace(/\ufffd+/g, '\ufffd')
 
 CONVERT_FUNCTIONS.unbin = {
   ret: (a) => {
@@ -232,7 +230,7 @@ CONVERT_FUNCTIONS.unbin = {
     // Any character but '0' counts as a 1 bit; the digits are right-aligned to whole bytes.
     const bits = [...String(v[0])].map((c) => (c === '0' ? '0' : '1')).join('')
     const padded = bits.padStart(Math.ceil(bits.length / 8) * 8, '0')
-    return bytesText([...padded.matchAll(/.{8}/g)].map((m) => Number.parseInt(m[0], 2)))
+    return bytesString(Uint8Array.from([...padded.matchAll(/.{8}/g)].map((m) => Number.parseInt(m[0], 2))))
   },
 }
 /** UTF-8 bytes of a string value, NUL-padded to its FixedString width. */
@@ -449,7 +447,7 @@ const swapHalves = (b: number[]) => [...b.slice(0, 8).reverse(), ...b.slice(8).r
 function bytesOf(v: unknown, t: CHType): number[] {
   const b = bare(t)
   const w = widthOf(b)
-  if (typeof v === 'string' && isStringType(b)) return [...enc.encode(v)]
+  if (typeof v === 'string' && isStringType(b)) return [...stringBytes(v)]
   if (Array.isArray(v)) return v.flatMap((x) => bytesOf(x, inner(b)))
   if (b.base === 'UUID') return swapHalves([...String(v).replace(/-/g, '').matchAll(/../g)].map((m) => Number.parseInt(m[0], 16)))
   let n: bigint
@@ -465,8 +463,8 @@ function bytesOf(v: unknown, t: CHType): number[] {
 function fromBytes(bytes: number[], t: CHType): unknown {
   const b = bare(t)
   const w = widthOf(b)
-  if (b.base === 'String') return bytesText(bytes).replace(/\0+$/, '')
-  if (b.base === 'FixedString') return bytesText(Array.from({ length: w }, (_, i) => bytes[i] ?? 0))
+  if (b.base === 'String') return bytesString(Uint8Array.from(bytes)).replace(/\0+$/, '')
+  if (b.base === 'FixedString') return bytesString(Uint8Array.from(Array.from({ length: w }, (_, i) => bytes[i] ?? 0)))
   if (b.base === 'UUID') {
     const hex = swapHalves(Array.from({ length: 16 }, (_, i) => bytes[i] ?? 0))
       .map((x) => x.toString(16).padStart(2, '0'))
@@ -478,7 +476,9 @@ function fromBytes(bytes: number[], t: CHType): unknown {
     const view = new DataView(new ArrayBuffer(8))
     if (w === 8) view.setBigUint64(0, n)
     else view.setUint32(0, Number(n) * (w === 2 ? 65536 : 1))
-    return w === 8 ? view.getFloat64(0) : view.getFloat32(0)
+    const f = w === 8 ? view.getFloat64(0) : view.getFloat32(0)
+    // A JS number cannot keep a NaN's payload; the byte string keeps distinct NaNs distinct.
+    return Number.isNaN(f) ? bytesString(Uint8Array.from(bytes.slice(0, w))) : f
   }
   if (b.base === 'Date' || b.base === 'DateTime') return Number(n)
   if (b.base === 'Date32') return Number(BigInt.asIntN(32, n))
@@ -803,14 +803,14 @@ textConv(
   FS16,
   (s) => {
     const b = ip6Bytes(s)
-    return b ? chars(b) : undefined
+    return b ? bytesString(Uint8Array.from(b)) : undefined
   },
   NUL16,
   'Invalid IPv6 value'
 )
 textConv('IPv4StringToNum', T('UInt32'), (s) => (V4.test(s) ? v4num(s) : undefined), 0, 'Invalid IPv4 value')
 
-const ip6Of = (x: unknown, t: CHType) => (bare(t).base === 'IPv6' ? ip6Bytes(x as string) : latin1(x as string))
+const ip6Of = (x: unknown, t: CHType) => (bare(t).base === 'IPv6' ? ip6Bytes(x as string) : [...stringBytes(x as string)])
 const only = (fn: string, a: Arg[], n: number, ok: (t: CHType) => boolean) => {
   if (a.length !== n) throw new CHError(42, `Number of arguments for function ${fn} doesn't match: passed ${a.length}, should be ${n}`)
   if (!ok(bare((a[0] as Arg).type))) throw bad(fn, (a[0] as Arg).type)
@@ -894,7 +894,7 @@ CONVERT_FUNCTIONS.UUIDToNum = {
   },
   run: (v) => {
     const b = ((uuidOf(String(v[0])) ?? '').replace(/-/g, '').match(/../g) ?? []).map((x) => Number.parseInt(x, 16))
-    return chars(v[1] === 2 ? swapGroups(b) : b)
+    return bytesString(Uint8Array.from(v[1] === 2 ? swapGroups(b) : b))
   },
 }
 CONVERT_FUNCTIONS.UUIDv7ToDateTime = {

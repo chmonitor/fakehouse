@@ -4,6 +4,7 @@
 import { CHError } from '../../errors'
 import { bare, type CHType, decimalScale, dt64Precision, enumValues, INT_BITS, inner, T, tupleElements, typeToString } from '../../types'
 import type { Arg, ScalarDef } from '../functions'
+import { bytesString, stringBytes } from '../text'
 import { enc, narrow, S, U32, U64 } from './util'
 
 type Bytes = Uint8Array
@@ -391,9 +392,9 @@ function keccak256(b: Bytes): Bytes {
   p[p.length - 1] = (p[p.length - 1] as number) | 0x80
   const d = view(p)
   const s = new Array<bigint>(25).fill(0n)
-  let R = 1
   for (let o = 0; o < p.length; o += rate) {
     for (let i = 0; i < rate / 8; i++) s[i] = (s[i] as bigint) ^ d.getBigUint64(o + 8 * i, true)
+    let R = 1
     for (let round = 0; round < 24; round++) {
       const C = [0, 1, 2, 3, 4].map((x) => (s[x] as bigint) ^ (s[x + 5] as bigint) ^ (s[x + 10] as bigint) ^ (s[x + 15] as bigint) ^ (s[x + 20] as bigint))
       for (let i = 0; i < 25; i++) s[i] = (s[i] as bigint) ^ (C[(i + 4) % 5] as bigint) ^ rotl(C[(i + 1) % 5] as bigint, 1n)
@@ -553,12 +554,9 @@ function digest<R>(name: string, ret: CHType, since: number, f: (b: Bytes) => R,
     run: (v, a) => show(f(scalarBytes(v[0], (a[0] as Arg).type))),
   }
 }
-// A FixedString prints without its trailing zero bytes.
-const asText = (b: Bytes) =>
-  new TextDecoder()
-    .decode(b)
-    .replace(/\uFFFD+/g, '\uFFFD')
-    .replace(/\0+$/, '')
+// A FixedString prints without its trailing zero bytes. Raw bytes are kept (as text's surrogate
+// escapes) so hex() and friends can still see them.
+const asText = (b: Bytes) => bytesString(b).replace(/\0+$/, '')
 const DIGESTS: [string, number, (b: Bytes) => Bytes, number?][] = [
   ['MD4', 16, md(4)],
   ['MD5', 16, md5],
@@ -997,7 +995,7 @@ function scalarBytes(x: unknown, t: CHType): Bytes {
   const b = bare(t)
   const s = b.base
   if (s === 'String' || s === 'FixedString') {
-    const o = enc.encode(String(x))
+    const o = stringBytes(String(x))
     const n = s === 'String' ? o.length : Number((b.args[0] as { lit: string }).lit)
     return n === o.length ? o : le(0n, n).map((_, i) => o[i] ?? 0)
   }
@@ -1018,7 +1016,12 @@ function scalarBytes(x: unknown, t: CHType): Bytes {
     return le(BigInt(Math.round(Number(x) * 10 ** decimalScale(b))), w)
   }
   if (s === 'DateTime64') return le(BigInt(Math.round(Number(x) * 10 ** dt64Precision(b))), 8)
-  if (s.startsWith('Enum')) return le(BigInt(enumValues(b).get(String(x)) ?? 0), WIDTH[s] as number)
+  if (s.startsWith('Enum')) {
+    // An Enum hashes as its underlying integer, whether it is held as the name or the number.
+    const m = enumValues(b)
+    const n = typeof x === 'string' ? (m.get(x) ?? Number(x)) : Number(x)
+    return le(BigInt(Number.isFinite(n) ? n : 0), WIDTH[s] as number)
+  }
   return le(BigInt(typeof x === 'boolean' ? +x : (x as number | bigint)), WIDTH[s] ?? (INT_BITS[s] ?? 64) / 8)
 }
 
@@ -1037,7 +1040,11 @@ const num = (b: Bytes) => b.reduceRight((n, y) => (n << 8n) | BigInt(y), 0n)
 function step(acc: bigint | undefined, x: unknown, t: CHType, f: Fam): bigint {
   const b = bare(t)
   const join = (a: bigint | undefined, h: bigint) => (a === undefined ? h : f.fold(a, h))
-  if (b.base === 'Tuple') return (x as unknown[]).reduce<bigint | undefined>((a, e, i) => step(a, e, tupleElements(b)[i]?.type as CHType, f), acc) as bigint
+  if (b.base === 'Tuple') {
+    const r = (x as unknown[]).reduce<bigint | undefined>((a, e, i) => step(a, e, tupleElements(b)[i]?.type as CHType, f), acc)
+    // An empty tuple hashes like the empty seed, the same value a no-argument call gives.
+    return r === undefined ? join(acc, EMPTY) : r
+  }
   if (b.base === 'Array' || b.base === 'Map') {
     const es = b.base === 'Map' ? [...(x as Map<unknown, unknown>)] : (x as unknown[])
     const et: CHType = b.base === 'Map' ? { base: 'Tuple', args: b.args } : inner(b)
@@ -1057,7 +1064,7 @@ const hasher =
 const anyHash = (f: Fam, ret: CHType, out: (r: bigint) => unknown, mask = M): ScalarDef => ({ ret: () => ret, run: hasher(f, out, mask) })
 
 /** Raw bytes as text: the JSON writer turns each run of invalid UTF-8 into one U+FFFD. */
-const binary = (r: bigint) => new TextDecoder().decode(le(r, 16)).replace(/\uFFFD+/g, '\uFFFD')
+const binary = (r: bigint) => bytesString(le(r, 16))
 
 /** How consecutive hashes fold: Hash128to64, the hash of both hashes' bytes, intHash64(a) ^ b, or FarmHash's Fingerprint of both. */
 type Fold = 'city' | 'pair' | 'xor' | 'fp'

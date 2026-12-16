@@ -26,8 +26,9 @@ const SCRIPT_GZIP_KIB = 290
 // then to 841 KiB for ngramDistance/ngramSearch,
 // then to 852 KiB for partitionId's SipHash and field hashing and the Time/Time64 type with toTime and kqlToTimespan,
 // then to 864 KiB for interval comparisons, day-anchored hour rounding, timeSeriesRange/FromGrid, string plus interval and Nested values,
-// then to 872 KiB for SQL-suite arity and type validation (zero-argument calls, transform, UUID functions, aggregate parameters).
-const SOURCE_KIB = 872
+// then to 872 KiB for SQL-suite arity and type validation (zero-argument calls, transform, UUID functions, aggregate parameters),
+// then to 875 KiB for exact binary strings in hashes and bit operations, IN tuple rows and IPv6 byte paths.
+const SOURCE_KIB = 875
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

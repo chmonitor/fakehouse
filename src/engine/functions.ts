@@ -48,7 +48,7 @@ import { MISC_FUNCTIONS } from './fns/misc'
 import { SHINGLE_FUNCTIONS } from './fns/shingle'
 import { SIMILARITY_FUNCTIONS } from './fns/similarity'
 import { groupsOf, normalizeQueryText, TEXT_FUNCTIONS } from './fns/text'
-import { floatText, valueText } from './text'
+import { floatText, stringBytes, valueText } from './text'
 import {
   civil,
   compareValues,
@@ -1072,7 +1072,7 @@ const hexBytes = (b: ArrayLike<number>) =>
 function hexText(x: unknown, t: CHType): string {
   const b = bare(t)
   const s = b.base
-  if (s === 'String' || s === 'FixedString' || s === 'AggregateFunction') return hexBytes(new TextEncoder().encode(String(x)))
+  if (s === 'String' || s === 'FixedString' || s === 'AggregateFunction') return hexBytes(stringBytes(String(x)))
   if (s === 'UUID') return String(x).replace(/-/g, '').toUpperCase()
   if (s === 'IPv4') return hexBytes(String(x).split('.').map(Number))
   if (s === 'Float32' || s === 'Float64') {
@@ -1215,6 +1215,11 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
     run: (v, a) => {
       if (bare((a[0] as Arg).type).base === 'Tuple') return (v[0] as unknown[]).map((x) => (x === null ? null : -toNumber(x)))
+      // A wide value is negated as the integer it is, not as its rounded double.
+      if (typeof v[0] === 'bigint') {
+        const t = bare((a[0] as Arg).type)
+        return narrow(-BigInt.asIntN(isUnsigned(t) ? bits(t) : 64, v[0]))
+      }
       return -toNumber(v[0])
     },
   },
@@ -1453,7 +1458,13 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         throw new CHError(44, 'Illegal column of argument of function toUnixTimestamp')
       return U32
     },
-    run: (v, a, _r, env) => Math.floor(toEpochSeconds(v[0], (a[0] as Arg).type, isDate((a[0] as Arg).type) ? env.tz : partTz(a, env))),
+    // The result is UInt32, so it wraps: negative offsets and values past 2106 come back mod 2^32.
+    run: (v, a, _r, env) => {
+      const x = v[0]
+      const n = toEpochSeconds(x, (a[0] as Arg).type, isDate((a[0] as Arg).type) ? env.tz : partTz(a, env))
+      const exact = typeof x === 'bigint' ? x : Number.isFinite(n) ? BigInt(Math.trunc(n)) : 0n
+      return Number(BigInt.asUintN(32, exact))
+    },
   },
   toHour: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, partTz(a, env)), partTz(a, env)).h },
   toMinute: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, partTz(a, env)), partTz(a, env)).mi },
@@ -1629,7 +1640,11 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   currentDatabase: { ret: fixed(S), run: () => 'default' },
   currentUser: { ret: fixed(S), run: () => 'default' },
   zookeeperSessionUptime: { ret: fixed(U32), run: (_v, _a, _r, env) => env.zkSessionUptime },
-  errorCodeToName: { ret: fixed(T('LowCardinality(String)')), run: (v, _a, _r, env) => env.errorName(toNumber(v[0])) },
+  // Floats truncate to an integer code; other types are looked up as they are (a Decimal finds nothing).
+  errorCodeToName: {
+    ret: fixed(T('LowCardinality(String)')),
+    run: (v, a, _r, env) => env.errorName(isFloat(bare((a[0] as Arg).type)) ? Math.trunc(toNumber(v[0])) : toNumber(v[0])),
+  },
   formatReadableSize: { ret: fixed(S), run: (v) => formatReadableSize(toNumber(v[0])) },
   formatReadableDecimalSize: { ret: fixed(S), run: (v) => formatReadableSize(toNumber(v[0])) },
   formatReadableQuantity: { ret: fixed(S), run: (v) => formatReadableQuantity(toNumber(v[0])) },
@@ -1659,7 +1674,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   substringUTF8: lcString((v) => {
     const s = [...str(v[0])]
     const off = toNumber(v[1])
-    const start = off > 0 ? off - 1 : off < 0 ? s.length + off : 0
+    const start = off > 0 ? off - 1 : off < 0 ? Math.max(s.length + off, 0) : 0
     const end = v[2] === undefined ? undefined : toNumber(v[2]) >= 0 ? start + toNumber(v[2]) : s.length + toNumber(v[2])
     return s.slice(start, end).join('')
   }),
@@ -2120,11 +2135,21 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   toLowCardinality: { ret: (a) => ({ base: 'LowCardinality', args: [(a[0] as Arg).type] }), run: (v) => v[0] },
   toUUID: { ret: fixed(T('UUID')), run: (v) => str(v[0]) },
-  toIPv4: { ret: fixed(T('IPv4')), run: (v) => str(v[0]) },
+  // IPv4 values are dotted text, so a number is rendered as its four bytes.
+  toIPv4: {
+    ret: fixed(T('IPv4')),
+    run: (v) => {
+      const x = v[0]
+      if (typeof x === 'string') return x
+      const n = typeof x === 'bigint' ? Number(BigInt.asUintN(32, x)) : toNumber(x) >>> 0
+      return [24, 16, 8, 0].map((s) => (n >>> s) & 255).join('.')
+    },
+  },
   IPv4NumToString: {
     ret: fixed(S),
     run: (v) => {
-      const n = toNumber(v[0])
+      const x = v[0]
+      const n = typeof x === 'string' && x.includes('.') ? x.split('.').reduce((s, p) => s * 256 + Number(p), 0) : toNumber(x)
       return [24, 16, 8, 0].map((s) => (n >>> s) & 255).join('.')
     },
   },
@@ -2245,7 +2270,16 @@ for (const [name, sz] of [
   FUNCTIONS[`to${name}OrNull`] = toInt(name, 'null')
 }
 for (const unit of ['Nanosecond', 'Microsecond', 'Millisecond', 'Second', 'Minute', 'Hour', 'Day', 'Week', 'Month', 'Quarter', 'Year']) {
-  FUNCTIONS[`toInterval${unit}`] = { ret: fixed(T(`Interval${unit}`)), run: (v) => toNumber(v[0]) }
+  // The count is an Int64: floats truncate toward zero and wide unsigned values wrap like a bit cast.
+  FUNCTIONS[`toInterval${unit}`] = {
+    ret: fixed(T(`Interval${unit}`)),
+    run: (v) => {
+      const x = v[0]
+      if (typeof x === 'bigint') return narrow(BigInt.asIntN(64, x))
+      const n = toNumber(x)
+      return Number.isFinite(n) ? narrow(BigInt.asIntN(64, BigInt(Math.trunc(n)))) : 0
+    },
+  }
 }
 FUNCTIONS.substr = FUNCTIONS.substring as ScalarDef
 FUNCTIONS.mid = FUNCTIONS.substring as ScalarDef
