@@ -12,7 +12,7 @@ import { mkdtempSync, readdirSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const SCRIPT_GZIP_KIB = 282
+const SCRIPT_GZIP_KIB = 284
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -21,8 +21,9 @@ const SCRIPT_GZIP_KIB = 282
 // then to 806 KiB for the ClickHouse-faithful HTML text tokenizer and polygon/multipolygon handling,
 // then to 810 KiB for time zone arguments, calendar toStartOfInterval grids, NaN/NULL min/max and Map ordering,
 // then to 814 KiB for wide-integer bitCount/array functions and exact toDecimalString formatting,
-// then to 825 KiB for precision-aware rounding, ASOF joins, LIMIT validation and the general supertype fixes.
-const SOURCE_KIB = 825
+// then to 825 KiB for precision-aware rounding, ASOF joins, LIMIT validation and the general supertype fixes,
+// then to 836 KiB for the ngram/wordShingle MinHash and SimHash family.
+const SOURCE_KIB = 836
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

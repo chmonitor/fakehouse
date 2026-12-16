@@ -45,6 +45,7 @@ import { DATES_FUNCTIONS } from './fns/dates'
 import { HASH_FUNCTIONS } from './fns/hash'
 import { MATH_FUNCTIONS } from './fns/math'
 import { MISC_FUNCTIONS } from './fns/misc'
+import { SHINGLE_FUNCTIONS } from './fns/shingle'
 import { normalizeQueryText, TEXT_FUNCTIONS } from './fns/text'
 import { floatText, valueText } from './text'
 import {
@@ -1139,6 +1140,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   ...HASH_FUNCTIONS,
   ...DATES_FUNCTIONS,
   ...TEXT_FUNCTIONS,
+  ...SHINGLE_FUNCTIONS,
   ...MATH_FUNCTIONS,
   ...MISC_FUNCTIONS,
   plus: arith('plus'),
