@@ -282,13 +282,23 @@ function intervalSeconds(t: CHType): number {
 
 const CAL_UNITS = new Set(['Year', 'Quarter', 'Month', 'Week'])
 const intervalKind = (a: Arg[]) => bare((a[1] as Arg).type).base.replace(/^Interval/, '')
-/** Start of the calendar unit containing day number d (weeks start on Monday). */
-function startOfCalendar(d: number, kind: string): number {
-  if (kind === 'Week') return d - ((((d + 3) % 7) + 7) % 7)
+/**
+ * toStartOfInterval over calendar units on a day number. The server anchors
+ * month-based grids at 1900-01 and week grids at 1970-01-05 (a Monday).
+ */
+function startOfIntervalDay(d: number, kind: string, count: number): number {
+  if (kind === 'Week') {
+    const step = 7 * count
+    return 4 + Math.floor((d - 4) / step) * step
+  }
   const t = new Date(d * DAY * 1000)
   const y = t.getUTCFullYear()
-  const m = t.getUTCMonth()
-  return Date.UTC(y, kind === 'Year' ? 0 : kind === 'Quarter' ? m - (m % 3) : m, 1) / 1000 / DAY
+  if (kind === 'Year') return Date.UTC(y - (((y % count) + count) % count), 0, 1) / 1000 / DAY
+  const step = kind === 'Quarter' ? 3 * count : count
+  const total = (y - 1900) * 12 + t.getUTCMonth()
+  const aligned = Math.floor(total / step) * step
+  const ay = 1900 + Math.floor(aligned / 12)
+  return Date.UTC(ay, aligned - Math.floor(aligned / 12) * 12, 1) / 1000 / DAY
 }
 
 function addInterval(v: number, vt: CHType, n: number, it: CHType, sign: number, rt: CHType, tz: string): number {
@@ -1046,6 +1056,8 @@ function hexText(x: unknown, t: CHType): string {
 }
 
 const argText = (a: Arg | undefined): string | undefined => (a && typeof a.value === 'string' ? a.value : undefined)
+/** Time zone of a date-part value: the explicit argument, the type's zone, then the session's. */
+const partTz = (a: Arg[], env: Env): string => argText(a[1]) ?? typeTimezone((a[0] as Arg).type) ?? env.tz
 
 /** Modulo whose result has the sign of the divisor. */
 function positiveModulo(name: string): ScalarDef {
@@ -1273,6 +1285,9 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         return Math.floor((s + tzOffset(s, tz)) / DAY)
       }
       const n = toNumber(v[0])
+      // A time zone argument makes an epoch-seconds number a local date.
+      const tz = argText(a[1])
+      if (tz !== undefined && n >= 65536) return Math.floor((n + tzOffset(n, tz)) / DAY)
       return n < 65536 ? n : Math.floor(n / DAY)
     },
   },
@@ -1300,21 +1315,33 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       throw new CHError(41, `Cannot parse datetime '${v[0]}'`)
     },
   },
-  toUnixTimestamp: { ret: fixed(U32), run: (v, a, _r, env) => Math.floor(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz)) },
-  toHour: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), typeTimezone((a[0] as Arg).type) ?? env.tz).h },
-  toMinute: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), typeTimezone((a[0] as Arg).type) ?? env.tz).mi },
-  toSecond: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz).s },
+  // The optional second argument overrides the time zone of the value.
+  toUnixTimestamp: {
+    // 23.3 does not accept a Date, and a Date has no time of day for a time zone to change.
+    ret: (a, env) => {
+      if (isDate((a[0] as Arg).type) && env && Number.parseInt(env.version, 10) < 24)
+        throw new CHError(44, 'Illegal column of argument of function toUnixTimestamp')
+      return U32
+    },
+    run: (v, a, _r, env) => Math.floor(toEpochSeconds(v[0], (a[0] as Arg).type, isDate((a[0] as Arg).type) ? env.tz : partTz(a, env))),
+  },
+  toHour: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, partTz(a, env)), partTz(a, env)).h },
+  toMinute: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, partTz(a, env)), partTz(a, env)).mi },
+  toSecond: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, partTz(a, env)), partTz(a, env)).s },
   toDayOfWeek: {
     ret: fixed(U8),
-    run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), isDate((a[0] as Arg).type) ? 'UTC' : env.tz).dow,
+    run: (v, a, _r, env) => {
+      const tz = argText(a[1]) ?? (isDate((a[0] as Arg).type) ? 'UTC' : (typeTimezone((a[0] as Arg).type) ?? env.tz))
+      return civil(toEpochSeconds(v[0], (a[0] as Arg).type, tz), tz).dow
+    },
   },
-  toDayOfMonth: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz).d },
-  toMonth: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz).m },
-  toYear: { ret: fixed(T('UInt16')), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz).y },
+  toDayOfMonth: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, partTz(a, env)), partTz(a, env)).d },
+  toMonth: { ret: fixed(U8), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, partTz(a, env)), partTz(a, env)).m },
+  toYear: { ret: fixed(T('UInt16')), run: (v, a, _r, env) => civil(toEpochSeconds(v[0], (a[0] as Arg).type, partTz(a, env)), partTz(a, env)).y },
   toYYYYMM: {
     ret: fixed(U32),
     run: (v, a, _r, env) => {
-      const c = civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz)
+      const c = civil(toEpochSeconds(v[0], (a[0] as Arg).type, partTz(a, env)), partTz(a, env))
       return c.y * 100 + c.m
     },
   },
@@ -1328,21 +1355,22 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   toStartOfInterval: {
     ret: (a, env) => {
       const t = (a[0] as Arg).type
+      const kind = intervalKind(a)
+      // Date32 became a toStartOfInterval argument in 25.x.
+      if (isDate(t) && bare(t).base === 'Date32' && env && Number.parseInt(env.version, 10) < 25)
+        throw new CHError(43, 'Illegal type of argument #1 of function toStartOfInterval')
+      // Calendar units always yield a Date, even from a DateTime.
+      if (CAL_UNITS.has(kind)) return T('Date')
       if (!isDate(t)) {
         // A sub-second interval truncates a DateTime64 to the interval's own precision.
         const pm: Record<string, number> = { Nanosecond: 9, Microsecond: 6, Millisecond: 3 }
-        const p = pm[intervalKind(a)] ?? 0
+        const p = pm[kind] ?? 0
         if (p && bare(t).base === 'DateTime64') {
           const tz = typeTimezone(t) ?? (a[2]?.value as string)
           return T(`DateTime64(${p}${tz ? `, '${tz}'` : ''})`)
         }
         return bare(t)
       }
-      const kind = intervalKind(a)
-      // Date32 became a toStartOfInterval argument in 25.x.
-      if (bare(t).base === 'Date32' && env && Number.parseInt(env.version, 10) < 25)
-        throw new CHError(43, 'Illegal type of argument #1 of function toStartOfInterval')
-      if (CAL_UNITS.has(kind)) return T('Date')
       if (kind === 'Day') return T('DateTime')
       throw new CHError(43, 'Illegal type of argument #2 of function toStartOfInterval')
     },
@@ -1352,20 +1380,18 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       const count = toNumber(v[1])
       if (isDate(t)) {
         const d = toNumber(v[0])
-        if (count === 1) {
-          if (CAL_UNITS.has(kind)) return startOfCalendar(d, kind)
-          if (kind === 'Day') return d * DAY
+        if (CAL_UNITS.has(kind)) return startOfIntervalDay(d, kind, count)
+        if (kind === 'Day') {
+          const day = Math.floor(d / count) * count
+          const tz = argText(a[2]) ?? env.tz
+          return day * DAY - tzOffset(day * DAY, tz)
         }
         const step = intervalSeconds((a[1] as Arg).type) * count
-        // Weeks are Monday-anchored, unlike the epoch-day grid.
-        if (kind === 'Week') {
-          const monday = d - ((((d + 3) % 7) + 7) % 7)
-          return monday + Math.floor((d - monday) / (step / DAY)) * (step / DAY)
-        }
         return Math.floor(d / (step / DAY)) * (step / DAY)
       }
-      const tz = argText(a[2]) ?? env.tz
+      const tz = argText(a[2]) ?? typeTimezone(t) ?? env.tz
       const secs = toEpochSeconds(v[0], t, tz)
+      if (CAL_UNITS.has(kind)) return startOfIntervalDay(Math.floor((secs + tzOffset(secs, tz)) / DAY), kind, count)
       const step = intervalSeconds((a[1] as Arg).type) * count
       // Sub-second intervals truncate a DateTime64 to the interval's precision.
       if (bare(t).base === 'DateTime64' && step < 1) {
@@ -1377,14 +1403,20 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   toMonday: {
-    ret: fixed(T('Date')),
+    ret: (a) => {
+      if (isDate((a[0] as Arg).type) && a[1] && isStringType(a[1].type)) throw new CHError(43, 'Illegal type of argument of function toMonday')
+      return T('Date')
+    },
     run: (v, a, _r, env) => {
       const d = FUNCTIONS.toDate?.run(v, a, T('Date'), env) as number
       return d - ((d + 3) % 7)
     },
   },
   toStartOfMonth: {
-    ret: fixed(T('Date')),
+    ret: (a) => {
+      if (isDate((a[0] as Arg).type) && a[1] && isStringType(a[1].type)) throw new CHError(43, 'Illegal type of argument of function toStartOfMonth')
+      return T('Date')
+    },
     run: (v, a, _r, env) => {
       const c = civil(toEpochSeconds(v[0], (a[0] as Arg).type, env.tz), env.tz)
       return Date.UTC(c.y, c.m - 1, 1) / 1000 / DAY
@@ -1854,6 +1886,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   array: { ret: (a) => ({ base: 'Array', args: [supertype(a.map((x) => x.type)) ?? S] }), run: (v) => v, nulls: 'skip' },
   map: {
+    // A NULL value is a NULL map element, not a NULL map.
+    nulls: 'skip',
     ret: (a) => ({
       base: 'Map',
       args: [supertype(a.filter((_, i) => i % 2 === 0).map((x) => x.type)) ?? S, supertype(a.filter((_, i) => i % 2 === 1).map((x) => x.type)) ?? S],

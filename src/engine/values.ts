@@ -170,6 +170,17 @@ export function compareValues(a: unknown, b: unknown): number {
     }
     return a.length - b.length
   }
+  if (a instanceof Map && b instanceof Map) {
+    const ea = [...a]
+    const eb = [...b]
+    for (let i = 0; i < Math.min(ea.length, eb.length); i++) {
+      const c =
+        compareValues((ea[i] as [unknown, unknown])[0], (eb[i] as [unknown, unknown])[0]) ||
+        compareValues((ea[i] as [unknown, unknown])[1], (eb[i] as [unknown, unknown])[1])
+      if (c) return c
+    }
+    return ea.length - eb.length
+  }
   if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0
   if (typeof a === 'number' && typeof b === 'string') return compareValues(String(a), b)
   if (typeof a === 'string' && typeof b === 'number') return compareValues(a, String(b))

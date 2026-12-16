@@ -730,12 +730,34 @@ function frameBounds(slot: WindowSlot, p: number, n: number, keys: string[]): [n
 }
 
 function cmpOrder(a: unknown, b: unknown, desc: boolean, nullsFirst?: boolean): number {
-  const an = a === null || (typeof a === 'number' && Number.isNaN(a))
-  const bn = b === null || (typeof b === 'number' && Number.isNaN(b))
+  const an = a === null || a === undefined || (typeof a === 'number' && Number.isNaN(a))
+  const bn = b === null || b === undefined || (typeof b === 'number' && Number.isNaN(b))
   if (an || bn) {
     if (an && bn) return 0
     const first = nullsFirst ?? false
     return an ? (first ? -1 : 1) : first ? 1 : -1
+  }
+  // Composite keys compare element by element, so nested NULLs keep the same
+  // direction-independent placement as the top-level ones.
+  if (Array.isArray(a) && Array.isArray(b)) {
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      const c = cmpOrder(a[i], b[i], desc, nullsFirst)
+      if (c) return c
+    }
+    const c = a.length - b.length
+    return desc ? -c : c
+  }
+  if (a instanceof Map && b instanceof Map) {
+    const ea = [...a]
+    const eb = [...b]
+    for (let i = 0; i < Math.min(ea.length, eb.length); i++) {
+      const c =
+        cmpOrder((ea[i] as [unknown, unknown])[0], (eb[i] as [unknown, unknown])[0], desc, nullsFirst) ||
+        cmpOrder((ea[i] as [unknown, unknown])[1], (eb[i] as [unknown, unknown])[1], desc, nullsFirst)
+      if (c) return c
+    }
+    const c = ea.length - eb.length
+    return desc ? -c : c
   }
   const c = compareValues(a, b)
   return desc ? -c : c

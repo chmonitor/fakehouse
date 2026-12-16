@@ -170,10 +170,15 @@ const makeDateTime = (name: string, is64: boolean): ScalarDef => ({
     const t = unlocal(days * DAY + h * 3600 + mi * 60 + s, (a[is64 ? 8 : 6]?.value as string) ?? env.tz)
     if (!is64) return Math.min(Math.max(t, 0), 4294967295)
     const k = 10 ** dt64Precision(r)
+    const frac = toNumber(v[6] ?? 0)
+    // A NaN fraction becomes INT64_MIN, which formats as the minimum date.
+    if (Number.isNaN(frac)) return -2208988800
+    const ticks = BigInt(Math.trunc(t)) * BigInt(k) + BigInt(Math.min(Math.max(Math.trunc(frac), 0), k - 1))
+    if (ticks > 9223372036854775807n) throw new CHError(407, `Value is out of range for DateTime64`)
     const max = Date.UTC(2299, 11, 31, 23, 59, 59) / 1000
     if (t > max) return max + (k - 1) / k
     if (t < ZERO64) return ZERO64
-    return t + Math.min(Math.max(Math.trunc(toNumber(v[6] ?? 0)) || 0, 0), k - 1) / k
+    return t + Math.min(Math.max(Math.trunc(frac), 0), k - 1) / k
   },
 })
 

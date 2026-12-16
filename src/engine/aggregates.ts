@@ -184,11 +184,23 @@ function quantileDef(pick: Pick, rt: string, second: string, map: ((x: number) =
   }
 }
 
+/** min/max ignore NULL and NaN inputs; a tuple or map counts as such when any element is. */
+const ignoredByMinMax = (v: unknown): boolean => {
+  if (v === null || v === undefined) return true
+  if (typeof v === 'number') return Number.isNaN(v)
+  if (Array.isArray(v)) return v.some(ignoredByMinMax)
+  if (v instanceof Map) return [...v].some(([k, x]) => ignoredByMinMax(k) || ignoredByMinMax(x))
+  return false
+}
+
 const minmax = (dir: 1 | -1): AggDef => ({
   ret: (args) => args[0] as CHType,
   run: (rows, _p, args) => {
     let best: unknown
-    for (const r of rows) if (best === undefined || compareValues(r[0], best) * dir > 0) best = r[0]
+    for (const r of rows) {
+      if (ignoredByMinMax(r[0])) continue
+      if (best === undefined || compareValues(r[0], best) * dir > 0) best = r[0]
+    }
     if (best === undefined) return defaultOf(args[0] as CHType)
     return best
   },
