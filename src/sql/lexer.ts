@@ -11,6 +11,8 @@ export interface Token {
   end: number
   /** For `param` tokens: `{name:Type}`. */
   param?: { name: string; type: string }
+  /** For `string` tokens: written as a binary (`b`) or hex (`x`) literal. */
+  binary?: 'b' | 'x'
 }
 
 const OPS = [
@@ -191,6 +193,7 @@ export function tokenize(sql: string, legacyHexEscape = false): Token[] {
     if (doc || bin) {
       let value: string
       let len: number
+      let binary: 'b' | 'x' | undefined
       if (doc) {
         const close = sql.indexOf(doc[0], i + doc[0].length)
         if (close < 0) throw syntaxError(sql, i)
@@ -198,6 +201,7 @@ export function tokenize(sql: string, legacyHexEscape = false): Token[] {
         len = close + doc[0].length - i
       } else {
         const b = bin as RegExpExecArray
+        binary = b[1] ? 'b' : 'x'
         const raw = b[1] ? (b[2] as string) : (b[3] as string)
         const size = b[1] ? 8 : 2
         // A binary literal is an integer: leading zero bits do not count toward its byte length.
@@ -208,7 +212,7 @@ export function tokenize(sql: string, legacyHexEscape = false): Token[] {
         if (value.includes('\ufffd')) value = String.fromCharCode(...bytes)
         len = b[0].length
       }
-      tokens.push({ kind: 'string', value, pos: i, end: i + len })
+      tokens.push({ kind: 'string', value, pos: i, end: i + len, binary })
       i += len
       continue
     }

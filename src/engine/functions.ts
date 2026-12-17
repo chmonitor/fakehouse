@@ -766,6 +766,13 @@ function wrapBig(r: bigint, t: CHType): number | bigint {
   return narrow(isUnsigned(t) ? BigInt.asUintN(b, r) : BigInt.asIntN(b, r))
 }
 
+/** Add integer values exactly and wrap to a type's width, like the server's 64-bit accumulator. */
+export function sumWrap(values: Iterable<unknown>, t: CHType): number | bigint {
+  let s = 0n
+  for (const x of values) s += typeof x === 'bigint' ? x : BigInt(Math.trunc(toNumber(x)))
+  return wrapBig(s, t)
+}
+
 const isIntegral = (v: unknown) => typeof v === 'bigint' || (typeof v === 'number' && Number.isInteger(v))
 
 /** Decimal digits of the largest value of an integer type. */
@@ -1261,7 +1268,22 @@ function cumSum(nonNeg: boolean): ScalarDef {
         throw new CHError(43, `Illegal type ${typeToString(e)} of argument #1 of function ${nonNeg ? 'arrayCumSumNonNegative' : 'arrayCumSum'}`)
       return { base: 'Array', args: [sumType(e)] }
     },
-    run: (v) => {
+    run: (v, _a, r) => {
+      const el = inner(bare(r))
+      if (isInt(el) || el.base === 'Bool' || el.base.startsWith('Enum')) {
+        const bits = INT_BITS[el.base] ?? 64
+        let exact = 0n
+        return (v[0] as unknown[]).map((x) => {
+          exact += typeof x === 'bigint' ? x : BigInt(Math.trunc(toNumber(x)))
+          let w = isUnsigned(el) ? BigInt.asUintN(bits, exact) : BigInt.asIntN(bits, exact)
+          // A negative running total restarts the sum at zero.
+          if (nonNeg && w < 0n) {
+            exact = 0n
+            w = 0n
+          }
+          return narrow(w)
+        })
+      }
       let s = 0
       return (v[0] as unknown[]).map((x) => {
         s += toNumber(x)
@@ -2019,7 +2041,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       // A wide value is negated as the integer it is, not as its rounded double.
       if (typeof v[0] === 'bigint') {
         const t = bare((a[0] as Arg).type)
-        return narrow(-BigInt.asIntN(isUnsigned(t) ? bits(t) : 64, v[0]))
+        return narrow(-BigInt.asIntN(bits(t), v[0]))
       }
       return -toNumber(v[0])
     },
@@ -3146,7 +3168,14 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     ret: (a) => inner(bare((a[0] as Arg).type)),
     run: (v) => (v[0] as unknown[]).reduce((m: unknown, x) => (m === undefined || compareValues(x, m) < 0 ? x : m), undefined) ?? 0,
   },
-  arraySum: { ret: (a) => sumType(inner(bare((a[0] as Arg).type))), run: (v) => (v[0] as unknown[]).reduce((s: number, x) => s + toNumber(x), 0) },
+  arraySum: {
+    ret: (a) => sumType(inner(bare((a[0] as Arg).type))),
+    run: (v, a, r) => {
+      const el = inner(bare((a[0] as Arg).type))
+      if (isInt(bare(el)) || bare(el).base === 'Bool' || bare(el).base.startsWith('Enum')) return sumWrap(v[0] as unknown[], r)
+      return (v[0] as unknown[]).reduce((s: number, x) => s + toNumber(x), 0)
+    },
+  },
   arrayCumSum: cumSum(false),
   arrayCumSumNonNegative: cumSum(true),
   runningDifference: runningDifference(),
@@ -3476,7 +3505,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
     run: (_v, _a, r) => defaultValue(r),
   },
-  toUUID: { ret: fixed(T('UUID')), run: (v) => str(v[0]) },
+  toUUID: {
+    ret: fixed(T('UUID')),
+    run: (v, a) => {
+      const t = bare((a[0] as Arg).type)
+      // A number does not convert to UUID on the server.
+      if (isNumber(t) || t.base === 'Bool') throw new CHError(48, `Conversion from ${typeToString(t)} to UUID is not supported`)
+      return str(v[0])
+    },
+  },
   // IPv4 values are dotted text, so a number is rendered as its four bytes.
   toIPv4: {
     ret: fixed(T('IPv4')),

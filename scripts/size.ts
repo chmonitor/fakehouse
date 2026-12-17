@@ -44,7 +44,9 @@ import { join } from 'node:path'
 // the 25.8 arrayAUC scale argument, Enum sums, Unicode minus and overlay position/length edges.
 // Raised to 327 KiB for SQL-suite fidelity: arrayJoin in lambdas, interval value aliases, LIMIT WITH TIES,
 // legacy hex escapes, 23.x transform/case semantics, tuple text CASTs and DateTime64 time zone propagation.
-const SCRIPT_GZIP_KIB = 327
+// Raised to 328 KiB for SQL-suite fidelity: analyzer-order subquery numbering, NOT precedence,
+// 64-bit-wrapping integer sums, exact wide CASTs of large literals and binary-literal cast errors.
+const SCRIPT_GZIP_KIB = 328
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -86,7 +88,9 @@ const SCRIPT_GZIP_KIB = 327
 // then to 1110 KiB for hilbertDecode, kostikConsistentHash, simpleJSONHas and generateSerialID,
 // the 25.8 arrayAUC scale argument, Enum sums, Unicode minus and overlay position/length edges.
 // then to 1115 KiB for the SQL-suite fidelity batch listed at the Worker-script budget.
-const SOURCE_KIB = 1115
+// then to 1128 KiB for analyzer-order subquery numbering, NOT precedence, 64-bit-wrapping integer
+// sums, exact wide CASTs of large literals and binary-literal cast errors.
+const SOURCE_KIB = 1128
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

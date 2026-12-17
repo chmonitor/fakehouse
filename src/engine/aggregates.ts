@@ -31,7 +31,7 @@ import {
   typeToString,
 } from '../types'
 import type { Env } from './functions'
-import { sumType, wrapInt } from './functions'
+import { sumType, sumWrap, wrapInt } from './functions'
 import { valueText } from './text'
 import { compareValues, rowKey, toNumber, truthy, valueKey } from './values'
 
@@ -378,9 +378,17 @@ export const AGGREGATES: Record<string, AggDef> = {
     a: 'e',
     ret: (args) => sumType(args[0] as CHType),
     run: (rows, _p, args) => {
-      let s = 0
-      for (const r of rows) s += toNumber(r[0])
-      return isFloat(sumType(args[0] as CHType)) ? s : Math.round(s * 1e9) / 1e9
+      const rt = sumType(args[0] as CHType)
+      if (isFloat(rt) || !(isInt(bare(rt)) || bare(rt).base === 'Bool' || bare(rt).base.startsWith('Enum'))) {
+        let s = 0
+        for (const r of rows) s += toNumber(r[0])
+        return isFloat(rt) ? s : Math.round(s * 1e9) / 1e9
+      }
+      // The server's integer accumulator is 64-bit (or wider) and wraps on overflow.
+      return sumWrap(
+        rows.map((r) => r[0]),
+        rt
+      )
     },
   },
   sumWithOverflow: { a: 'n', ret: (args) => bare(args[0] as CHType), run: (rows) => rows.reduce((s, r) => s + toNumber(r[0]), 0) },

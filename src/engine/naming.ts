@@ -1,6 +1,7 @@
 /** Column names for unaliased expressions, as ClickHouse derives them. */
 
 import type { Expr } from '../sql/ast'
+import { fitsLiteralInt } from '../types'
 import { floatText, validText } from './text'
 
 const LIT_ESCAPES: Record<string, string> = { '\\': '\\\\', "'": "\\'", '\0': '\\0', '\b': '\\b', '\f': '\\f', '\n': '\\n', '\r': '\\r', '\t': '\\t' }
@@ -11,11 +12,17 @@ function lit(v: unknown, raw?: string): string {
   if (typeof v === 'boolean') return v ? 'true' : 'false'
   if (typeof v === 'number' && Number.isNaN(v)) return 'nan'
   if (typeof v === 'number' && !Number.isFinite(v)) return v > 0 ? 'inf' : '-inf'
+  if (typeof v === 'bigint') {
+    // A literal wider than 64 bits is read as a double, and a double literal keeps a decimal point.
+    if (fitsLiteralInt(v)) return String(v)
+    const t = floatText(Number(v))
+    return /[.eE]/.test(t) ? t : `${t}.`
+  }
   if (typeof v === 'number') {
     // An integer literal keeps its text; a float one prints with a decimal point (0.0 is 0., 1e8 is 100000000.).
     // A negative zero prints as 0: the server keeps the integer value, not the sign.
     if (raw !== undefined && /^-?\d+$/.test(raw)) return Number(raw) === 0 ? '0' : raw
-    if (raw !== undefined && /[.eE]/.test(raw)) {
+    if (raw !== undefined && (/[.eE]/.test(raw) || /^[-+]?0[xX]/.test(raw))) {
       if (Object.is(v, -0)) return '-0.'
       const t = floatText(v)
       return /[.eE]/.test(t) ? t : `${t}.`
@@ -241,14 +248,17 @@ function castName(e: Expr & { k: 'cast' }, sub: (e: Expr) => string, _old: boole
   let inner =
     e.e.k === 'array' && e.e.items.every(isLit)
       ? `[${e.e.items.map((x) => (x.k === 'lit' && typeof x.v === 'boolean' ? (x.v ? '1' : '0') : sub(x))).join(compact ? ',' : ', ')}]`
-      : // A float literal keeps the text it was written with inside a CAST (0.0 is not shortened to 0.).
-        e.e.k === 'lit' && typeof e.e.v === 'number' && e.e.raw !== undefined && /[.eE]/.test(e.e.raw)
+      : // A literal keeps the exact text it was written with inside a CAST, even past 64 bits.
+        e.e.k === 'lit' && typeof e.e.v === 'bigint' && e.e.raw !== undefined && /^-?\d+$/.test(e.e.raw)
         ? e.e.raw
-        : sub(e.e)
+        : // A float literal keeps the text it was written with inside a CAST (0.0 is not shortened to 0.).
+          e.e.k === 'lit' && typeof e.e.v === 'number' && e.e.raw !== undefined && /[.eE]/.test(e.e.raw)
+          ? e.e.raw
+          : sub(e.e)
   // From 26.x a wide-integer CAST quotes its literal too (a negative one stays an expression, unquoted).
   const wide =
     wideCastQuoted &&
-    (/^(U?Int)(128|256)$/.test(e.type) || /^Decimal/.test(e.type)) &&
+    (/^(U?Int)(128|256)$/.test(e.type) || /Decimal/.test(e.type)) &&
     !(e.e.k === 'lit' && typeof e.e.raw === 'string' && e.e.raw.startsWith('-'))
   if (
     (e.op || wide) &&

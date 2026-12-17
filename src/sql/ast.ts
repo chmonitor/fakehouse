@@ -1,5 +1,5 @@
 export type Expr =
-  | { k: 'lit'; v: unknown; raw?: string; alias?: string }
+  | { k: 'lit'; v: unknown; raw?: string; alias?: string; bin?: 'b' | 'x' }
   | { k: 'id'; parts: string[]; alias?: string }
   | { k: 'star'; qual?: string[]; except?: string[]; apply?: Expr[]; alias?: string }
   | { k: 'columns'; re: string; except?: string[]; apply?: Expr[]; alias?: string }

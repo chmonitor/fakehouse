@@ -359,6 +359,12 @@ export function literalIntType(v: number | bigint): CHType {
   return T('Int64')
 }
 
+/** Whether an integer literal stays an integer: the server types anything outside Int64..UInt64 as Float64. */
+export function fitsLiteralInt(v: number | bigint): boolean {
+  const n = typeof v === 'bigint' ? v : BigInt(v)
+  return n >= -9223372036854775808n && n <= 18446744073709551615n
+}
+
 function numericSupertype(types: CHType[]): CHType | null {
   if (!types.every((t) => isInt(t) || isFloat(t) || isDecimal(t) || bare(t).base === 'Bool')) return null
   const ts = types.map((t) => (bare(t).base === 'Bool' ? T('UInt8') : bare(t)))

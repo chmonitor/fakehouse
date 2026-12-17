@@ -1999,7 +1999,19 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
       // Unsigned elements widen to the next signed size, so a difference can be negative.
       return T(`Array(${typeToString(isInt(e) && isUnsigned(e) ? intType(true, bits > 64 ? bits : Math.min(bits * 2, 64)) : e)})`)
     },
-    (v) => (v[0] as number[]).map((x, i, arr) => (i ? Number(x) - Number(arr[i - 1]) : 0))
+    (v, _a, r) => {
+      const out = inner(bare(r))
+      if (!(isInt(bare(out)) || bare(out).base === 'Bool')) return (v[0] as number[]).map((x, i, arr) => (i ? Number(x) - Number(arr[i - 1]) : 0))
+      // Differences are exact and wrap to the result width.
+      const bits = INT_BITS[bare(out).base] ?? 64
+      let prev: bigint | undefined
+      return (v[0] as unknown[]).map((x) => {
+        const cur = typeof x === 'bigint' ? x : BigInt(Math.trunc(toNumber(x)))
+        const d = prev === undefined ? 0n : cur - prev
+        prev = cur
+        return narrow(isUnsigned(out) ? BigInt.asUintN(bits, d) : BigInt.asIntN(bits, d))
+      })
+    }
   ),
   leftUTF8: side('leftUTF8', true),
   rightUTF8: side('rightUTF8', false),

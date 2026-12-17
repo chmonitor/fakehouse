@@ -172,6 +172,9 @@ export class Parser {
       }
       selects.push(...one())
     }
+    // UNION and UNION ALL cannot be mixed at one level; parentheses make the grouping explicit.
+    if (modes.includes('ALL') && modes.includes('DISTINCT'))
+      throw new CHError(558, 'UNION ALL and UNION DISTINCT cannot be mixed. Use subqueries or parentheses to specify the order of execution')
     return { k: 'union', selects, modes }
   }
 
@@ -571,7 +574,8 @@ export class Parser {
   private not(): Expr {
     if (this.isKw('NOT') && !this.isOp('(', this.peek())) {
       this.i++
-      return { k: 'fn', name: 'not', args: [this.not()], op: true }
+      // NOT binds looser than comparisons: NOT 0 + NOT 0 is NOT (0 + NOT 0).
+      return { k: 'fn', name: 'not', args: [this.isNull()], op: true }
     }
     return this.isNull()
   }
@@ -731,11 +735,19 @@ export class Parser {
   private unary(): Expr {
     if (this.acceptOp('-')) {
       const e = this.unary()
-      if (e.k === 'lit' && typeof e.v === 'number' && !e.alias) return { ...e, v: -e.v, raw: `-${e.raw}` }
-      if (e.k === 'lit' && typeof e.v === 'bigint' && !e.alias) return { k: 'lit', v: -e.v, raw: `-${e.raw}` }
+      // Only a minus directly before a number folds into the literal: - -1 stays negate(-1).
+      const plain = e.k === 'lit' && !e.alias && !(e.raw ?? '').startsWith('-')
+      if (plain && typeof e.v === 'number') return { ...e, v: -e.v, raw: `-${e.raw}` }
+      if (plain && typeof e.v === 'bigint') return { k: 'lit', v: -e.v, raw: `-${e.raw}` }
       return { k: 'fn', name: 'negate', args: [e], op: true }
     }
     if (this.acceptOp('+')) return this.unary()
+    // NOT may appear as an operand of a tighter operator (0 + NOT 0): it then takes the rest at
+    // its own, looser precedence.
+    if (this.isKw('NOT') && !this.isOp('(', this.peek())) {
+      this.i++
+      return { k: 'fn', name: 'not', args: [this.isNull()], op: true }
+    }
     return this.postfix()
   }
 
@@ -748,6 +760,13 @@ export class Parser {
         this.expectOp(']')
         e = { k: 'fn', name: 'arrayElement', args: [e, idx], op: true }
       } else if (this.isOp('::')) {
+        // Before 25.8 the cast operator read a literal token's raw text as a quoted string, so a
+        // binary/hex literal prefix made it fail to parse the quote.
+        if (e.k === 'lit' && e.bin && this.version && compareVersions(this.version, parseVersion('25.8')) < 0)
+          throw new CHError(26, 'Cannot parse quoted string: expected opening quote')
+        // The same raw-text cast keeps a literal wider than 64 bits exact: CAST('314...872', 'UInt128').
+        if (e.k === 'lit' && typeof e.v === 'bigint' && (e.v > 18446744073709551615n || e.v < -9223372036854775808n))
+          e = { k: 'lit', v: e.raw ?? String(e.v), raw: e.raw }
         this.i++
         e = { k: 'cast', e, type: this.typeText(), op: true }
       } else if (this.isOp('.') && this.peek().kind === 'number') {
@@ -812,8 +831,8 @@ export class Parser {
       const v = Number.parseInt((hex[1] as string) + (hex[2] as string) || '0', 16) * 2 ** (Number(hex[3] ?? 0) - 4 * (hex[2] as string).length)
       return { k: 'lit', v, raw: text, float: true } as Expr
     }
-    // Leading zero means octal; 0x and 0b go through BigInt, which parses the prefix itself.
-    const int = /^0[xb][\da-f]+$/i.test(text) ? text : /^0[0-7]+$/.test(text) ? `0o${text.slice(1)}` : /^\d+$/.test(text) ? text : ''
+    // Leading zeros are plain decimal digits; 0x and 0b go through BigInt, which parses the prefix itself.
+    const int = /^0[xb][\da-f]+$/i.test(text) || /^\d+$/.test(text) ? text : ''
     if (int) {
       const big = BigInt(int)
       return { k: 'lit', v: big > BigInt(Number.MAX_SAFE_INTEGER) ? big : Number(big), raw: String(big) }
@@ -829,7 +848,7 @@ export class Parser {
     }
     if (tok.kind === 'string') {
       this.i++
-      return { k: 'lit', v: tok.value }
+      return { k: 'lit', v: tok.value, bin: tok.binary }
     }
     if (tok.kind === 'param') {
       this.i++
@@ -1162,6 +1181,8 @@ export class Parser {
     }
     if (/^(DATE|TIMESTAMP)_?(ADD|SUB|DIFF)$/.test(upper)) return this.dateCall(upper)
     const fn: Expr & { k: 'fn' } = { k: 'fn', name, args: [] }
+    // NOT(...) is the not operator under another spelling, and the server names it lowercase.
+    if (upper === 'NOT') fn.name = 'not'
     // f(DISTINCT) alone reads a column named DISTINCT, and so does f(DISTINCT, ...).
     if (this.isKw('DISTINCT') && !this.isOp(')', this.peek()) && !this.isOp(',', this.peek())) {
       this.i++

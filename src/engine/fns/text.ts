@@ -454,7 +454,7 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
     args: [1, 1],
     ret: strs('decodeXMLComponent', S, 0),
     run: (v) =>
-      str(v[0]).replace(/&(?:(quot|apos|amp|gt|lt)|#(\d+)|#x([\da-fA-F]+));/g, (m, e?: string, d?: string, h?: string) => {
+      str(v[0]).replace(/&(?:(quot|apos|amp|gt|lt)|#(\d+)|#([xX])([\da-fA-F]+));/g, (m, e?: string, d?: string, _x?: string, h?: string) => {
         const code = e ? 0 : d ? Number(d) : Number.parseInt(h as string, 16)
         return e ? (XML_ENTITIES[e] as string) : code <= 0x10ffff ? String.fromCodePoint(code) : m
       }),

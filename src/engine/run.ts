@@ -270,6 +270,101 @@ function numberSubqueries(node: unknown, counter = { n: 0 }): void {
   for (const v of Object.values(node)) numberSubqueries(v, counter)
 }
 
+/**
+ * The analyzer's own order: it resolves the FROM clause before the projection and resolves an
+ * `if` condition once before resolving the whole call, so each pass takes a number.
+ */
+function numberSubqueriesInResolveOrder(q: Query): void {
+  const counter = { n: 0 }
+  const expr = (e: Expr | undefined): void => {
+    if (!e) return
+    switch (e.k) {
+      case 'subq':
+        e.n = ++counter.n
+        query(e.q)
+        return
+      case 'fn': {
+        for (const p of e.params ?? []) expr(p)
+        if (/^if$/i.test(e.name) && e.args.length) {
+          expr(e.args[0])
+          const cond = e.args[0]
+          const constant = cond?.k === 'lit' && cond.v !== null ? Boolean(cond.v) : undefined
+          if (constant !== undefined && e.args.length === 3) {
+            expr(constant ? e.args[1] : e.args[2])
+            return
+          }
+        }
+        for (const a of e.args) expr(a)
+        return
+      }
+      case 'cast':
+        expr(e.e)
+        if (e.typeExpr) expr(e.typeExpr)
+        return
+      case 'array':
+      case 'tuple':
+        for (const x of e.items) expr(x)
+        return
+      case 'lambda':
+        expr(e.body)
+        return
+      case 'case':
+        if (e.base) expr(e.base)
+        for (const [w, t] of e.whens) {
+          expr(w)
+          expr(t)
+        }
+        if (e.else) expr(e.else)
+        return
+      default:
+        return
+    }
+  }
+  const tableRef = (t: TableRef | undefined): void => {
+    if (!t) return
+    if (t.k === 'subq') {
+      counter.n++
+      query(t.q)
+    } else if (t.k === 'func') for (const a of t.args) expr(a)
+  }
+  const select = (s: Select): void => {
+    tableRef(s.from)
+    for (const j of s.joins) {
+      if ('arrayJoin' in j) for (const x of j.arrayJoin.items) expr(x)
+      else {
+        tableRef(j.table)
+        if (j.on) expr(j.on)
+      }
+    }
+    for (const c of s.columns) expr(c)
+    expr(s.prewhere)
+    expr(s.where)
+    if (Array.isArray(s.groupBy)) for (const g of s.groupBy) expr(g)
+    if (s.groupSets) for (const set of s.groupSets) for (const g of set) expr(g)
+    expr(s.having)
+    for (const w of Object.values(s.windows)) {
+      for (const x of w.partitionBy) expr(x)
+      for (const x of w.orderBy) expr(x.e)
+    }
+    expr(s.qualify)
+    for (const o of s.orderBy ?? []) expr(o.e)
+    if (s.limitBy) {
+      expr(s.limitBy.n)
+      expr(s.limitBy.offset)
+      for (const x of s.limitBy.by) expr(x)
+    }
+    expr(s.limit)
+    expr(s.offset)
+  }
+  const query = (u: Query): void => {
+    for (const s of u.selects) select(s)
+    for (const o of u.orderBy ?? []) expr(o.e)
+    expr(u.limit)
+    expr(u.offset)
+  }
+  query(q)
+}
+
 let canon: Map<ScalarDef, string> | undefined
 /**
  * The old planner names a call by the function's own name, not the alias or letter case it was
@@ -315,7 +410,8 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
   setTypeFieldQuoting(compareVersions(version, parseVersion('26')) >= 0)
   setDateTime64Clamped(compareVersions(version, parseVersion('26')) < 0)
   canonicalNames(statement.query, !analyzer)
-  numberSubqueries(statement.query)
+  if (analyzer) numberSubqueriesInResolveOrder(statement.query)
+  else numberSubqueries(statement.query)
   const session: Session = {
     env: {
       tz: merged.session_timezone || 'UTC',

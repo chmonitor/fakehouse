@@ -18,6 +18,7 @@ import {
   decimalScale,
   defaultValue,
   enumValues,
+  fitsLiteralInt,
   hasInt128,
   hasNullable,
   hasWideInt,
@@ -185,10 +186,11 @@ export function literal(e: Expr & { k: 'lit' }): Compiled {
   if (v === null) return konst(T('Nullable(Nothing)'), null)
   if (typeof v === 'string') return konst(T('String'), v)
   if (typeof v === 'boolean') return konst(T('Bool'), v)
-  if (typeof v === 'bigint') return konst(literalIntType(v), v)
+  // A literal wider than 64 bits is read as a double, like the server's strtod fallback.
+  if (typeof v === 'bigint') return fitsLiteralInt(v) ? konst(literalIntType(v), v) : konst(T('Float64'), Number(v))
   if (typeof v === 'number') {
     if ((e as { float?: boolean }).float || !Number.isInteger(v)) return konst(T('Float64'), v)
-    return konst(literalIntType(v), v)
+    return fitsLiteralInt(v) ? konst(literalIntType(v), v) : konst(T('Float64'), v)
   }
   return konst(T('String'), String(v))
 }
@@ -273,6 +275,8 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     return isDateTime(t) ? Math.floor(toNumber(v)) : toNumber(v)
   }
   if (isDecimal(t)) {
+    // An interval has no decimal conversion at all.
+    if (bare(from).base.startsWith('Interval')) throw new CHError(70, `Value ${String(v)} cannot be converted to ${typeToString(t)}`)
     // A decimal target truncates the extra digits (text and Decimal alike).
     const scale = decimalScale(t)
     const n = typeof v === 'string' ? Number(v.trim()) : toNumber(v)
@@ -302,6 +306,12 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
       }
       if (isInt(t)) {
         const bits = INT_BITS[t.base] ?? 64
+        // A 128/256-bit target reads an integer text exactly instead of through a double; an
+        // out-of-range value wraps to the target width like the server's cast.
+        if (bits > 64 && /^[+-]?\d+$/.test(s)) {
+          const b = BigInt(s)
+          return narrow(isUnsigned(t) ? BigInt.asUintN(bits, b) : BigInt.asIntN(bits, b))
+        }
         const b = BigInt(Math.trunc(n))
         if (b < (isUnsigned(t) ? 0n : -(2n ** BigInt(bits - 1))) || b > (isUnsigned(t) ? 2n ** BigInt(bits) - 1n : 2n ** BigInt(bits - 1) - 1n))
           return cannot(v)
@@ -339,7 +349,12 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     if (typeof v === 'string') return enumValues(t).get(v) ?? v
     return v
   }
-  if (t.base === 'UUID') return String(v)
+  if (t.base === 'UUID') {
+    const fb = bare(f)
+    // A number does not convert to UUID on the server.
+    if (isInt(fb) || isFloat(fb) || isDecimal(fb)) throw new CHError(48, `Conversion from ${typeToString(f)} to UUID is not supported`)
+    return String(v)
+  }
   if (t.base === 'AggregateFunction' && typeof v === 'string') {
     // The any family's state is a flag byte then the value: 0 empty, 1 has a value, 2 a NULL.
     const st = stateOf(to)
@@ -964,6 +979,8 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
   }
   let keys: Set<string> | null = null
   let dynamic: Compiled | null = null
+  // A Date tested against a set of DateTime values compares as DateTime (days become seconds).
+  let dateToSecs = false
   const toKey = (v: unknown) => (Array.isArray(v) ? rowKey(v.map(normalizeForKey)) : valueKey(normalizeForKey(norm(v))))
   const fromRelation = (rel: Relation) => new Set(rel.rows.map((r) => (r.length === 1 ? toKey(r[0]) : toKey(r))))
   if (rhs.k === 'subq') keys = fromRelation(sc.run(rhs.q, sc.ctes))
@@ -992,6 +1009,8 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
       const rhsEl = isArray(t) ? inner(t) : t
       const leftEl = isArray(bare(left.type)) ? inner(bare(left.type)) : bare(left.type)
       if (isStringType(rhsEl) && isNumber(leftEl)) throw new CHError(53, `Cannot convert field to key type: ${typeToString(rhsEl)} to ${typeToString(leftEl)}`)
+      // A Date tested against a set of DateTime values compares as DateTime from 24.8.
+      dateToSecs = meetsMinVersion(sc.s.version, 24, 8) && isDate(left.type) && (isDateTime(rhsEl) || isDateTime64(rhsEl))
       const rows = isArray(t) || isTuple(t) ? (v as unknown[]) : [v]
       if (isDecimal(left.type)) for (const x of rows) checkDecimalOperand(left.type, x)
       keys = new Set(rows.map(toKey))
@@ -1002,7 +1021,8 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
   return {
     type: nullSafe ? U8 : isNothing(bare(left.type)) ? T('Nullable(Nothing)') : hasNullable(left.type) ? makeNullable(U8) : U8,
     ev: (c) => {
-      const v = left.ev(c)
+      const raw = left.ev(c)
+      const v = dateToSecs && typeof raw === 'number' ? raw * DAY : raw
       if (v === null) return nullSafe ? (negate ? 1 : 0) : null
       const set = keys ?? new Set(((dynamic as Compiled).ev(c) as unknown[]).map(toKey))
       const hit = !nullSafe && hasNullValue(v) ? false : set.has(toKey(v))
