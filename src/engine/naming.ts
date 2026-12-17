@@ -224,9 +224,11 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
 function castName(e: Expr & { k: 'cast' }, sub: (e: Expr) => string, _old: boolean, compact = false): string {
   // `x::T` prints literal operands (and tuple/array literals) as a string field; everything else stays an expression.
   // Elements keep their own literal form here: [-1.1, 2, -3] is not re-typed like a bare array argument.
+  // Booleans print as 1/0 and are not literals there: [true, false] is array(true, false), which stays unquoted.
+  const boolInArray = e.e.k === 'array' && e.e.items.some((x) => x.k === 'lit' && typeof x.v === 'boolean')
   let inner =
     e.e.k === 'array' && e.e.items.every(isLit)
-      ? `[${e.e.items.map(sub).join(compact ? ',' : ', ')}]`
+      ? `[${e.e.items.map((x) => (x.k === 'lit' && typeof x.v === 'boolean' ? (x.v ? '1' : '0') : sub(x))).join(compact ? ',' : ', ')}]`
       : // A float literal keeps the text it was written with inside a CAST (0.0 is not shortened to 0.).
         e.e.k === 'lit' && typeof e.e.v === 'number' && e.e.raw !== undefined && /[.eE]/.test(e.e.raw)
         ? e.e.raw
@@ -238,7 +240,7 @@ function castName(e: Expr & { k: 'cast' }, sub: (e: Expr) => string, _old: boole
     !(e.e.k === 'lit' && typeof e.e.raw === 'string' && e.e.raw.startsWith('-'))
   if (
     (e.op || wide) &&
-    (e.e.k === 'lit' || e.e.k === 'tuple' || (e.e.k === 'array' && !hasNull(e.e) && e.e.items.every(isLit))) &&
+    (e.e.k === 'lit' || e.e.k === 'tuple' || (e.e.k === 'array' && !hasNull(e.e) && !boolInArray && e.e.items.every(isLit))) &&
     inner !== 'NULL' &&
     !/^'.*'$/s.test(inner)
   )

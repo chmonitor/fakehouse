@@ -38,7 +38,9 @@ import { join } from 'node:path'
 // max_elements, and RE2 escape / LIKE UTF-8 validation.
 // Raised to 324 KiB for SQL-suite fidelity: GROUPING SETS, APPLY and REGEXP parsing, MySQL @@ variables,
 // untuple, map helpers, array arithmetic and the transform/bar/intDiv/least-greatest argument rules.
-const SCRIPT_GZIP_KIB = 324
+// Raised to 325 KiB for post-aggregation arrayJoin, byte-exact string codecs, UUID/IP conversions,
+// Nullable CASTs, version-aware aggregate argument checks and tuple-element slices.
+const SCRIPT_GZIP_KIB = 325
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -75,7 +77,9 @@ const SCRIPT_GZIP_KIB = 324
 // and the one-pass analysisOfVariance,
 // then to 1074 KiB for the SQL-suite fidelity batch listed at the Worker-script budget.
 // then to 1090 KiB for the GROUPING SETS / APPLY / REGEXP / untuple batch listed at the Worker-script budget.
-const SOURCE_KIB = 1090
+// then to 1100 KiB for post-aggregation arrayJoin, byte-exact string codecs, UUID/IP conversions,
+// Nullable CASTs, version-aware aggregate argument checks and tuple-element slices.
+const SOURCE_KIB = 1100
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

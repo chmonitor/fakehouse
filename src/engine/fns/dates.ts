@@ -297,6 +297,9 @@ const dateTrunc: ScalarDef = {
   ret: (a, env) => {
     sig('dateTrunc', a, 2, 3)
     const u = unitName('dateTrunc', a)
+    // 23.3 knows only the lowercase unit names.
+    if (env && major(env) < 24 && String((a[0] as Arg).value) !== u)
+      throw new CHError(36, `Unknown value '${(a[0] as Arg).value}' of first argument of function dateTrunc`)
     const zn = check('dateTrunc', a, 2, 'zone')
     check('dateTrunc', a, 1, 'time')
     const t = (a[1] as Arg).type
@@ -388,6 +391,23 @@ const roundDuration: ScalarDef = {
     return T('UInt16')
   },
   run: (v) => DURATIONS.filter((d) => d <= toNumber(v[0])).pop() ?? 0,
+}
+
+/** ISO 8601 duration in seconds: P[n]Y[n]M[n]W[n]DT[n]H[n]M[n]S, a year as 365 days and a month as 30. */
+const parseISO8601Duration: ScalarDef = {
+  args: [1, 1],
+  ret: () => T('Float64'),
+  nothing: T('Float64'),
+  run: (v) => {
+    const s = String(v[0])
+    const m =
+      /^P(?:(\d+(?:\.\d+)?)Y)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)W)?(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$/.exec(
+        s
+      )
+    if (!m) throw new CHError(36, `Cannot parse ISO 8601 duration: ${s}`)
+    const [y = 0, mo = 0, w = 0, d = 0, h = 0, mi = 0, se = 0] = m.slice(1).map((x) => (x === undefined ? 0 : Number(x)))
+    return (((y * 365 + mo * 30 + w * 7 + d) * 24 + h) * 60 + mi) * 60 + se
+  },
 }
 
 type Parts = ReturnType<typeof civil> & { doy: number; frac: number; n: number }
@@ -640,6 +660,7 @@ export const DATES_FUNCTIONS: Record<string, ScalarDef> = {
   DATE_TRUNC: dateTrunc,
   toWeek,
   roundDuration,
+  parseISO8601Duration,
   formatDateTime: formatter('formatDateTime', 'mysql', false),
   DATE_FORMAT: formatter('DATE_FORMAT', 'mysql', false),
   fromUnixTimestamp: formatter('fromUnixTimestamp', 'mysql', true),

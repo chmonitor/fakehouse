@@ -27,7 +27,7 @@ const INTERVAL_UNITS: Record<string, string> = {
   YEAR: 'Year',
 }
 for (const [k, v] of Object.entries({ ...INTERVAL_UNITS })) INTERVAL_UNITS[`${k}S`] = v
-Object.assign(INTERVAL_UNITS, { SQL_TSI_DAY: 'Day', SS: 'Second', MI: 'Minute', HH: 'Hour', DD: 'Day', MM: 'Month', YYYY: 'Year' })
+Object.assign(INTERVAL_UNITS, { SQL_TSI_DAY: 'Day', SS: 'Second', MI: 'Minute', HH: 'Hour', DD: 'Day', MM: 'Month', YYYY: 'Year', H: 'Hour' })
 
 const COMPARISON: Record<string, string> = {
   '=': 'equals',
@@ -220,8 +220,8 @@ export class Parser {
       s.from = this.tableRef()
       this.joins(s)
     }
-    if (this.acceptKw('PREWHERE')) s.prewhere = this.expr()
-    if (this.acceptKw('WHERE')) s.where = this.expr()
+    if (this.acceptKw('PREWHERE')) s.prewhere = this.aliased(this.expr())
+    if (this.acceptKw('WHERE')) s.where = this.aliased(this.expr())
     if (this.acceptKw('GROUP', 'BY')) {
       if (this.acceptKw('ALL')) s.groupBy = 'ALL'
       else if (this.acceptKw('GROUPING', 'SETS')) {
@@ -267,7 +267,7 @@ export class Parser {
     }
     // WITH TOTALS also follows a query without GROUP BY (one implicit group).
     if (this.acceptKw('WITH', 'TOTALS')) s.totals = true
-    if (this.acceptKw('HAVING')) s.having = this.expr()
+    if (this.acceptKw('HAVING')) s.having = this.aliased(this.expr())
     if (this.acceptKw('WINDOW')) {
       do {
         const name = this.ident()

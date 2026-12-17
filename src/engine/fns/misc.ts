@@ -646,9 +646,10 @@ const bestEffort64 = (us: boolean, orElse: string): ScalarDef => {
       if (!a.length || a.length > 3) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
       if (!isStringType((a[0] as Arg).type)) throw illegal(name, 0, (a[0] as Arg).type)
       const [, scale, zone] = a
+      // The server checks constness of the optional arguments before their types.
+      for (const x of [scale, zone]) if (x && !x.konst) throw new CHError(44, `Argument of function ${name} must be constant`)
       if (scale && !isInt(scale.type)) throw illegal(name, 1, scale.type)
       if (zone && !isStringType(zone.type)) throw illegal(name, 2, zone.type)
-      for (const x of [scale, zone]) if (x && !x.konst) throw new CHError(44, `Argument of function ${name} must be constant`)
       try {
         if (zone) tzOffset(0, String(zone.value))
       } catch {
@@ -1181,6 +1182,8 @@ function vecDef(name: string, arrays: number, run: (v: number[][], p: number) =>
     },
     (v, a) => {
       const x = v.slice(0, arrays).map(vecOf)
+      // cosineDistance answers NULL for any Nullable argument, even a non-NULL value.
+      if (wholeNull && vecNullable(a.slice(0, arrays).flatMap((arg) => vecEls(arg.type)))) return null
       if (a.slice(0, arrays).some((arg) => isTuple(arg.type))) {
         const hasNull = v.slice(0, arrays).some((arg) => (arg as unknown[]).some((e) => e === null || e === undefined))
         if (hasNull) return normalize ? (v[0] as unknown[]).map(() => null) : null

@@ -6,6 +6,7 @@ import { SyntaxFailure, type Token, tokenize } from '../../sql/lexer'
 import { bare, type CHType, decimalScale, dt64Precision, enumValues, INT_BITS, inner, T, tupleElements, typeToString } from '../../types'
 import type { Arg, ScalarDef } from '../functions'
 import { bytesString, stringBytes } from '../text'
+import { ip6Bytes } from './convert'
 import { enc, narrow, S, U32, U64 } from './util'
 
 type Bytes = Uint8Array
@@ -549,7 +550,7 @@ function digest<R>(name: string, ret: CHType, since: number, f: (b: Bytes) => R,
       if (env && Number.parseInt(env.version, 10) < since) throw new CHError(46, `Function with name \`${name}\` does not exist`)
       args1(name, a.length === 1, a.length)
       const t = (a[0] as Arg).type
-      if (bare(t).base !== 'Nothing' && !/^(Fixed)?String$/.test(bare(t).base))
+      if (bare(t).base !== 'Nothing' && !/^(Fixed)?String$/.test(bare(t).base) && bare(t).base !== 'IPv6')
         throw new CHError(43, `Illegal type ${typeToString(t)} of argument of function ${name}`)
       return ret
     },
@@ -1075,6 +1076,7 @@ function scalarBytes(x: unknown, t: CHType): Bytes {
     return Uint8Array.from([...u.slice(0, 8).reverse(), ...u.slice(8).reverse()])
   }
   if (s === 'IPv4') return Uint8Array.from(String(x).split('.'), Number).reverse()
+  if (s === 'IPv6') return Uint8Array.from(ip6Bytes(String(x)) as number[])
   if (s === 'Float32' || s === 'Float64') {
     const o = new Uint8Array(WIDTH[s] as number)
     if (s === 'Float32') view(o).setFloat32(0, Number(x), true)

@@ -264,6 +264,8 @@ export function arithmeticType(op: string, a: CHType, b: CHType, major = 99): CH
   const x = bare(a)
   const y = bare(b)
   if (x.base === 'Nothing' || y.base === 'Nothing') return T('Nullable(Nothing)')
+  // IPv4 is a UInt32 domain: arithmetic sees the number.
+  if (x.base === 'IPv4' || y.base === 'IPv4') return arithmeticType(op, x.base === 'IPv4' ? T('UInt32') : x, y.base === 'IPv4' ? T('UInt32') : y, major)
   // A date or time is modulo-ed as the unsigned integer it is stored as.
   if (op === 'modulo' && (isTimeLike(x) || isTimeLike(y))) {
     const asNum = (t: CHType) =>
@@ -397,6 +399,20 @@ function intervalSeconds(t: CHType): number {
 }
 
 const CAL_UNITS = new Set(['Year', 'Quarter', 'Month', 'Week'])
+/** Short unit spellings dateDiff accepts (case matters: M is month, m is minute). */
+const SHORT_DATE_UNITS: Record<string, string> = {
+  ns: 'nanosecond',
+  us: 'microsecond',
+  ms: 'millisecond',
+  s: 'second',
+  m: 'minute',
+  h: 'hour',
+  d: 'day',
+  w: 'week',
+  M: 'month',
+  q: 'quarter',
+  y: 'year',
+}
 const intervalKind = (a: Arg[]) => bare((a[1] as Arg).type).base.replace(/^Interval/, '')
 /**
  * toStartOfInterval over calendar units on a day number. The server anchors
@@ -437,6 +453,15 @@ function addInterval(v: number, vt: CHType, n: number, it: CHType, sign: number,
 
 function arithOne(op: string, x: unknown, xt: CHType, y: unknown, yt: CHType, ret: CHType, env: Env, a: Arg[]): unknown {
   if (x === null || y === null) return null
+  // IPv4 values are dotted text but count as the UInt32 they hold.
+  if (xt.base === 'IPv4') {
+    x = toEpochSeconds(x, xt)
+    xt = T('UInt32')
+  }
+  if (yt.base === 'IPv4') {
+    y = toEpochSeconds(y, yt)
+    yt = T('UInt32')
+  }
   if (op === 'plus' || op === 'minus') {
     if (isTimeLike(xt) && yt.base.startsWith('Interval')) return addInterval(Number(x), xt, toNumber(y), yt, op === 'plus' ? 1 : -1, ret, env.tz)
     if (isTimeLike(yt) && xt.base.startsWith('Interval')) return addInterval(Number(y), yt, toNumber(x), xt, 1, ret, env.tz)
@@ -799,7 +824,11 @@ function comparable(a: unknown, at: CHType, b: unknown, bt: CHType, tz: string, 
   // Strings compared to dates are parsed as dates.
   if (isTimeLike(at) && typeof b === 'string') return [toEpochSeconds(a, at, tz), toEpochSeconds(b, isDate(at) ? T('DateTime') : at, tz)]
   if (isTimeLike(bt) && typeof a === 'string') return [toEpochSeconds(a, isDate(bt) ? T('DateTime') : bt, tz), toEpochSeconds(b, bt, tz)]
-  if (isTimeLike(at) && isTimeLike(bt) && isDate(at) !== isDate(bt)) return [toEpochSeconds(a, at, tz), toEpochSeconds(b, bt, tz)]
+  // A Date beside a DateTime is midnight in the DateTime's time zone, not the session's.
+  if (isTimeLike(at) && isTimeLike(bt) && isDate(at) !== isDate(bt)) {
+    const zone = isDate(at) ? (typeTimezone(bt) ?? tz) : (typeTimezone(at) ?? tz)
+    return [toEpochSeconds(a, at, zone), toEpochSeconds(b, bt, zone)]
+  }
   // IPv4 compares with IPv6 as its IPv4-mapped address (::ffff:a.b.c.d); before 24.1 the types do not mix.
   if ((ia === 'IPv4' && ib === 'IPv6') || (ia === 'IPv6' && ib === 'IPv4')) {
     if (version && Number.parseInt(version, 10) < 24) throw new CHError(43, `Illegal types ${typeToString(at)}, ${typeToString(bt)} for comparison`)
@@ -1158,11 +1187,16 @@ function toInt(name: string, mode: 'throw' | 'zero' | 'null'): ScalarDef {
   const t = T(name)
   return {
     ret: () => (mode === 'null' ? makeNullable(t) : t),
-    run: (v, a, ret) => {
+    run: (v, a, ret, env) => {
       const x = v[0]
       const at = bare((a[0] as Arg).type)
       // An IPv4 address converts as the UInt32 it is stored as.
       if (at.base === 'IPv4') return wrapInt(typeof x === 'string' ? x.split('.').reduce((s, p) => s * 256 + Number(p), 0) : toNumber(x), t)
+      // Only UInt128 converts from UUID, from 24.8 on.
+      if (at.base === 'UUID') {
+        if (name === 'UInt128' && Number.parseInt(env.version, 10) >= 24) return narrow(BigInt.asUintN(128, BigInt(`0x${String(x).replace(/-/g, '')}`)))
+        throw new CHError(48, 'Conversion from UUID is not supported')
+      }
       // A Nullable argument turns a failed conversion into NULL instead of an error.
       const nullable = hasNullable(ret)
       const fail = (): unknown => {
@@ -1878,6 +1912,8 @@ function isEmptyValue(v: unknown, t: CHType): boolean {
       .split('.')
       .every((x) => Number(x) === 0)
   if (b.base === 'IPv6') return (ip6Bytes(String(v)) ?? []).every((x) => x === 0)
+  // A UUID is empty when all sixteen bytes are zero.
+  if (b.base === 'UUID') return /^0*$/.test(String(v).replace(/-/g, ''))
   return (Array.isArray(v) ? v.length : v instanceof Map ? v.size : str(v).length) === 0
 }
 
@@ -2022,6 +2058,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   ilike: { ret: fixed(U8), run: (v, _a, _r, env) => (likeRegex(str(v[1]), 'is', env).test(str(v[0])) ? 1 : 0) },
   notILike: { ret: fixed(U8), run: (v, _a, _r, env) => (likeRegex(str(v[1]), 'is', env).test(str(v[0])) ? 0 : 1) },
   match: { ret: fixed(U8), run: (v) => (re2(str(v[1])).test(str(v[0])) ? 1 : 0) },
+  notMatch: { ret: fixed(U8), run: (v) => (re2(str(v[1])).test(str(v[0])) ? 0 : 1) },
   isNull: { ret: fixed(U8), run: (v) => (v[0] === null ? 1 : 0), nulls: 'skip' },
   isNotNull: { ret: fixed(U8), run: (v) => (v[0] === null ? 0 : 1), nulls: 'skip' },
   isFinite: { ret: fixed(U8), run: (v) => (Number.isFinite(toNumber(v[0])) ? 1 : 0) },
@@ -2403,10 +2440,11 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     ret: fixed(I64),
     run: (v, a, _r, env) => {
       const raw = str(v[0])
+      const short = SHORT_DATE_UNITS[raw]
       // 23.3 only knows the singular unit names.
-      if (env && Number.parseInt(env.version, 10) < 24 && raw.length > 1 && /s$/i.test(raw))
+      if (!short && env && Number.parseInt(env.version, 10) < 24 && raw.length > 1 && /s$/i.test(raw))
         throw new CHError(36, `Function dateDiff does not support '${raw}' unit`)
-      const unit = raw.toLowerCase().replace(/s$/, '')
+      const unit = short ?? raw.toLowerCase().replace(/s$/, '')
       const xt = (a[1] as Arg).type
       const yt = (a[2] as Arg).type
       const tz = (a[3]?.value as string) ?? typeTimezone(xt) ?? env.tz
@@ -2469,6 +2507,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   rowNumberInBlock: { ret: fixed(U64), run: () => 0, args: [0, 0] },
   currentDatabase: { ret: fixed(S), run: () => 'default' },
   currentUser: { ret: fixed(S), run: () => 'default' },
+  current_setting: {
+    args: [1, 2],
+    // With a second argument an unknown setting answers NULL instead of an error.
+    ret: (a) => (a.length > 1 ? makeNullable(S) : S),
+    run: (v, a) => {
+      if (a.length > 1) return null
+      throw new CHError(115, `Unknown setting ${String(v[0])}`)
+    },
+  },
   zookeeperSessionUptime: { ret: fixed(U32), run: (_v, _a, _r, env) => env.zkSessionUptime },
   // Floats truncate to an integer code; other types are looked up as they are (a Decimal finds nothing).
   errorCodeToName: {
@@ -2857,8 +2904,9 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       // the replacement values; no common type means ClickHouse rejects the call.
       const tx = (a[0] as Arg).type
       const tto = inner(bare((a[2] as Arg).type))
-      // A replacement array of NULLs has no type of its own: the server rejects it.
-      if (bare(tto).base === 'Nothing') throw new CHError(43, 'Illegal type Nothing of argument of function transform')
+      // A replacement array of NULLs has no type of its own: the server rejects it,
+      // unless the source is NULL too and the whole call is Nullable(Nothing).
+      if (bare(tto).base === 'Nothing' && bare(tx).base !== 'Nothing') throw new CHError(43, 'Illegal type Nothing of argument of function transform')
       if (isDecimal(tx)) return isDecimal(tto) ? (supertype([tto, tx]) ?? tx) : tx
       // A Decimal replacement array keeps its own type: the source does not widen its precision.
       if (isDecimal(tto)) return tto
@@ -2988,9 +3036,18 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         const el = pick(tupleElements(t))
         return el ? el.type : (a[2] as Arg).type
       }
-      const el = pick(tupleElements(t))
+      // An array of tuples picks the element from every tuple, however many array levels wrap it.
+      let et = t
+      let depth = 0
+      while (isArray(et)) {
+        et = inner(et)
+        depth++
+      }
+      const el = pick(tupleElements(et))
       if (!el) throw new CHError(10, `Tuple doesn't have element ${String(idx)}`)
-      return el.type
+      let rt = el.type
+      for (let i = 0; i < depth; i++) rt = { base: 'Array', args: [rt] }
+      return rt
     },
     run: (v, a, ret) => {
       const t = bare((a[0] as Arg).type)
@@ -3006,7 +3063,16 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         const i = pick(tupleElements(t))
         return i < 0 || i >= (v[0] as unknown[]).length ? v[2] : (v[0] as unknown[])[i]
       }
-      return (v[0] as unknown[])[pick(tupleElements(t))]
+      let et = t
+      let depth = 0
+      while (isArray(et)) {
+        et = inner(et)
+        depth++
+      }
+      const i = pick(tupleElements(et))
+      const mapDeep = (xs: unknown[], d: number): unknown[] =>
+        d <= 1 ? (xs as unknown[][]).map((tt) => tt[i]) : (xs as unknown[][]).map((x) => mapDeep(x as unknown[], d - 1))
+      return depth ? mapDeep(v[0] as unknown[], depth) : (v[0] as unknown[])[i]
     },
   },
   has: {
@@ -3154,7 +3220,9 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       const asBig = (x: unknown) => (typeof x === 'string' ? BigInt(x.split('.').reduce((s, p) => s * 256 + Number(p), 0)) : BigInt(x as bigint))
       const [s, e, step] = (v.length === 1 ? [0, v[0], 1] : [v[0], v[1], v[2] ?? 1]).map(asBig)
       if (!step) throw new CHError(36, 'The third argument of function range must not be zero')
-      const n = (e as bigint) > (s as bigint) ? ((e as bigint) - (s as bigint) + (step as bigint) - 1n) / (step as bigint) : 0n
+      // A negative step walks down from the start to the end (exclusive).
+      const [sb, eb, st] = [s as bigint, e as bigint, step as bigint]
+      const n = st > 0n ? (eb > sb ? (eb - sb + st - 1n) / st : 0n) : eb < sb ? (sb - eb - st - 1n) / -st : 0n
       if (n > 100000000n)
         throw new CHError(69, `A call to function range would produce ${n} array elements, which is greater than the allowed maximum of 100000000`)
       const bool = bare(inner(bare(ret))).base === 'Bool'
@@ -4472,6 +4540,7 @@ const ONE_OR_MORE = [
   'empty',
   'encodeURLComponent',
   'endsWith',
+  'current_setting',
   'errorCodeToName',
   'extract',
   'extractAll',
@@ -4504,6 +4573,8 @@ const ONE_OR_MORE = [
   'notEmpty',
   'notILike',
   'notLike',
+  'notMatch',
+  'notMatchCaseInsensitive',
   'positionCaseInsensitive',
   'position',
   'pow',
@@ -4513,6 +4584,7 @@ const ONE_OR_MORE = [
   'replaceRegexpOne',
   'reverse',
   'right',
+  'parseISO8601Duration',
   'splitByChar',
   'splitByString',
   'sqrt',

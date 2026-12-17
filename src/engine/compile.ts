@@ -201,7 +201,12 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
   }
   const t = bare(to)
   const f = bare(from)
+  // A Nullable target turns a failed parse into NULL instead of an error.
+  const cannot = (x: unknown): unknown => (hasNullable(to) ? null : cannotParse(String(x), to))
   if (isStringType(t)) {
+    // Bool has no FixedString conversion before 25 (String takes 'true'/'false').
+    if (typeof v === 'boolean' && t.base === 'FixedString' && Number.parseInt(env.version, 10) < 25)
+      throw new CHError(49, `Conversion from Bool to ${typeToString(t)} is not supported`)
     if (typeof v === 'string') {
       // Merging branches (if/case) reinterprets a FixedString as String, keeping its zero padding; an explicit CAST trims.
       if (t.base === 'String' && f.base === 'FixedString') {
@@ -210,7 +215,9 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
       }
       return v
     }
-    return valueText(v, from, env.tz)
+    const s = valueText(v, from, env.tz)
+    // A FixedString target is zero-padded to its width.
+    return t.base === 'FixedString' ? s.padEnd(Number((t.args[0] as { lit: string }).lit), '\0') : s
   }
   if (t.base === 'Array') {
     const el = inner(t)
@@ -237,21 +244,27 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
   }
   if (t.base === 'Bool') return typeof v === 'string' ? v === 'true' || v === '1' : truthy(v)
   if (isDate(t)) {
-    if (typeof v === 'string') return parseDate(v) ?? cannotParse(v, to)
+    // A bare number is not a date text: CAST rejects it rather than reading it as a day count.
+    if (typeof v === 'string') return /^\d+$/.test(v.trim()) ? cannot(v) : (parseDate(v) ?? cannot(v))
     if (isDateTime(f) || isDateTime64(f)) return Math.floor(toNumber(v) / DAY)
     // A plain number is already a day count in a CAST.
     return toNumber(v)
   }
   if (isDateTime(t) || isDateTime64(t)) {
     if (typeof v === 'string') {
-      // A bare integer is not a DateTime64 text from 24 on; a Nullable target turns that into NULL.
       if (bare(to).base === 'DateTime64' && /^\d+$/.test(v.trim()) && Number.parseInt(env.version, 10) >= 24) {
         const r = parseDateTime64Text(v, typeTimezone(to) ?? env.tz, Number.parseInt(env.version, 10), env.now)
         if ('secs' in r) return r.secs
         if (hasNullable(to)) return null
         throw new CHError(r.code, `Cannot parse string '${v}' as DateTime64`)
       }
-      return parseDateTime(v, typeTimezone(t) ?? env.tz) ?? cannotParse(v, to)
+      // A bare integer is not a DateTime text: 26 reads a four-digit one as a year, earlier versions reject it.
+      if (bare(to).base !== 'DateTime64' && /^\d+$/.test(v.trim())) {
+        if (Number.parseInt(env.version, 10) >= 26 && v.trim().length === 4)
+          return parseDateTime(`${v.trim()}-01-01 00:00:00`, typeTimezone(t) ?? env.tz) ?? cannot(v)
+        return cannot(v)
+      }
+      return parseDateTime(v, typeTimezone(t) ?? env.tz) ?? cannot(v)
     }
     if (isDate(f)) return toNumber(v) * DAY
     return isDateTime(t) ? Math.floor(toNumber(v)) : toNumber(v)
@@ -260,12 +273,17 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     // A decimal target truncates the extra digits (text and Decimal alike).
     const scale = decimalScale(t)
     const n = typeof v === 'string' ? Number(v.trim()) : toNumber(v)
-    if (typeof v === 'string' && (v.trim() === '' || Number.isNaN(n))) return cannotParse(v, to)
+    if (typeof v === 'string' && (v.trim() === '' || Number.isNaN(n))) return cannot(v)
     if (!Number.isFinite(n)) throw new CHError(407, 'Decimal value is out of range')
     const f = 10 ** scale
     // The integer part must fit the digits the precision leaves: a larger value is an error, not a wrap.
     if (Math.abs(n) >= 10 ** (Number((bare(to).args[0] as { lit: string }).lit) - scale)) throw new CHError(69, 'Decimal value is out of range')
     return Math.trunc(n * f) / f
+  }
+  if (isInt(t) && f.base === 'UUID') {
+    // Only UInt128 converts from UUID, from 24.8 on.
+    if (Number.parseInt(env.version, 10) < 24 || t.base !== 'UInt128') throw new CHError(48, 'Conversion from UUID is not supported')
+    return narrow(BigInt.asUintN(128, BigInt(`0x${String(v).replace(/-/g, '')}`)))
   }
   if (isInt(t) || isFloat(t)) {
     if (typeof v === 'string') {
@@ -277,9 +295,16 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
       if (s === '' || Number.isNaN(n)) {
         // The number readers report a broken leading sign as CANNOT_PARSE_NUMBER, other junk as text.
         if (/^[+-]/.test(s) && !/^[+-]?[0-9]/.test(s)) throw new CHError(72, `Cannot parse number '${v}'`)
-        return cannotParse(v, to)
+        return cannot(v)
       }
-      return isInt(t) ? Math.trunc(n) : n
+      if (isInt(t)) {
+        const bits = INT_BITS[t.base] ?? 64
+        const b = BigInt(Math.trunc(n))
+        if (b < (isUnsigned(t) ? 0n : -(2n ** BigInt(bits - 1))) || b > (isUnsigned(t) ? 2n ** BigInt(bits) - 1n : 2n ** BigInt(bits - 1) - 1n))
+          return cannot(v)
+        return Math.trunc(n)
+      }
+      return n
     }
     // A wide integer stays exact, wrapped to the target width like the server's cast.
     if (isInt(t)) {
@@ -1057,7 +1082,12 @@ function serverAggregate(sc: Scope, name: string): ResolvedAgg | null {
   const agg = resolveAggregate(name)
   const v = sc.s.env.version
   // sumMap, minMap and maxMap come from the -Map combinator, which system.functions does not list.
-  const has = (n: string): boolean => serverHasFunction(v, n) || serverHasFunction(v, n.toLowerCase()) || (/.Map$/.test(n) && has(n.slice(0, -3)))
+  // nothingNull is the aggregate behind nothing(), which 23.3 does list: there the call is 63, not 46.
+  const has = (n: string): boolean =>
+    serverHasFunction(v, n) ||
+    serverHasFunction(v, n.toLowerCase()) ||
+    (/.Map$/.test(n) && has(n.slice(0, -3))) ||
+    (n === 'nothingNull' && serverHasFunction(v, 'nothing'))
   return agg && has(agg.base) ? agg : null
 }
 
@@ -1232,7 +1262,8 @@ function compileNode(e: Expr, sc: Scope): Compiled {
         let value = row === undefined ? null : cols.length === 1 ? row[0] : row
         if (row === undefined && type === t) {
           // An empty result of a type that cannot be Nullable (Tuple, Array): an error before 26.x, the default after.
-          if (!meetsMinVersion(sc.s.version, 26))
+          // A NULL-only type is already Nullable, so it answers NULL in every version.
+          if (!meetsMinVersion(sc.s.version, 26) && bare(t).base !== 'Nothing')
             throw new CHError(125, `Scalar subquery returned empty result of type ${typeToString(t)} which cannot be Nullable`)
           value = defaultValue(t)
         }

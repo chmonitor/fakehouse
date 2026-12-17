@@ -26,7 +26,7 @@ import {
 } from '../../types'
 import { aggregateType, resolveAggregate, runAggregate } from '../aggregates'
 import type { Arg, Env, ScalarDef } from '../functions'
-import { validText, valueText } from '../text'
+import { bytesString, stringBytes, validText, valueText } from '../text'
 import { compareValues, roundDecimal, scaleRound, toNumber, valueKey } from '../values'
 import { AS, enc, F64, narrow, S, U32, U64 } from './util'
 
@@ -783,7 +783,8 @@ function sfn(
 const bytes = (s: string) => enc.encode(s)
 /** The raw bytes of a String value: our strings keep one byte per code unit. */
 const rawBytes = (s: string) => Array.from(s, (c) => c.charCodeAt(0) & 0xff)
-const fromBytes = (b: ArrayLike<number>) => dec.decode(Uint8Array.from(b))
+/** Decoded bytes are a String like any other: invalid UTF-8 stays raw, not U+FFFD. */
+const fromBytes = (b: ArrayLike<number>) => bytesString(Uint8Array.from(b))
 
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 /** Digits of the big-endian byte string in base `b`; null on a character outside the alphabet. */
@@ -800,7 +801,7 @@ function toBytes(s: string, alphabet: string): number[] | null {
   return [...Array.from({ length: s.length - s.replace(/^1+/, '').length }, () => 0), ...out]
 }
 function base58(s: string): string {
-  const b = bytes(s)
+  const b = stringBytes(s)
   let n = 0n
   for (const x of b) n = n * 256n + BigInt(x)
   let out = ''
@@ -838,19 +839,25 @@ function codec(name: string, encode: (s: string) => string, decode: (s: string, 
 // Since 24 the standard alphabet needs its padding; the URL one never does.
 const b64 = (url: boolean) => (s: string, env: Env) => {
   if (!url && s.length % 4 && major(env) >= 24) return null
-  // Older servers drop a dangling sixth bit.
-  if (!url && s.length % 4 === 1 && !s.endsWith('=')) s = s.slice(0, -1)
+  // Before 24 a dangling character still contributes its top two bits as one more byte.
+  let tail: number[] = []
+  if (!url && s.length % 4 === 1 && !s.endsWith('=')) {
+    const i = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'.indexOf(s.slice(-1))
+    if (i < 0) return null
+    s = s.slice(0, -1)
+    tail = [(i << 2) & 0xff]
+  }
   try {
-    return fromBytes(Array.from(atob(url ? s.replace(/-/g, '+').replace(/_/g, '/') : s), (c) => c.charCodeAt(0)))
+    return fromBytes([...Array.from(atob(url ? s.replace(/-/g, '+').replace(/_/g, '/') : s), (c) => c.charCodeAt(0)), ...tail])
   } catch {
     return null
   }
 }
-codec('base64', (s) => btoa(Array.from(bytes(s), (b) => String.fromCharCode(b)).join('')), b64(false))
+codec('base64', (s) => btoa(Array.from(stringBytes(s), (b) => String.fromCharCode(b)).join('')), b64(false))
 codec(
   'base64URL',
   (s) =>
-    btoa(Array.from(bytes(s), (b) => String.fromCharCode(b)).join(''))
+    btoa(Array.from(stringBytes(s), (b) => String.fromCharCode(b)).join(''))
       .replace(/=+$/, '')
       .replace(/\+/g, '-')
       .replace(/\//g, '_'),
@@ -1545,8 +1552,20 @@ define({
   },
   regexpPosition: sfn('regexpPosition', (s, v) => s.search(rx(str(v[1]))) + 1, U64, [2, 3], [0, 1]),
   matchCaseInsensitive: sfn('matchCaseInsensitive', (s, v) => (rx(str(v[1]), 'ui').test(s) ? 1 : 0), U8, [2, 2], [0, 1]),
+  notMatchCaseInsensitive: sfn('notMatchCaseInsensitive', (s, v) => (rx(str(v[1]), 'ui').test(s) ? 0 : 1), U8, [2, 2], [0, 1]),
   hasAllTokens: sfn('hasAllTokens', (s, v) => tokenSet(s, v, 'every'), U8, [2, 2], [0, 1]),
   hasAnyTokens: sfn('hasAnyTokens', (s, v) => tokenSet(s, v, 'some'), U8, [2, 2], [0, 1]),
+  hasPhrase: sfn(
+    'hasPhrase',
+    (s, v) => {
+      const hay = s.split(TOKEN_SEP)
+      const needle = str(v[1]).split(TOKEN_SEP).filter(Boolean)
+      return needle.length && hay.some((_, i) => needle.every((t, j) => hay[i + j] === t)) ? 1 : 0
+    },
+    U8,
+    [2, 2],
+    [0, 1]
+  ),
   sqidEncode: {
     args: [1, Number.POSITIVE_INFINITY],
     ret: (a) => {

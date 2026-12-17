@@ -23,7 +23,7 @@ import {
   typeToString,
 } from '../types'
 import { meetsMinVersion } from '../versions'
-import { runAggregate } from './aggregates'
+import { resolveAggregate, runAggregate } from './aggregates'
 import {
   type Col,
   type Compiled,
@@ -39,6 +39,7 @@ import {
   type TaggedRow,
   type WindowSlot,
 } from './compile'
+import { lookupFunction } from './functions'
 import { exprName, exprNameInlined } from './naming'
 import { compareValues, DAY, rowKey, toNumber, truthy } from './values'
 
@@ -59,7 +60,9 @@ export function executeQuery(q: Query, s: Session, ctes = new Map<string, Query>
   const first = parts[0] as Relation
   for (const p of parts) {
     if (p.cols.length !== first.cols.length) {
-      throw new CHError(49, `Different number of columns in UNION elements: ${first.cols.length} and ${p.cols.length}`)
+      // UNION ALL reports its own structure mismatch code.
+      const code = q.modes.every((m) => m === 'ALL') ? 258 : 49
+      throw new CHError(code, `Different number of columns in UNION elements: ${first.cols.length} and ${p.cols.length}`)
     }
   }
   const cols = first.cols.map((c, i) => ({
@@ -158,6 +161,48 @@ function findArrayJoins(e: Expr | undefined, out: Expr[], aliases: Map<string, E
       findArrayJoins(b, out, aliases, seen, canonical)
     })
     findArrayJoins(e.else, out, aliases, seen, canonical)
+  }
+}
+
+/**
+ * Split the arrayJoin() calls of a SELECT list: ones inside an aggregate run per input row,
+ * the others run once per result row, after GROUP BY.
+ */
+function splitSelectArrayJoins(
+  e: Expr | undefined,
+  pre: Expr[],
+  post: Expr[],
+  aliases: Map<string, Expr>,
+  seen = new Set<string>(),
+  canonical?: Map<string, Expr>
+): void {
+  if (!e) return
+  if (e.k === 'fn') {
+    const agg =
+      !e.over && !lookupFunction(e.name) && !/^(if|multiIf|and|or|in|notIn|globalIn|globalNotIn|arrayJoin|exists)$/i.test(e.name) && resolveAggregate(e.name)
+    if (agg) {
+      findArrayJoins(e, pre, aliases, new Set(), canonical)
+      return
+    }
+    // A nested arrayJoin inside another one's argument is part of its expansion.
+    if (e.name.toLowerCase() === 'arrayjoin') {
+      if (!post.includes(e)) post.push(e)
+      return
+    }
+    for (const a of e.args) splitSelectArrayJoins(a, pre, post, aliases, seen, canonical)
+  } else if (e.k === 'id' && e.parts.length === 1 && aliases.has(e.parts[0] as string) && !seen.has(e.parts[0] as string)) {
+    seen.add(e.parts[0] as string)
+    splitSelectArrayJoins(canonical?.get(e.parts[0] as string) ?? aliases.get(e.parts[0] as string), pre, post, aliases, seen, canonical)
+  } else if (e.k === 'array' || e.k === 'tuple') {
+    for (const a of e.items) splitSelectArrayJoins(a, pre, post, aliases, seen, canonical)
+  } else if (e.k === 'cast') splitSelectArrayJoins(e.e, pre, post, aliases, seen, canonical)
+  else if (e.k === 'case') {
+    splitSelectArrayJoins(e.base, pre, post, aliases, seen, canonical)
+    e.whens.forEach(([a, b]) => {
+      splitSelectArrayJoins(a, pre, post, aliases, seen, canonical)
+      splitSelectArrayJoins(b, pre, post, aliases, seen, canonical)
+    })
+    splitSelectArrayJoins(e.else, pre, post, aliases, seen, canonical)
   }
 }
 
@@ -929,10 +974,19 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
 
   // arrayJoin() in SELECT / WHERE / GROUP BY multiplies rows before anything else.
   const ajNodes: Expr[] = []
+  const postNodes: Expr[] = []
   const canonical = new Map<string, Expr>()
   for (const c of sel.columns) if (c.alias) canonical.set(c.alias, c)
-  for (const e of [...sel.columns, sel.where, sel.prewhere, ...(Array.isArray(sel.groupBy) ? sel.groupBy : [])])
-    findArrayJoins(e, ajNodes, aliases, new Set(), canonical)
+  // A grouped query evaluates SELECT-list arrayJoins that are not under an aggregate once per
+  // result group; everything else multiplies rows before grouping.
+  const willGroup =
+    (sel.groupBy !== undefined && sel.groupBy !== null) ||
+    [...sel.columns, sel.having, ...(sel.orderBy ?? []).map((o) => o.e)].some((e) => e && hasAggregate(e, { aliases }))
+  for (const e of [sel.where, sel.prewhere, ...(Array.isArray(sel.groupBy) ? sel.groupBy : [])]) findArrayJoins(e, ajNodes, aliases, new Set(), canonical)
+  for (const e of sel.columns) {
+    if (willGroup) splitSelectArrayJoins(e, ajNodes, postNodes, aliases, new Set(), canonical)
+    else findArrayJoins(e, ajNodes, aliases, new Set(), canonical)
+  }
   const ajMap = new Map<Expr, number>()
   for (const node of ajNodes) {
     const sc = scopeFor(s, [...rel.cols, ...starCols], aliases, ctes, sel)
@@ -1050,6 +1104,47 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
       for (const g of groups.values()) ctxs.push({ row: g[0] ?? emptyRow, group: g, masked })
     }
   } else ctxs = rows.map((r) => ({ row: r }))
+
+  // arrayJoin() outside aggregates expands each result group, after GROUP BY.
+  for (const node of postNodes) {
+    const ajArgs = (node as Expr & { k: 'fn' }).args
+    if (ajArgs.length !== 1)
+      throw new CHError(s.version.major < 24 ? 53 : 42, `Number of arguments for function arrayJoin doesn't match: passed ${ajArgs.length}, should be 1`)
+    const arg = compile(ajArgs[0] as Expr, final)
+    const t = bare(arg.type)
+    const mapJoin = t.base === 'Map'
+    const elType = isArray(t)
+      ? inner(t)
+      : mapJoin
+        ? {
+            base: 'Tuple',
+            args: [
+              { field: 'keys', type: inner(t, 0) },
+              { field: 'values', type: inner(t, 1) },
+            ],
+          }
+        : arg.type
+    const idx = final.cols.length
+    const next: Ctx[] = []
+    for (const c of ctxs) {
+      const joined = arg.ev(c)
+      const vs = mapJoin ? [...((joined as Map<unknown, unknown>) ?? new Map())] : ((joined as unknown[]) ?? [])
+      for (const v of vs) {
+        const row: TaggedRow = [...c.row, v]
+        const env = (c.row as TaggedRow)[ROW_ENV]
+        if (env) row[ROW_ENV] = env
+        next.push({ ...c, row })
+      }
+    }
+    ctxs = next
+    final.cols = [...final.cols, { name: `__arrayJoin${idx}`, type: elType, quals: [] }]
+    final.arrayJoins.set(node, idx)
+    for (const [name, expr] of canonical)
+      if (expr === node) {
+        const copy = aliases.get(name)
+        if (copy) final.arrayJoins.set(copy, idx)
+      }
+  }
 
   // Compile everything (this registers window slots).
   const outputName = (e: Expr): string => {

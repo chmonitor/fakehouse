@@ -62,6 +62,8 @@ export interface AggDef {
   nullAware?: boolean
   /** Result is never Nullable even with Nullable arguments. */
   notNullable?: boolean
+  /** A NULL-only argument is an error, not a NULL result. */
+  rejectsNothing?: boolean
 }
 
 const U64 = T('UInt64')
@@ -287,7 +289,8 @@ function checkArgs(name: string, sig: string, args: CHType[], params: unknown[],
     const j = args.findIndex((t, j) => j < max && !isNothing(t) && !KINDS[ks[Math.min(j, ks.length - 1)] as string]?.(bare(t), bare(args[0] as CHType)))
     if (j >= 0) throw new CHError(43, `Illegal type ${typeToString(args[j] as CHType)} of argument #${j + 1} for aggregate function ${name}`)
   }
-  if (early) kinds()
+  // 23.3 checks the argument count before the kinds; later versions check the kinds first.
+  if (early && !(major && major < 24)) kinds()
   // A window-only function called outside OVER is a bad-argument error before 26,
   // where rank/denseRank instead report the argument count.
   if (win && major && (major < 24 || (major < 26 && /^(rank|denseRank)$/.test(name))))
@@ -422,9 +425,14 @@ export const AGGREGATES: Record<string, AggDef> = {
   argMax: {
     a: 'xx',
     ret: (args) => args[0] as CHType,
-    run: (rows, _p, args) => {
+    run: (rows, _p, args, env) => {
+      // 24.x and 25.x keep the last maximum on a tie; 23.3 and 26.x keep the first.
+      const major = Number.parseInt(env.version, 10)
       let best: unknown[] | undefined
-      for (const r of rows) if (!best || compareValues(r[1], best[1]) > 0) best = r
+      for (const r of rows) {
+        const c = best ? compareValues(r[1], best[1]) : 1
+        if (c > 0 || (c === 0 && major >= 24 && major < 26)) best = r
+      }
       return best ? best[0] : defaultOf(args[0] as CHType)
     },
   },
@@ -763,7 +771,13 @@ export const AGGREGATES: Record<string, AggDef> = {
   nothingUInt64: { a: '?x*', ret: () => U64, run: () => 0, notNullable: true },
   categoricalInformationValue: {
     a: 'uuu*',
-    ret: () => T('Array(Float64)'),
+    rejectsNothing: true,
+    ret: (a) => {
+      // A NULL-only column has no usable type; NULL among typed values is fine.
+      for (const t of a)
+        if (bare(t).base === 'Nothing') throw new CHError(43, 'Illegal type Nothing of argument for aggregate function categoricalInformationValue')
+      return T('Array(Float64)')
+    },
     notNullable: true,
     run: (rows, _p, args) => {
       // Per category, rows with the category set split by the target (the last argument).
@@ -913,17 +927,6 @@ function pairTable(rows: unknown[][]) {
   }
   return { cells, xs, ys, n: rows.length }
 }
-function chiSquare(t: ReturnType<typeof pairTable>): number {
-  let c = 0
-  for (const [x, m] of t.cells)
-    for (const [y, o] of m) {
-      const e = ((t.xs.get(x) as number) * (t.ys.get(y) as number)) / t.n
-      c += (o - e) ** 2 / e
-    }
-  // An empty cell contributes its expected count, (0 - e)^2 / e.
-  for (const [x, rx] of t.xs) for (const [y, cy] of t.ys) if (!t.cells.get(x)?.has(y)) c += (rx * cy) / t.n
-  return c
-}
 const entropy = (m: Map<string, number>, n: number): number => {
   let h = 0
   for (const c of m.values()) {
@@ -969,11 +972,12 @@ AGGREGATES.contingency = statAgg((t, env) => {
   return newStats(env) ? Math.sqrt(c / (c + t.n)) : Math.sqrt(c / (c + t.n * t.n))
 })
 AGGREGATES.cramersV = statAgg((t, env) => Math.sqrt(chiSquareVersioned(t, newStats(env)) / (t.n * Math.min(t.xs.size - 1, t.ys.size - 1))))
-AGGREGATES.cramersVBiasCorrected = statAgg((t) => {
+AGGREGATES.cramersVBiasCorrected = statAgg((t, env) => {
   const n = t.n
   const r = t.xs.size
   const k = t.ys.size
-  const phi2 = chiSquare(t) / n
+  // The same chi-squared as cramersV: empty cells count from 26.1 on.
+  const phi2 = chiSquareVersioned(t, newStats(env)) / n
   const phi2corr = Math.max(0, phi2 - ((k - 1) * (r - 1)) / (n - 1))
   const rcorr = r - (r - 1) ** 2 / (n - 1)
   const kcorr = k - (k - 1) ** 2 / (n - 1)
@@ -1697,8 +1701,10 @@ function central([n, s1, s2, s3, s4]: N5, k: number): number {
 function welford(f: (s: [number, number, number, number]) => number, arity = 1): AggDef {
   return {
     a: arity === 2 ? 'xx' : 'x',
-    ret: (args) => {
-      if (args.some((t) => !isNumber(t) && !isNothing(t))) throw new CHError(48, `Statistics are not implemented for ${typeToString(args[0] as CHType)}`)
+    ret: (args, _p, env) => {
+      // 23.3 reports a non-numeric argument as an illegal type; later versions as unimplemented.
+      if (args.some((t) => !isNumber(t) && !isNothing(t)))
+        throw new CHError(env && Number.parseInt(env.version, 10) < 24 ? 43 : 48, `Statistics are not implemented for ${typeToString(args[0] as CHType)}`)
       return F64
     },
     run: (rows) => {
@@ -1833,7 +1839,7 @@ export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[],
   switch (outer) {
     case undefined: {
       // An argument that is only NULL makes every aggregate but count and uniq NULL.
-      if (!/^(count|uniq)/.test(r.base) && args.some((t) => hasNullable(t) && isNothing(t))) return T('Nullable(Nothing)')
+      if (!r.def.rejectsNothing && !/^(count|uniq)/.test(r.base) && args.some((t) => hasNullable(t) && isNothing(t))) return T('Nullable(Nothing)')
       checkArgs(r.base, r.def.a ?? 'x', args.map(stripLC), params, env?.version)
       const ret = r.def.ret(
         args.map((t) => (r.def.nullAware ? t : stripNullable(t))),
