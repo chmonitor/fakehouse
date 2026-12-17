@@ -61,6 +61,7 @@ import {
   DAY,
   parseDate,
   parseDateTime,
+  parseDateTime64Text,
   rowKey,
   toNumber,
   truthy,
@@ -230,7 +231,16 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     return toNumber(v)
   }
   if (isDateTime(t) || isDateTime64(t)) {
-    if (typeof v === 'string') return parseDateTime(v, typeTimezone(t) ?? env.tz) ?? cannotParse(v, to)
+    if (typeof v === 'string') {
+      // A bare integer is not a DateTime64 text from 24 on; a Nullable target turns that into NULL.
+      if (bare(to).base === 'DateTime64' && /^\d+$/.test(v.trim()) && Number.parseInt(env.version, 10) >= 24) {
+        const r = parseDateTime64Text(v, typeTimezone(to) ?? env.tz, Number.parseInt(env.version, 10), env.now)
+        if ('secs' in r) return r.secs
+        if (hasNullable(to)) return null
+        throw new CHError(r.code, `Cannot parse string '${v}' as DateTime64`)
+      }
+      return parseDateTime(v, typeTimezone(t) ?? env.tz) ?? cannotParse(v, to)
+    }
     if (isDate(f)) return toNumber(v) * DAY
     return isDateTime(t) ? Math.floor(toNumber(v)) : toNumber(v)
   }
@@ -566,7 +576,7 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
   const nullableArg = args.some((a) => hasNullable(a.type))
   const lcAll = args.some((a) => isLowCardinality(a.type)) && args.every((a) => isLowCardinality(a.type) || a.konst)
   const plain: Arg[] = args.map((a) => ({
-    type: skip ? a.type : stripNullable(stripLC(a.type)),
+    type: skip || def.seesNullable ? a.type : stripNullable(stripLC(a.type)),
     konst: Boolean(a.konst),
     value: a.konst ? evalConst(a) : undefined,
   }))

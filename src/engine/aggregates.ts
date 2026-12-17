@@ -919,14 +919,193 @@ for (const s of (
   }
 }
 
-/** histogram has no default bucket count: a call without its parameter is an arity error. */
+/** One weighted point of the histogram: a mean and the mass it stands for. */
+interface HistPoint {
+  mean: number
+  weight: number
+}
+
+const HIST_LIMIT = 250
+const fuse = (a: HistPoint, b: HistPoint): HistPoint => ({
+  mean: a.mean + (b.weight * (b.mean - a.mean)) / (b.weight + a.weight),
+  weight: a.weight + b.weight,
+})
+
+/**
+ * The server's adaptive histogram: Ben-Haim's distance-compression algorithm.
+ * Points accumulate until twice the bin limit, then the closest neighbours fuse
+ * down to the limit. The reported bins interpolate between the surviving means.
+ */
+class HistogramData {
+  private size = 0
+  private lower = Number.POSITIVE_INFINITY
+  private upper = Number.NEGATIVE_INFINITY
+  private sortedPrefix = 0
+  private lastInserted = Number.NEGATIVE_INFINITY
+  private points: HistPoint[] = []
+
+  add(value: number, weight: number, maxBins: number): void {
+    if (!Number.isFinite(value)) throw new CHError(117, "Invalid value (inf or nan) for aggregation by 'histogram' function")
+    this.points[this.size++] = { mean: value, weight }
+    // The common case is an already increasing input: only the tail needs sorting.
+    if (this.sortedPrefix === this.size - 1 && this.lastInserted <= value) this.sortedPrefix++
+    this.lastInserted = value
+    this.lower = Math.min(this.lower, value)
+    this.upper = Math.max(this.upper, value)
+    if (this.size >= maxBins * 2) this.compress(maxBins)
+  }
+
+  private compress(maxBins: number): void {
+    const cmp = (a: HistPoint, b: HistPoint) => a.mean - b.mean
+    if (this.sortedPrefix === 0) {
+      this.points.length = this.size
+      this.points.sort(cmp)
+    } else if (this.sortedPrefix < this.size) {
+      const head = this.points.slice(0, this.sortedPrefix)
+      const tail = this.points.slice(this.sortedPrefix, this.size).sort(cmp)
+      const merged: HistPoint[] = []
+      let i = 0
+      let j = 0
+      while (i < head.length && j < tail.length)
+        merged.push(cmp(head[i] as HistPoint, tail[j] as HistPoint) <= 0 ? (head[i++] as HistPoint) : (tail[j++] as HistPoint))
+      while (i < head.length) merged.push(head[i++] as HistPoint)
+      while (j < tail.length) merged.push(tail[j++] as HistPoint)
+      this.points = merged
+    }
+    this.sortedPrefix = this.size
+    this.lastInserted = this.size ? (this.points[this.size - 1] as HistPoint).mean : Number.NEGATIVE_INFINITY
+    if (this.size <= maxBins) return
+
+    let newSize = this.size
+    const previous: number[] = []
+    const next: number[] = []
+    const active: boolean[] = []
+    for (let i = 0; i <= this.size; i++) {
+      previous[i] = i - 1
+      next[i] = i + 1
+      active[i] = true
+    }
+    active[this.size] = false
+    next[this.size] = 0
+    previous[0] = this.size
+
+    const remove = (i: number) => {
+      previous[next[i] as number] = previous[i] as number
+      next[previous[i] as number] = next[i] as number
+      active[i] = false
+    }
+    const quality = (i: number) => (this.points[next[i] as number] as HistPoint).mean - (this.points[i] as HistPoint).mean
+
+    // std::priority_queue<pair<Mean, UInt32>, ..., greater<>>: smallest distance, then smallest index.
+    const heap: [number, number][] = []
+    const less = (a: [number, number], b: [number, number]) => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1])
+    const push = (item: [number, number]) => {
+      heap.push(item)
+      let i = heap.length - 1
+      while (i > 0) {
+        const p = (i - 1) >> 1
+        if (!less(heap[i] as [number, number], heap[p] as [number, number])) break
+        ;[heap[i], heap[p]] = [heap[p] as [number, number], heap[i] as [number, number]]
+        i = p
+      }
+    }
+    const pop = (): [number, number] => {
+      const top = heap[0] as [number, number]
+      const last = heap.pop()
+      if (heap.length && last) {
+        heap[0] = last
+        let i = 0
+        for (;;) {
+          const l = 2 * i + 1
+          const r = l + 1
+          let small = i
+          if (l < heap.length && less(heap[l] as [number, number], heap[small] as [number, number])) small = l
+          if (r < heap.length && less(heap[r] as [number, number], heap[small] as [number, number])) small = r
+          if (small === i) break
+          ;[heap[i], heap[small]] = [heap[small] as [number, number], heap[i] as [number, number]]
+          i = small
+        }
+      }
+      return top
+    }
+    for (let i = 0; i + 1 < this.size; i++) push([quality(i), i])
+
+    while (newSize > maxBins && heap.length) {
+      const [distance, left] = pop()
+      const right = next[left] as number
+      if (!active[left] || !active[right] || quality(left) > distance) continue
+      this.points[left] = fuse(this.points[left] as HistPoint, this.points[right] as HistPoint)
+      remove(right)
+      if (active[next[left] as number]) push([quality(left), left])
+      if (active[previous[left] as number]) push([quality(previous[left] as number), previous[left] as number])
+      newSize--
+    }
+
+    let left = 0
+    for (let right = 0; right < this.size; right++) {
+      if (active[right]) this.points[left++] = this.points[right] as HistPoint
+    }
+    this.size = newSize
+    this.points.length = newSize
+    this.sortedPrefix = newSize
+    this.lastInserted = newSize ? (this.points[newSize - 1] as HistPoint).mean : Number.NEGATIVE_INFINITY
+  }
+
+  /** Fuse points whose text output would differ only in the last digit. */
+  private unique(): void {
+    if (!this.size) return
+    let left = 0
+    for (let right = 1; right < this.size; right++) {
+      const minDiff = 10 * ((this.points[left] as HistPoint).mean + (this.points[right] as HistPoint).mean) * Number.EPSILON
+      if ((this.points[left] as HistPoint).mean + Math.abs(minDiff) >= (this.points[right] as HistPoint).mean) {
+        this.points[left] = fuse(this.points[left] as HistPoint, this.points[right] as HistPoint)
+      } else {
+        left++
+        this.points[left] = this.points[right] as HistPoint
+      }
+    }
+    this.size = left + 1
+  }
+
+  result(maxBins: number): [number, number, number][] {
+    this.compress(maxBins)
+    this.unique()
+    const out: [number, number, number][] = []
+    for (let i = 0; i < this.size; i++) {
+      const point = this.points[i] as HistPoint
+      const prev = this.points[i - 1]
+      const next = this.points[i + 1]
+      const lower = i === 0 ? this.lower : (point.mean + (prev as HistPoint).mean) / 2
+      const upper = i + 1 === this.size ? this.upper : (point.mean + (next as HistPoint).mean) / 2
+      const lowerWeight = i === 0 ? point.weight : ((prev as HistPoint).weight + point.weight * 3) / 4
+      const upperWeight = i + 1 === this.size ? point.weight : ((next as HistPoint).weight + point.weight * 3) / 4
+      out.push([lower, upper, (lowerWeight + upperWeight) / 2])
+    }
+    return out
+  }
+}
+
+const histogramBins = (params: unknown[]): number => {
+  if (params.length !== 1) throw new CHError(42, "Number of arguments for aggregate function histogram doesn't match: the bucket count is required")
+  const n = toNumber(params[0])
+  if (!Number.isInteger(n)) throw new CHError(36, 'Bin count should be an integer')
+  if (n === 0) throw new CHError(36, 'Bin count should be positive')
+  if (n > HIST_LIMIT) throw new CHError(69, `Unsupported bins count. Should not be greater than ${HIST_LIMIT}`)
+  return n
+}
+
 AGGREGATES.histogram = {
   a: 'x',
   ret: (_args, params) => {
-    if (params.length !== 1) throw new CHError(42, "Number of arguments for aggregate function histogram doesn't match: the bucket count is required")
-    throw new CHError(48, 'fakehouse does not implement aggregate function histogram')
+    histogramBins(params)
+    return T('Array(Tuple(Float64, Float64, Float64))')
   },
-  run: () => null,
+  run: (rows, params) => {
+    const maxBins = histogramBins(params)
+    const data = new HistogramData()
+    for (const row of rows) data.add(toNumber(row[0]), 1, maxBins)
+    return data.result(maxBins)
+  },
 }
 
 /** topK and topKWeighted: the most frequent values (by count or summed weight), ties in first-seen order. */

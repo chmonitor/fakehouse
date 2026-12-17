@@ -115,6 +115,8 @@ export function parseDateTime(text: string, tz = 'UTC'): number | null {
     if (/^\d+$/.test(text.trim())) return Number(text)
     return null
   }
+  // The server's zero date is the epoch, not a date in year zero.
+  if (+(m[1] as string) === 0 && +(m[2] as string) === 0 && +(m[3] as string) === 0) return 0
   const utc = Date.UTC(+(m[1] as string), +(m[2] as string) - 1, +(m[3] as string), +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0)) / 1000
   const frac = m[7] ? Number(m[7]) : 0
   if (m[8]) return utc + frac
@@ -131,9 +133,35 @@ export function parseDate(text: string): number | null {
  * accepts a signed fraction: 26.x reads it as a timezone offset (`.+111` is
  * +01:11), older versions reject it. The caller turns the code into an error.
  */
-export function parseDateTime64Text(text: string, tz: string, modern: boolean): { secs: number } | { code: 6 | 41 } {
+export function parseDateTime64Text(text: string, tz: string, major: number, now: number): { secs: number } | { code: 6 | 41 } {
+  const modern = major >= 26
   const m = /^\s*(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2}):(\d{2})\.(.*)$/s.exec(text)
   if (!m) {
+    const s = text.trim()
+    if (major >= 24 && /^[+-]?\d+(?:\.\d+)?$/.test(s)) {
+      if (modern) {
+        if (/^[+-]/.test(s)) return { code: 41 }
+        const dm = /^(\d{1,2})\.(\d{1,2})$/.exec(s)
+        if (dm) {
+          const [d, mo] = [Number(dm[1]), Number(dm[2])]
+          if (mo < 1 || mo > 12 || d < 1 || d > 31) return { code: 41 }
+          const y = new Date(now * 1000).getUTCFullYear()
+          const local = Date.UTC(y, mo - 1, d) / 1000
+          return { secs: local - tzOffset(local, tz) }
+        }
+        const year = /^(\d{1,4})$/.exec(s)
+        if (year) {
+          const y = Number(year[1])
+          if (y === 0) return { code: 41 }
+          const local = Date.UTC(y, 0, 1) / 1000
+          return { secs: local - tzOffset(local, tz) }
+        }
+        return { code: 41 }
+      }
+      // 24.x and 25.x still read a signed or fractional number as epoch seconds.
+      if (/[.+-]/.test(s)) return { secs: Number(s) }
+      return { code: 41 }
+    }
     const secs = parseDateTime(text, tz)
     return secs === null ? { code: 6 } : { secs }
   }

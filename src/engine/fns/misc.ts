@@ -591,6 +591,18 @@ const bestEffort64 = (us: boolean, orElse: string): ScalarDef => {
       const text = v[0] as string
       const p = dt64Precision(r)
       const tz = (a[2]?.value as string) ?? env.tz
+      const fail = () => {
+        if (orElse) return orElse === 'OrNull' ? null : 0
+        throw new CHError(6, `Cannot parse DateTime: ${text}`)
+      }
+      // The fraction is cut, not rounded, to the requested scale.
+      const fraction = (frac: string) => Number(frac.slice(0, p).padEnd(p, '0')) / 10 ** p
+      // A Unix time with a fractional part: 23.x/24.x reject it, later versions cut it to the scale.
+      const dotted = /^(\d{9,10})\.(\d+)$/.exec(text)
+      if (dotted) {
+        if (Number.parseInt(env.version, 10) < 25 || (dotted[2] as string).length > 19) return fail()
+        return Number(dotted[1]) + fraction(dotted[2] as string)
+      }
       // A long all-digit value is a Unix time with a fraction.
       const unix = /^(\d{10})(\d+)$/.exec(text)
       const secs = unix
@@ -601,8 +613,9 @@ const bestEffort64 = (us: boolean, orElse: string): ScalarDef => {
         throw new CHError(41, `Cannot read DateTime: unexpected '${text}'`)
       }
       const frac = unix?.[2] ?? /:\d\d[.,](\d+)/.exec(text)?.[1] ?? ''
-      if (frac.length > 18) throw new CHError(6, `Cannot parse DateTime: ${text}`)
-      return secs + Math.floor(Number(`0.${frac}`) * 10 ** p) / 10 ** p
+      // The fraction is read as a 64-bit integer, so at most 19 digits fit.
+      if (frac.length > 19) return fail()
+      return secs + fraction(frac)
     },
   }
 }
@@ -616,7 +629,7 @@ const LMS = [
 ]
 const LAB = [
   [0.2104542553, 0.793617785, -0.0040720468],
-  [1.9779984951, -2.428592205, 0.4505937099],
+  [1.9779984951, -2.428592205, 0.45059370996],
   [0.0259040371, 0.7827717662, -0.808675766],
 ]
 const UNLAB = [
@@ -647,8 +660,11 @@ const colour = (name: string, toLch: boolean): ScalarDef =>
       const g = v[1] === undefined ? 2.2 : toNumber(v[1])
       if (!toLch) {
         const [l, c, h] = x as [number, number, number]
-        const lms = mul(UNLAB, [l, c * Math.cos((h * Math.PI) / 180), c * Math.sin((h * Math.PI) / 180)]).map((e) => e ** 3)
-        return mul(UNLMS, lms).map((e) => 255 * Math.min(Math.max(e, 0), 1) ** (1 / g))
+        const hue = h * 0.01745329251
+        const lms = mul(UNLAB, [l, c * Math.cos(hue), c * Math.sin(hue)]).map((e) => e * e * e)
+        // A zero gamma falls back to a tiny one, so 1 / gamma stays finite.
+        const gamma = g === 0 ? 1e-6 : g
+        return mul(UNLMS, lms).map((e) => Math.min(Math.max(e, 0), 1) ** (1 / gamma) * 255)
       }
       const [L, a, b] = mul(
         LAB,
@@ -659,7 +675,7 @@ const colour = (name: string, toLch: boolean): ScalarDef =>
       ) as [number, number, number]
       const c = Math.hypot(a, b)
       // A grey (or NaN) has no chroma and no hue.
-      return c > 1e-4 ? [L, c, ((Math.atan2(b, a) * 180) / Math.PI + 360) % 360] : [L, 0, 0]
+      return c > 1e-6 ? [L, c, (Math.atan2(b, a) * 57.2957795131 + 360) % 360] : [L, 0, 0]
     },
     1,
     2
@@ -1130,6 +1146,36 @@ NORM_FUNCTIONS.cosineDistance = vecDef(
   false
 )
 
+/** Interleave the low bits of each argument, the first argument in the lowest bit. */
+const interleave = (v: bigint[]): bigint => {
+  const bits = Math.floor(64 / v.length)
+  let r = 0n
+  for (let i = 0; i < v.length; i++) for (let k = 0; k < bits; k++) r |= ((v[i] as bigint) >> BigInt(k)) & 1n ? 1n << BigInt(k * v.length + i) : 0n
+  return r
+}
+
+/**
+ * Interleave with a leading range mask: each following argument spreads over
+ * `ratio` bit planes before the dimensions are interleaved (mortonEncode's
+ * Tuple form). Ratios above one leave fewer effective bits per argument.
+ */
+const interleaveMasked = (ratios: bigint[], v: bigint[]): bigint => {
+  const nd = ratios.length
+  const dimBits = Math.floor(64 / nd)
+  let r = 0n
+  for (let i = 0; i < nd; i++) {
+    const ratio = Number(ratios[i])
+    const value = v[i] as bigint
+    const valueBits = Math.floor(64 / ratio)
+    for (let k = 0; k < valueBits; k++) {
+      if (!((value >> BigInt(k)) & 1n)) continue
+      const plane = k * ratio + ratio - 1
+      if (plane < dimBits) r |= 1n << BigInt(plane * nd + i)
+    }
+  }
+  return r
+}
+
 /** mortonEncode (bits of the arguments interleaved, the first argument lowest) and hilbertEncode (one coordinate as is, two along the Hilbert curve of 2^32 cells per side). */
 const curve = (name: string, since: number, max: number, f: (v: bigint[]) => bigint): ScalarDef => ({
   ret: (a, env) => {
@@ -1311,9 +1357,38 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
     run: (v) => Array((v[1] as unknown[]).length).fill(v[0]),
   },
   ...NORM_FUNCTIONS,
-  mortonEncode: curve('mortonEncode', 0, 8, (v) =>
-    v.reduce((r, x, i) => r | [...Array(64 / v.length).keys()].reduce((s, k) => s | (((x >> BigInt(k)) & 1n) << BigInt(k * v.length + i)), 0n), 0n)
-  ),
+  mortonEncode: {
+    ret: (a, env) => {
+      if (!a.length) throw new CHError(35, "Number of arguments for function mortonEncode doesn't match: passed 0")
+      const first = (a[0] as Arg).type
+      const mask = isTuple(first) ? tupleElements(bare(first)) : null
+      // Before 24 the range mask had to be constant.
+      if (mask && !(a[0] as Arg).konst && env && Number.parseInt(env.version, 10) < 24)
+        throw new CHError(69, 'Range mask of function mortonEncode must be constant')
+      const nd = mask ? mask.length : a.length
+      if (nd > 8) throw new CHError(42, `Number of arguments for function mortonEncode doesn't match: passed ${a.length}`)
+      if (mask && a.length !== nd + 1) throw new CHError(42, `Number of arguments for function mortonEncode doesn't match: passed ${a.length}`)
+      a.forEach((x, i) => {
+        const t = x.type
+        if (mask && i === 0) {
+          if (!mask.every((e) => isInt(e.type) && isUnsigned(e.type))) throw illegal('mortonEncode', i + 1, t)
+          return
+        }
+        if (!isNothing(t) && !(t.base === 'Bool' || (isInt(t) && isUnsigned(t)))) throw illegal('mortonEncode', i + 1, t)
+      })
+      return U64
+    },
+    run: (v) => {
+      if (Array.isArray(v[0]))
+        return narrow(
+          interleaveMasked(
+            (v[0] as unknown[]).map((x) => BigInt(x as number)),
+            v.slice(1).map((x) => BigInt(x as number))
+          )
+        )
+      return narrow(interleave(v.map((x) => BigInt(x as number))))
+    },
+  },
   hilbertEncode: curve('hilbertEncode', 24, 2, (v) => (v.length === 1 ? (v[0] as bigint) : hilbert(v))),
   h3GetResolution: h3Bits('h3GetResolution', h3Res),
   h3GetBaseCell: h3Bits('h3GetBaseCell', (i) => Number((i >> 45n) & 127n)),

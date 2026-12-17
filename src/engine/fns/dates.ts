@@ -498,6 +498,26 @@ function bestEffort(text: string, us: boolean, tz: string): number | null {
   let s = text.trim()
   const unix = /^(\d{9,10})$/.exec(s)
   if (unix) return Number(unix[1])
+  // A compact date with a time and/or a zone: 20220101-010203+0100.
+  const compact = /^(\d{8})([+-].+)$/.exec(s)
+  if (compact) {
+    const stamp = compact[1] as string
+    const day = utcDay(Number(stamp.slice(0, 4)), Number(stamp.slice(4, 6)) - 1, Number(stamp.slice(6, 8)))
+    let rest = compact[2] as string
+    let ch = 0
+    let cm = 0
+    let cs = 0
+    const tm = /^[+-](\d{2})(\d{2})(\d{2})/.exec(rest)
+    if (tm) {
+      ;[ch, cm, cs] = [Number(tm[1]), Number(tm[2]), Number(tm[3])]
+      rest = rest.slice(tm[0].length)
+    }
+    const om = /^([+-])(\d{2})(?::?(\d{2}))?$/.exec(rest)
+    if (rest && !om) return null
+    const coff = om ? (om[1] === '-' ? -1 : 1) * (Number(om[2]) * 3600 + Number(om[3] ?? 0) * 60) : null
+    const local = day * DAY + ch * 3600 + cm * 60 + cs
+    return coff === null ? unlocal(local, tz) : local - coff
+  }
   let h = 0
   let mi = 0
   let sec = 0
@@ -553,8 +573,16 @@ function parseBest(name: string, us: boolean, orNull: boolean, orZero: boolean):
     },
     run: (v, a, _r, env) => {
       const tz = (a[1] && isStringType(a[1].type) ? (a[1].value as string) : undefined) ?? env.tz
-      const r = bestEffort(String(v[0]), us, tz)
-      if (r !== null) return r
+      const text = String(v[0])
+      const r = bestEffort(text, us, tz)
+      if (r !== null) {
+        // The server reads a run of separators as a malformed field and a trailing one as a bad tail.
+        if (!orNull && !orZero) {
+          if (/,\s*,/.test(text)) throw new CHError(41, `Cannot parse DateTime ${text}`)
+          if (/,\s*$/.test(text)) throw new CHError(6, `Cannot parse DateTime ${text}`)
+        }
+        return r
+      }
       if (orNull) return null
       if (orZero) return 0
       throw new CHError(41, `Cannot parse DateTime ${v[0]}`)

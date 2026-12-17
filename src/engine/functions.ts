@@ -104,6 +104,8 @@ export interface ScalarDef {
   stateful?: () => (v: unknown[], a: Arg[], ret: CHType, env: Env) => unknown
   /** 'skip': the function handles NULL arguments itself. */
   nulls?: 'skip'
+  /** ret and run see Nullable wrappers instead of the stripped argument types. */
+  seesNullable?: boolean
   /** Result is LowCardinality when every non-constant argument is. */
   lc?: boolean
   args?: [number, number]
@@ -1910,11 +1912,12 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   toDate: {
+    seesNullable: true,
     ret: fixed(T('Date')),
     run: (v, a, _r, env) => {
       const t = bare((a[0] as Arg).type)
       if (isDate(t)) return v[0]
-      if (typeof v[0] === 'string') return parseDate(v[0]) ?? cannotParseDate(v[0], 'Date')
+      if (typeof v[0] === 'string') return parseDate(v[0]) ?? (hasNullable((a[0] as Arg).type) ? null : cannotParseDate(v[0], 'Date'))
       if (isDateTime(t) || isDateTime64(t)) {
         const tz = argText(a[1]) ?? typeTimezone(t) ?? env.tz
         const s = toNumber(v[0])
@@ -1931,6 +1934,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   toDateTime: {
+    seesNullable: true,
     // toDateTime(x, scale[, tz]) is toDateTime64.
     ret: (a) => {
       if (!a.length) throw new CHError(42, "Number of arguments for function toDateTime doesn't match: passed 0")
@@ -1942,7 +1946,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (a[1] && !isStringType(a[1].type)) return toDT64().run(v, a, r, env)
       const t = bare((a[0] as Arg).type)
       const tz = v[1] ? str(v[1]) : env.tz
-      if (typeof v[0] === 'string') return parseDateTime(v[0], tz) ?? 0
+      if (typeof v[0] === 'string') {
+        // 26.x reads a zero date as the current year rather than the epoch.
+        if (Number.parseInt(env.version, 10) >= 26 && /^\s*0{4}-0{1,2}-0{1,2}(?:[ T]|$)/.test(v[0])) {
+          const jan1 = Date.UTC(new Date(env.now * 1000).getUTCFullYear(), 0, 1) / 1000
+          return jan1 - tzOffset(jan1, tz)
+        }
+        const p = parseDateTime(v[0], tz)
+        return p ?? (hasNullable((a[0] as Arg).type) ? null : 0)
+      }
       if (isDate(t)) return toEpochSeconds(v[0], t, tz)
       // A number is a UInt32: negatives clamp to 0 and wide values to UInt32 max.
       const n = Math.floor(toNumber(v[0]))
@@ -1955,7 +1967,12 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       const precision = Number(v[1] ?? 3)
       if (precision > 9) throw new CHError(69, `DateTime64 precision is too big: ${precision}`)
       if (typeof v[0] !== 'string') return toEpochSeconds(v[0], (a[0] as Arg).type, env.tz)
-      const r = parseDateTime64Text(v[0], v[2] ? str(v[2]) : env.tz, Number.parseInt(env.version, 10) >= 26)
+      const major = Number.parseInt(env.version, 10)
+      const zeroish = v[0].trim() === '' || /^\s*0{4}-0{1,2}-0{1,2}(?:[ T]|$)/.test(v[0])
+      // 26.x stopped accepting the zero date and the empty string here.
+      if (zeroish && major >= 26) throw new CHError(41, `Cannot parse datetime '${v[0]}'`)
+      if (v[0].trim() === '' && major < 26) return 0
+      const r = parseDateTime64Text(v[0], v[2] ? str(v[2]) : env.tz, major, env.now)
       if ('secs' in r) return r.secs
       if (r.code === 6) throw new CHError(6, `Cannot parse string '${v[0]}' as DateTime64`)
       throw new CHError(41, `Cannot parse datetime '${v[0]}'`)
@@ -1963,6 +1980,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   // The optional second argument overrides the time zone of the value.
   toUnixTimestamp: {
+    seesNullable: true,
     // 23.3 does not accept a Date, and a Date has no time of day for a time zone to change.
     ret: (a, env) => {
       if (isDate((a[0] as Arg).type) && env && Number.parseInt(env.version, 10) < 24)
@@ -1972,7 +1990,9 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     // The result is UInt32, so it wraps: negative offsets and values past 2106 come back mod 2^32.
     run: (v, a, _r, env) => {
       const x = v[0]
-      const n = toEpochSeconds(x, (a[0] as Arg).type, isDate((a[0] as Arg).type) ? env.tz : partTz(a, env))
+      const tz = isDate((a[0] as Arg).type) ? env.tz : partTz(a, env)
+      if (typeof x === 'string' && hasNullable((a[0] as Arg).type) && parseDateTime(x, tz) === null) return null
+      const n = toEpochSeconds(x, (a[0] as Arg).type, tz)
       const exact = typeof x === 'bigint' ? x : Number.isFinite(n) ? BigInt(Math.trunc(n)) : 0n
       return Number(BigInt.asUintN(32, exact))
     },
@@ -2413,6 +2433,29 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     ret: (a) => {
       if (!a.length) throw new CHError(42, "Number of arguments for function __scalarSubqueryResult doesn't match: passed 0")
       return (a[0] as Arg).type
+    },
+    run: (v) => v[0],
+  },
+  // Internal helpers: only a query planner can call them correctly, so a direct call reports its own error.
+  __actionName: {
+    // A Nullable argument is rejected, so the function has to see the wrapper.
+    nulls: 'skip',
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function __actionName doesn't match: passed ${a.length}`)
+      const [name, action] = a as [Arg, Arg]
+      if (!name.konst) throw new CHError(44, 'Illegal column of first argument of function __actionName')
+      if (!action.konst || hasNullable(action.type) || bare(action.type).base !== 'String')
+        throw new CHError(36, 'Second argument of function __actionName must be a constant String')
+      return S
+    },
+    run: (v) => v[0],
+  },
+  __getScalar: {
+    ret: (a) => {
+      if (a.length !== 1) throw new CHError(42, `Number of arguments for function __getScalar doesn't match: passed ${a.length}`)
+      const arg = a[0] as Arg
+      if (!arg.konst || bare(arg.type).base !== 'String') throw new CHError(43, 'Illegal type of argument of function __getScalar')
+      throw new CHError(36, 'Function __getScalar can only be used inside a scalar subquery')
     },
     run: (v) => v[0],
   },

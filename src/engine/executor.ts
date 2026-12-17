@@ -15,6 +15,7 @@ import {
   isMap,
   isTimeLike,
   isTuple,
+  isUnsigned,
   parseType,
   supertype,
   T,
@@ -1126,6 +1127,10 @@ function withFill(rows: unknown[][], keys: unknown[][], orderSpec: { o: OrderIte
   void monthStep
   const dir = desc ? -1 : 1
   step = Math.abs(step) * dir
+  // An unsigned column cannot hold a negative bound or step.
+  if (isInt(bare(type)) && isUnsigned(bare(type))) {
+    for (const c of [fromC, toC, stepC]) if (c && toNumber(c.ev({ row: [] })) < 0) throw new CHError(69, 'Value is out of range')
+  }
   // Fill inside groups of the preceding sort keys.
   const prefix = (i: number) => rowKey((keys[i] as unknown[]).slice(0, fillIdx))
   const out: unknown[][] = []
@@ -1155,9 +1160,10 @@ function withFill(rows: unknown[][], keys: unknown[][], orderSpec: { o: OrderIte
     const end = toC ? toKeyNum(toC.ev({ row: [] }), toC.type) : null
     if (Number.isNaN(cur)) continue
     const before = (a: number, b: number) => (dir > 0 ? a < b : a > b)
+    const inRange = (x: number) => end === null || before(x, end)
     for (const r of g) {
       const v = toNumber(r[col])
-      while (before(cur, v)) {
+      while (before(cur, v) && inRange(cur)) {
         out.push(blank(cur))
         cur += step
       }
