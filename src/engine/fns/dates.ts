@@ -190,7 +190,9 @@ const makeDate = (name: string, wideDate: boolean): ScalarDef => ({
   run: (v, _a, _r, env) => {
     if (v.length === 2 && wideDate && major(env) < 24) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 2`)
     const [y, m, d] = v.map((x) => Math.trunc(toNumber(x))) as [number, number, number]
-    const days = v.length === 3 ? dayOf(y, m, d) : m >= 1 && m <= 366 && dayOf(y, 1, 1) !== null ? utcDay(y, 0, m) : null
+    // The day-of-year form rejects a day past the year's length (the server answers the epoch).
+    const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0
+    const days = v.length === 3 ? dayOf(y, m, d) : m >= 1 && m <= (leap ? 366 : 365) && dayOf(y, 1, 1) !== null ? utcDay(y, 0, m) : null
     // Date32 covers 1900-01-01 to 2299-12-31 (all of Int32 from 26); anything outside that (or Date's 1970..2149) is the epoch.
     const outOfRange = wideDate ? major(env) < 26 && (y < 1900 || y > 2299) : days !== null && (days < 0 || days > 65535)
     return days === null || outOfRange ? 0 : days

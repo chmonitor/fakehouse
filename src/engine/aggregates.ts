@@ -262,6 +262,9 @@ const KINDS: Record<string, (t: CHType, first: CHType) => boolean> = {
 function checkArgs(name: string, sig: string, args: CHType[], params: unknown[], version = '') {
   const [, early, body = '', win, pc, pn] = /^(!?)([a-z?*]*)(#?)(?:([:;])(\d))?/.exec(sig) as string[]
   const major = Number.parseInt(version, 10) || 0
+  // Before 25 groupConcat took no separator at all, so a second argument was an arity error.
+  if (name === 'groupConcat' && args.length > 1 && major && major < 25)
+    throw new CHError(42, `Number of arguments for aggregate function groupConcat doesn't match: passed ${args.length}`)
   const ks: string[] = []
   let min = 0
   let max = 0
@@ -610,6 +613,7 @@ export const AGGREGATES: Record<string, AggDef> = {
     notNullable: true,
   },
   groupConcat: {
+    a: 'x?s',
     ret: () => T('String'),
     run: (rows, [sep = '', limit], args) => {
       const t = args[0] as CHType

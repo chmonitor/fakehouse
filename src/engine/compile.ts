@@ -420,6 +420,8 @@ function lookupColumn(sc: Scope, parts: string[]): number {
 
 function compileId(e: Expr & { k: 'id' }, sc: Scope): Compiled {
   const parts = e.parts
+  // @@name reads a MySQL global variable; the demo server knows none, so it answers 0.
+  if (parts.length === 1 && (parts[0] as string).startsWith('@@')) return konst(T('Int32'), 0)
   if (parts.length === 1) {
     const name = parts[0] as string
     if (sc.lambda?.has(name)) {
@@ -651,7 +653,7 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
   let ret = guarded(name, args.length, () => def.ret(plain, sc.s.env))
   const tz = typeTimezone(ret)
   if (tz && !validZone(tz)) throw new CHError(36, `Invalid time zone: ${tz}`)
-  if (!skip && nullableArg) ret = makeNullable(ret)
+  if (!skip && nullableArg && !def.nonNullable) ret = makeNullable(ret)
   // ClickHouse's default LowCardinality implementation: LowCardinality (or constant) arguments give a LowCardinality result.
   if (def.lc !== false && lcAll && !isLowCardinality(ret) && canBeInsideLowCardinality(ret)) ret = { base: 'LowCardinality', args: [ret] }
   const env = sc.s.env
@@ -1224,7 +1226,8 @@ function compileNode(e: Expr, sc: Scope): Compiled {
         const cols = rel.cols
         if (cols.length === 0) throw new CHError(125, 'Scalar subquery returned empty result of type ...')
         const t: CHType = cols.length === 1 ? (cols[0] as Col).type : { base: 'Tuple', args: cols.map((c) => c.type) }
-        const type = canBeNullable(stripLC(t)) || isLowCardinality(t) ? makeNullable(t) : t
+        // A LowCardinality scalar keeps its type: the recorded server does not wrap it in Nullable.
+        const type = isLowCardinality(t) ? t : canBeNullable(stripLC(t)) ? makeNullable(t) : t
         const row = rel.rows[0]
         let value = row === undefined ? null : cols.length === 1 ? row[0] : row
         if (row === undefined && type === t) {

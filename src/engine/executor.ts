@@ -494,11 +494,11 @@ function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): 
   }
   if (j.using) {
     // USING columns appear once, from the left side; the analyzer gives them the common type.
-    if (s.analyzer) {
-      for (const [a, b] of pairs) {
-        const lc = cols[a] as Col
-        cols[a] = { ...lc, type: supertype([lc.type, (right.cols[b] as Col).type]) ?? lc.type }
-      }
+    for (const [a, b] of pairs) {
+      const lc = cols[a] as Col
+      // The merged key stays addressable from both sides (b.* lists it as b.k).
+      const quals = [...new Set([...lc.quals, ...(right.cols[b] as Col).quals])]
+      cols[a] = s.analyzer ? { ...lc, type: supertype([lc.type, (right.cols[b] as Col).type]) ?? lc.type, quals } : { ...lc, quals }
     }
     const drop = new Set(j.using.map((u) => left.cols.length + right.cols.findIndex((c) => c.name === u)))
     const keep = cols.map((_, i) => i).filter((i) => !drop.has(i))
@@ -630,6 +630,43 @@ function arrayJoin(rel: Relation, items: Expr[], left: boolean, s: Session, alia
   return { cols, rows }
 }
 
+/** Substitute lambda parameters in an APPLY body. */
+function substituteParams(e: Expr, map: Map<string, Expr>): Expr {
+  if (e.k === 'id' && e.parts.length === 1) return map.get(e.parts[0] as string) ?? e
+  if (e.k === 'fn') return { ...e, args: e.args.map((a) => substituteParams(a, map)) }
+  if (e.k === 'tuple' || e.k === 'array') return { ...e, items: e.items.map((a) => substituteParams(a, map)) }
+  if (e.k === 'cast') return { ...e, e: substituteParams(e.e, map) }
+  if (e.k === 'case')
+    return {
+      ...e,
+      base: e.base && substituteParams(e.base, map),
+      whens: e.whens.map(([w, t]) => [substituteParams(w, map), substituteParams(t, map)] as [Expr, Expr]),
+      else: e.else && substituteParams(e.else, map),
+    }
+  return e
+}
+
+/** `* APPLY f` / `* APPLY lambda(x, body)`: one transformed expression per column. */
+function applyTransformer(f: Expr, item: Expr, col: Col): Expr {
+  if (f.k === 'fn' && f.name.toLowerCase() === 'lambda' && f.args.length === 2) {
+    const params = f.args[0] as Expr
+    const body = f.args[1] as Expr
+    const names =
+      params.k === 'tuple'
+        ? params.items.map((x) => (x.k === 'id' ? x.parts.join('.') : ''))
+        : params.k === 'fn' && params.name.toLowerCase() === 'tuple'
+          ? params.args.map((x) => (x.k === 'id' ? x.parts.join('.') : ''))
+          : params.k === 'id'
+            ? [params.parts.join('.')]
+            : []
+    const map = new Map<string, Expr>()
+    if (names.length === 1) map.set(names[0] as string, { k: 'id', parts: [col.name] })
+    return substituteParams(body, map)
+  }
+  if (f.k === 'id') return { k: 'fn', name: f.parts.join('.'), args: [item] }
+  return { k: 'fn', name: 'identity', args: [item] }
+}
+
 function expandStar(e: Expr, cols: Col[]): Expr[] {
   const visible = cols.map((c, i) => ({ c, i })).filter(({ c }) => !c.hidden && !c.name.startsWith('__') && c.name !== '_table')
   // A name that occurs more than once is listed qualified, by its source.
@@ -640,6 +677,8 @@ function expandStar(e: Expr, cols: Col[]): Expr[] {
     if (!firstIndex.has(c.name)) firstIndex.set(c.name, i)
   }
   const aliasOf = (c: Col, i: number, qual?: string): string => {
+    // A USING key merged from both sides is listed under the right table's qualifier in right.*.
+    if (qual && c.quals.length > 1 && c.quals[0] !== qual) return `${qual}.${c.name}`
     const n = counts.get(c.name) ?? 0
     if (n < 2) return c.name
     // With exactly two columns of a name only the later one keeps its qualifier; more than two qualify all.
@@ -661,7 +700,12 @@ function expandStar(e: Expr, cols: Col[]): Expr[] {
       })
     }
     if (e.except) list = list.filter(({ c }) => !e.except?.includes(c.name))
-    return list.map(({ c, i }) => ({ k: 'id', parts: [`__col${i}`], alias: aliasOf(c, i, qual) }) as Expr)
+    const apply = e.apply ?? []
+    return list.map(({ c, i }) => {
+      let x: Expr = { k: 'id', parts: [`__col${i}`], alias: aliasOf(c, i, qual) }
+      for (const f of apply) x = applyTransformer(f, x, c)
+      return x
+    })
   }
   if (e.k === 'columns') {
     const re = new RegExp(e.re)
@@ -945,7 +989,22 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     rows = rows.filter((r) => truthy(c.ev({ row: r })))
   }
 
-  const selectItems = sel.columns.flatMap((e) => expandStar(e, rel.cols))
+  // untuple(x) is a select-list transformer: it expands a tuple into one tupleElement column per element.
+  const selectItems = sel.columns
+    .flatMap((e) => expandStar(e, rel.cols))
+    .flatMap((e) => {
+      if (e.k !== 'fn' || e.name.toLowerCase() !== 'untuple' || e.args.length !== 1 || e.over) return [e]
+      const t = bare(compile(e.args[0] as Expr, base).type)
+      if (t.base !== 'Tuple') return [e]
+      return tupleElements(t).map(
+        (_, i) =>
+          ({
+            k: 'fn',
+            name: 'tupleElement',
+            args: [e.args[0] as Expr, { k: 'lit', v: String(i + 1), raw: `'${i + 1}'` }],
+          }) as Expr
+      )
+    })
   const groupExprs = sel.groupBy === 'ALL' ? selectItems.filter((e) => !hasAggregate(e, base)) : sel.groupBy
   const grouped = Boolean(groupExprs) || [...selectItems, sel.having, ...(sel.orderBy ?? []).map((o) => o.e)].some((e) => e && hasAggregate(e, base))
 
@@ -962,8 +1021,15 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     // The key mask is a 64-bit word on the server, and JS bitwise operators only cover 32 bits.
     if (sel.groupMod && n > 32) throw new CHError(161, `Too many keys in GROUP BY ${sel.groupMod} modifier: ${n}`)
     const full = 2 ** n - 1
-    const sets =
-      sel.groupMod === 'ROLLUP'
+    const sets = sel.groupSets
+      ? sel.groupSets.map((set) =>
+          set.reduce((m, x) => {
+            let idx = (groupExprs as Expr[]).indexOf(x)
+            if (idx < 0) idx = (groupExprs as Expr[]).findIndex((g) => exprName(g) === exprName(x))
+            return idx < 0 ? m : m | (2 ** (n - 1 - idx))
+          }, 0)
+        )
+      : sel.groupMod === 'ROLLUP'
         ? keys.map((_, i) => full - (2 ** i - 1)).concat(n ? [0] : [])
         : sel.groupMod === 'CUBE'
           ? Array.from({ length: full + 1 }, (_, i) => full - i)
@@ -1008,7 +1074,7 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
       const e = selectItems[j] as Expr
       if (!e.alias && e.k === 'fn' && /^exists$/i.test(e.name) && e.args[0]?.k === 'subq' && o.c.konst) o.name = String(o.c.ev({ row: [] }))
     })
-  if (sel.groupMod && Array.isArray(groupExprs))
+  if ((sel.groupMod || sel.groupSets) && Array.isArray(groupExprs))
     outputs.forEach((o, j) => {
       const e = selectItems[j] as Expr
       const ki = groupExprs.findIndex(
@@ -1048,6 +1114,7 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   let out = ctxs.map((c) => ({
     vals: outputs.map((o) => o.c.ev(c)),
     keys: orderSpec.map((x) => (x.c ? x.c.ev(c) : undefined)),
+    ctx: c,
   }))
   for (const r of out)
     orderSpec.forEach((x, k) => {
@@ -1089,17 +1156,19 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     )
 
   if (sel.limitBy) {
+    const sc = scopeFor(s, [], new Map(), ctes, null)
     const by = sel.limitBy.by.map((e) => {
       const oi = outputIndex(e)
+      // An expression outside the SELECT list is evaluated on the source row (unless WITH FILL changed the rows).
+      if (oi < 0 && fillIdx < 0) return { oi, c: compile(e, final) }
       if (oi < 0) throw new CHError(47, `LIMIT BY expression ${exprName(e)} must be in the SELECT list`)
-      return oi
+      return { oi, c: null }
     })
     const counts = new Map<string, number>()
-    const sc = scopeFor(s, [], new Map(), ctes, null)
     const n = toNumber(evalConst(compile(sel.limitBy.n, sc)))
     const offset = toNumber(evalConst(compile(sel.limitBy.offset, sc)))
-    resultRows = resultRows.filter((r) => {
-      const k = rowKey(by.map((i) => r[i]))
+    resultRows = resultRows.filter((r, ri) => {
+      const k = rowKey(by.map((b) => (b.oi >= 0 ? r[b.oi] : b.c?.ev(out[ri]?.ctx as Ctx))))
       const c = (counts.get(k) ?? 0) + 1
       counts.set(k, c)
       return c > offset && c <= offset + n

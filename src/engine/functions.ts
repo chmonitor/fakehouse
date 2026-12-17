@@ -111,6 +111,8 @@ export interface ScalarDef {
   seesNullable?: boolean
   /** Result type for a NULL argument, for functions that do not propagate Nothing (toBool(NULL) is Nullable(Bool)). */
   nothing?: CHType
+  /** A Nullable argument does not make the result Nullable (errorCodeToName(toNullable(7)) is String). */
+  nonNullable?: boolean
   /** Result is LowCardinality when every non-constant argument is. */
   lc?: boolean
   args?: [number, number]
@@ -294,6 +296,10 @@ export function arithmeticType(op: string, a: CHType, b: CHType, major = 99): CH
     if (isIv(x) && isIv(y)) return { base: 'Tuple', args: [x, y] }
   }
   if (op === 'multiply' && (isIv(x) || isIv(y))) return isIv(x) ? x : y
+  if (isArray(x) || isArray(y)) {
+    // Array arithmetic is element-wise; a scalar broadcasts over the array.
+    return { base: 'Array', args: [arithmeticType(op, isArray(x) ? inner(x) : x, isArray(y) ? inner(y) : y, major)] }
+  }
   if (x.base === 'Tuple' || y.base === 'Tuple') {
     // Tuple modulo only exists from 24.1 on.
     if (op === 'modulo' && major < 24) throw illegal(op, b, 2)
@@ -502,7 +508,17 @@ function arithOne(op: string, x: unknown, xt: CHType, y: unknown, yt: CHType, re
         return Math.trunc((p / q) * f) / f
       }
       if (Number.parseInt(env.version, 10) < 24 && a.some((t) => isDecimal(t.type))) return p / q
-      return Math.trunc(p / q)
+      {
+        const t = Math.trunc(p / q)
+        // The float quotient is narrowed back to the integer result type; a NaN or an
+        // out-of-range value (UInt64 max / 1.) is an illegal division, not a wrap.
+        if (isInt(ret)) {
+          const b = INT_BITS[bare(ret).base] ?? 64
+          const lim = 2 ** (isUnsigned(ret) ? b : b - 1)
+          if (!Number.isFinite(t) || t >= lim || t < (isUnsigned(ret) ? 0 : -lim)) throw new CHError(153, 'Division overflow')
+        }
+        return t
+      }
     case 'modulo':
       if (q === 0 && !isFloat(ret)) throw new CHError(153, 'Division by zero')
       return p % q
@@ -646,6 +662,15 @@ function arith(op: string): ScalarDef {
       const xt = bare((a[0] as Arg).type)
       const yt = bare((a[1] as Arg).type)
       const isTup = (t: CHType) => t.base === 'Tuple'
+      if (isArray(xt) || isArray(yt)) {
+        const xs = isArray(xt) ? (v[0] as unknown[]) : null
+        const ys = isArray(yt) ? (v[1] as unknown[]) : null
+        const ex = isArray(xt) ? inner(xt) : xt
+        const ey = isArray(yt) ? inner(yt) : yt
+        const er = bare(ret).base === 'Array' ? inner(ret) : ret
+        const n = (xs ?? ys)!.length
+        return Array.from({ length: n }, (_, i) => arithOne(op, xs ? xs[i] : v[0], bare(ex), ys ? ys[i] : v[1], bare(ey), er, env, a))
+      }
       if (xt.base.startsWith('Interval') && yt.base.startsWith('Interval') && xt.base !== yt.base && ret.base === 'Tuple')
         return op === 'minus' ? [v[0], -toNumber(v[1])] : [v[0], v[1]]
       if (isTup(xt) || isTup(yt)) {
@@ -717,6 +742,12 @@ function wrapBig(r: bigint, t: CHType): number | bigint {
 }
 
 const isIntegral = (v: unknown) => typeof v === 'bigint' || (typeof v === 'number' && Number.isInteger(v))
+
+/** Decimal digits of the largest value of an integer type. */
+const intMaxDigits = (t: CHType): number => {
+  const b = INT_BITS[bare(t).base] ?? 64
+  return String(isUnsigned(t) ? 2 ** b - 1 : 2 ** (b - 1) - 1).length
+}
 
 export function wrapInt(r: number, t: CHType): number | bigint {
   const b = INT_BITS[bare(t).base] ?? 64
@@ -1027,7 +1058,14 @@ export function re2(pattern: string, global = false): RegExp {
 
 /** RE2 replacement string (\\0..\\9) → JS function. */
 function re2Replace(re: RegExp, s: string, repl: string, all: boolean): string {
-  const fn = (...m: unknown[]) => repl.replace(/\\(\d)/g, (_x, d: string) => str(m[Number(d)]))
+  const fn = (...m: unknown[]) => {
+    // The callback gets the match, its groups, the offset and the input: a reference past the groups is an error.
+    const groups = m.length - 3
+    return repl.replace(/\\(\d)/g, (_x, d: string) => {
+      if (Number(d) > groups) throw new CHError(36, `Invalid group number ${d} in replacement string`)
+      return str(m[Number(d)])
+    })
+  }
   if (all) return s.replace(re, fn as never)
   const one = new RegExp(re.source, re.flags.replace('g', ''))
   return s.replace(one, fn as never)
@@ -1380,7 +1418,9 @@ const leastGreatestType = (a: Arg[], env?: Env, least = true): CHType => {
     for (let j = i + 1; j < real.length; j++) {
       const [x, y] = [bare(real[i] as CHType), bare(real[j] as CHType)]
       const bad = (isFloat(x) && isInt(y) && (INT_BITS[y.base] ?? 0) === 64) || (isFloat(y) && isInt(x) && (INT_BITS[x.base] ?? 0) === 64)
-      if (bad)
+      // 256-bit signed and unsigned have no common supertype: there is no wider signed type.
+      const wideMix = isInt(x) && isInt(y) && isUnsigned(x) !== isUnsigned(y) && Math.max(INT_BITS[x.base] ?? 0, INT_BITS[y.base] ?? 0) === 256
+      if (bad || wideMix)
         throw new CHError(
           43,
           `Illegal types ${typeToString(real[i] as CHType)} and ${typeToString(real[j] as CHType)} of arguments of function ${least ? 'least' : 'greatest'}`
@@ -1973,6 +2013,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   queryID: { ret: fixed(S), run: (_v, _a, _r, env) => env.queryId },
+  currentQueryID: { ret: fixed(S), run: (_v, _a, _r, env) => env.queryId, args: [0, 0] },
   revision: { ret: fixed(T('UInt32')), run: (_v, _a, _r, env) => env.revision },
   displayName: { ret: fixed(S), run: (_v, _a, _r, env) => env.hostName },
   initialQueryID: { ret: fixed(S), run: (_v, _a, _r, env) => env.queryId },
@@ -2040,7 +2081,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   // The value keeps the type's default when the argument is NULL: assumeNotNull is a promise, not a cast.
   assumeNotNull: { ret: (a) => stripNullable((a[0] as Arg).type), run: (v, a) => v[0] ?? defaultValue(stripNullable((a[0] as Arg).type)), nulls: 'skip' },
-  toNullable: { ret: (a) => makeNullable((a[0] as Arg).type), run: (v) => v[0], nulls: 'skip' },
+  toNullable: {
+    // A Tuple can be Nullable in the server even though most type combinations cannot.
+    ret: (a) => {
+      const t = (a[0] as Arg).type
+      return bare(t).base === 'Tuple' ? { base: 'Nullable', args: [t] } : makeNullable(t)
+    },
+    run: (v) => v[0],
+    nulls: 'skip',
+  },
   clamp: {
     ret: (a) => {
       if (a.length !== 3) throw new CHError(42, `Number of arguments for function clamp doesn't match: passed ${a.length}, should be 3`)
@@ -2097,7 +2146,10 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   log10: { ret: fixed(F64), run: (v) => Math.log10(toNumber(v[0])) },
-  log: { ret: fixed(F64), run: (v) => Math.log(toNumber(v[0])) },
+  log: {
+    ret: (a) => (bare((a[0] as Arg).type).base === 'Float32' ? T('Float32') : F64),
+    run: (v) => Math.log(toNumber(v[0])),
+  },
   ln: { ret: fixed(F64), run: (v) => Math.log(toNumber(v[0])) },
   sqrt: { ret: fixed(F64), run: (v) => Math.sqrt(toNumber(v[0])) },
   exp: {
@@ -2421,6 +2473,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   // Floats truncate to an integer code; other types are looked up as they are (a Decimal finds nothing).
   errorCodeToName: {
     ret: fixed(T('LowCardinality(String)')),
+    nonNullable: true,
     run: (v, a, _r, env) => env.errorName(isFloat(bare((a[0] as Arg).type)) ? Math.trunc(toNumber(v[0])) : toNumber(v[0])),
   },
   formatReadableSize: { ret: fixed(S), run: (v) => formatReadableSize(toNumber(v[0])) },
@@ -2760,11 +2813,22 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   addressToSymbol: { ret: fixed(S), run: (v) => `fakehouse::symbol_${toNumber(v[0]).toString(16)}` },
   addressToLine: { ret: fixed(S), run: (v) => `/src/fakehouse.cpp:${toNumber(v[0]) % 1000}` },
   bar: {
-    ret: fixed(S),
+    ret: (a) => {
+      if (a.length < 3 || a.length > 4) throw new CHError(42, `Number of arguments for function bar doesn't match: passed ${a.length}, should be 3 or 4`)
+      for (let i = 0; i < 3; i++) {
+        const t = bare((a[i] as Arg).type)
+        if (!(isInt(t) || isFloat(t) || t.base === 'Bool')) throw illegal('bar', t, i + 1)
+      }
+      // The width is a count, so the server takes only an integer there.
+      if (a.length === 4 && !isInt((a[3] as Arg).type) && (a[3] as Arg).type.base !== 'Bool') throw illegal('bar', (a[3] as Arg).type, 4)
+      return S
+    },
     run: (v) => {
       const [x, lo, hi, w] = v.map(toNumber) as [number, number, number, number]
       const width = w ?? 80
-      const frac = Math.max(0, Math.min(1, (x - lo) / (hi - lo || 1))) * width
+      // An infinite span overflows the fraction; the server reports a bad argument. A NaN span prints nothing.
+      if (Math.abs(x - lo) === Infinity || Math.abs(hi - lo) === Infinity) throw new CHError(36, 'Argument for function bar is out of range')
+      const frac = Math.max(0, Math.min(1, (x - lo) / (hi - lo))) * width
       const full = Math.floor(frac)
       const parts = ['', '▏', '▎', '▍', '▌', '▋', '▊', '▉']
       return '█'.repeat(full) + (parts[Math.floor((frac - full) * 8)] ?? '')
@@ -2776,14 +2840,29 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (Number.parseInt(env?.version ?? '', 10) < 24 && a.some((x) => bare(x.type).base === 'Nothing')) return T('Nullable(Nothing)')
       if (a.length < 3 || a.length > 4) throw new CHError(42, `Number of arguments for function transform doesn't match: passed ${a.length}, should be 3 or 4`)
       for (const i of [1, 2]) if (!isArray((a[i] as Arg).type)) throw illegal('transform', (a[i] as Arg).type, i + 1)
-      if (a.length === 4) return supertype([inner(bare((a[2] as Arg).type)), (a[3] as Arg).type]) ?? (a[3] as Arg).type
+      if (a.length === 4) {
+        const tt = inner(bare((a[2] as Arg).type))
+        const dt = (a[3] as Arg).type
+        // A Decimal branch with an integer default keeps the Decimal's storage class when the
+        // default's digits (plus the scale) still fit; otherwise it widens to the next class.
+        if (isDecimal(tt) && isInt(bare(dt))) {
+          const p = Number((bare(tt).args[0] as { lit: string }).lit)
+          const need = intMaxDigits(bare(dt)) + decimalScale(tt)
+          if (need <= p) return tt
+          return T(`Decimal(${[9, 18, 38, 76].find((b) => b >= need) ?? 76}, ${decimalScale(tt)})`)
+        }
+        return supertype([tt, dt]) ?? dt
+      }
       // Without a default the result type is the common type of the source and
       // the replacement values; no common type means ClickHouse rejects the call.
       const tx = (a[0] as Arg).type
-      if (isDecimal(tx)) return tx
+      const tto = inner(bare((a[2] as Arg).type))
+      // A replacement array of NULLs has no type of its own: the server rejects it.
+      if (bare(tto).base === 'Nothing') throw new CHError(43, 'Illegal type Nothing of argument of function transform')
+      if (isDecimal(tx)) return isDecimal(tto) ? (supertype([tto, tx]) ?? tx) : tx
       // A Decimal replacement array keeps its own type: the source does not widen its precision.
-      if (isDecimal(inner(bare((a[2] as Arg).type)))) return inner(bare((a[2] as Arg).type))
-      const common = supertype([inner(bare((a[2] as Arg).type)), tx])
+      if (isDecimal(tto)) return tto
+      const common = supertype([tto, tx])
       if (!common) throw illegal('transform', tx, 1)
       return common
     },
@@ -2796,9 +2875,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         if (/^U?Int(64|128|256)$/.test(x.base)) throw new CHError(major < 26 ? 36 : 48, 'There is no supertype for the transform arguments')
       }
       // Before 24.8 a NULL argument makes the whole result NULL, even when a branch matches.
-      if (Number.parseInt(env.version, 10) < 24 ? v.some((x) => x === null) : v[0] === null) return null
+      const major = Number.parseInt(env.version, 10)
+      if (major < 24 && v.some((x) => x === null)) return null
       const from = v[1] as unknown[]
       const to = v[2] as unknown[]
+      // A NULL source matches a NULL in the from list; otherwise it takes the default.
+      if (major >= 24 && v[0] === null) {
+        const i = from.indexOf(null)
+        return i >= 0 ? to[i] : v.length === 4 ? v[3] : null
+      }
       // Before 24 an enum source with a string list is an illegal argument combination.
       if (x.base.startsWith('Enum') && Number.parseInt(env.version, 10) < 24 && bare(inner(bare((a[1] as Arg).type))).base === 'String')
         throw new CHError(43, 'Illegal type of argument of function transform')
@@ -2892,7 +2977,9 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     ret: (a) => {
       const t = bare((a[0] as Arg).type)
       const idx = (a[1] as Arg).value
-      const pick = (els: { name?: string; type: CHType }[]) => (typeof idx === 'number' ? els[idx - 1] : els.find((e) => e.name === idx))
+      // A numeric string is a position too (untuple asks for tupleElement(x, '1')).
+      const pos = typeof idx === 'number' ? idx : typeof idx === 'string' && /^\d+$/.test(idx) ? Number(idx) : null
+      const pick = (els: { name?: string; type: CHType }[]) => (pos !== null ? els[pos - 1] : els.find((e) => e.name === idx))
       if (a.length >= 3) {
         if (isArray(t)) {
           const el = pick(tupleElements(inner(t)))
@@ -2908,7 +2995,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v, a, ret) => {
       const t = bare((a[0] as Arg).type)
       const idx = v[1]
-      const pick = (els: { name?: string; type: CHType }[]) => (typeof idx === 'number' ? idx - 1 : els.findIndex((e) => e.name === idx))
+      const pos = typeof idx === 'number' ? idx : typeof idx === 'string' && /^\d+$/.test(idx) ? Number(idx) : null
+      const pick = (els: { name?: string; type: CHType }[]) => (pos !== null ? pos - 1 : els.findIndex((e) => e.name === idx))
       if (a.length >= 3) {
         if (isArray(t)) {
           const i = pick(tupleElements(inner(t)))
@@ -3208,6 +3296,67 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   mapKeys: { ret: (a) => ({ base: 'Array', args: [inner(bare((a[0] as Arg).type), 0)] }), run: (v) => [...(v[0] as Map<unknown, unknown>).keys()] },
   mapValues: { ret: (a) => ({ base: 'Array', args: [inner(bare((a[0] as Arg).type), 1)] }), run: (v) => [...(v[0] as Map<unknown, unknown>).values()] },
+  mapContainsKey: {
+    ret: (a) => {
+      const t = bare((a[0] as Arg).type)
+      if (t.base !== 'Map') throw illegal('mapContainsKey', t)
+      return U8
+    },
+    run: (v) => ([...(v[0] as Map<unknown, unknown>).keys()].some((k) => compareValues(k, v[1]) === 0) ? 1 : 0),
+  },
+  mapEntries: {
+    ret: (a) => {
+      const t = bare((a[0] as Arg).type)
+      if (t.base !== 'Map') throw illegal('mapEntries', t)
+      return {
+        base: 'Array',
+        args: [
+          {
+            base: 'Tuple',
+            args: [
+              { field: 'key', type: inner(t, 0) },
+              { field: 'value', type: inner(t, 1) },
+            ],
+          },
+        ],
+      }
+    },
+    run: (v) => [...(v[0] as Map<unknown, unknown>)].map(([k, x]) => [k, x]),
+  },
+  mapRemove: {
+    ret: (a) => {
+      const t = bare((a[0] as Arg).type)
+      if (t.base !== 'Map') throw illegal('mapRemove', t)
+      return (a[0] as Arg).type
+    },
+    run: (v) => {
+      const m = new Map(v[0] as Map<unknown, unknown>)
+      for (const k of [...m.keys()]) if (compareValues(k, v[1]) === 0) m.delete(k)
+      return m
+    },
+  },
+  // Time-series tags are read as a map or an array of (key, value) pairs.
+  timeSeriesTagsToGroup: {
+    args: [1, 1],
+    ret: () => U64,
+    run: (v) => {
+      const tags = tagsOf(v[0]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      let h = 14695981039346656037n
+      for (const [k, x] of tags)
+        for (const ch of `${k}=${x};`) {
+          h ^= BigInt(ch.codePointAt(0) as number)
+          h = (h * 1099511628211n) & 0xffffffffffffffffn
+        }
+      return tags.length ? h : 0
+    },
+    nulls: 'skip',
+  },
+  timeSeriesTagsToMap: {
+    args: [1, 1],
+    ret: () => T('Map(String, String)'),
+    run: (v) => new Map(tagsOf(v[0])),
+    nulls: 'skip',
+  },
   toTypeName: {
     ret: fixed(S),
     run: (_v, a, _r, env) => (Number.parseInt(env.version, 10) >= 24 ? typeNameMultiline((a[0] as Arg).type) : typeToString((a[0] as Arg).type)),
@@ -3288,11 +3437,28 @@ FUNCTIONS.moduloOrZero = {
 const intDivOrZeroBase = TEXT_FUNCTIONS.intDivOrZero as ScalarDef
 FUNCTIONS.intDivOrZero = {
   ret: (a, env) => {
+    if (isArray(a[0]?.type as CHType) || isArray(a[1]?.type as CHType)) return arith('intDiv').ret(a, env)
     if (!isTuple(a[0]?.type as CHType)) return intDivOrZeroBase.ret(a, env)
     if (Number.parseInt(env?.version ?? '', 10) < 24) return { base: 'Tuple', args: tupleElements(bare((a[0] as Arg).type)).map(() => F64) }
     return tupleElementwise('intDiv', 'intDivOrZero').ret(a, env)
   },
   run: (v, a, r, env) => {
+    const xt = bare((a[0] as Arg).type)
+    const yt = bare((a[1] as Arg).type)
+    if (isArray(xt) || isArray(yt)) {
+      const xs = isArray(xt) ? (v[0] as unknown[]) : null
+      const ys = isArray(yt) ? (v[1] as unknown[]) : null
+      const ex = isArray(xt) ? inner(xt) : xt
+      const ey = isArray(yt) ? inner(yt) : yt
+      const er = bare(r).base === 'Array' ? inner(r) : r
+      const n = (xs ?? ys)!.length
+      return Array.from({ length: n }, (_, i) => {
+        const xi = xs ? xs[i] : v[0]
+        const yi = ys ? ys[i] : v[1]
+        if (toNumber(yi) === 0) return wrapInt(0, er)
+        return arithOne('intDiv', xi, bare(ex), yi, bare(ey), er, env, a)
+      })
+    }
     if (!isTuple((a[0] as Arg).type)) return intDivOrZeroBase.run(v, a, r, env)
     const xs = v[0] as unknown[]
     const y = v[1]
@@ -4371,6 +4537,8 @@ const ONE_OR_MORE = [
   'toIntervalYear',
   'toIPv4',
   'toUUID',
+  'timeSeriesTagsToGroup',
+  'timeSeriesTagsToMap',
   'trimBoth',
   'trimLeft',
   'trimRight',
@@ -4446,9 +4614,16 @@ function uniqueValues(arr: unknown[]): unknown[] {
   return out
 }
 
+/** Time-series tags as (key, value) pairs: a map or an array of pairs (or plain values). */
+function tagsOf(x: unknown): [string, string][] {
+  if (x instanceof Map) return [...x.entries()].map(([k, v]) => [String(k), String(v)])
+  if (Array.isArray(x)) return x.map((e) => (Array.isArray(e) ? [String(e[0]), String(e[1])] : [String(e), '']))
+  return []
+}
+
 export function sumType(t: CHType): CHType {
   const b = bare(t)
-  if (isDecimal(b)) return T(`Decimal(38, ${decimalScale(b)})`)
+  if (isDecimal(b)) return T(`Decimal(${decimalStorageBits(b) === 256 ? 76 : 38}, ${decimalScale(b)})`)
   if (isFloat(b)) return F64
   if (isUnsigned(b) || b.base === 'Bool') return (INT_BITS[b.base] ?? 0) > 64 ? b : U64
   if (isInt(b)) return (INT_BITS[b.base] ?? 0) > 64 ? b : I64

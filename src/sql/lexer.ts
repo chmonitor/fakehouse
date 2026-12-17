@@ -217,6 +217,15 @@ export function tokenize(sql: string): Token[] {
         continue
       }
     }
+    // @@name: a MySQL global variable, resolved as 0 when unknown.
+    if (c === '@' && sql[i + 1] === '@') {
+      const m = /^@@[A-Za-z_][A-Za-z0-9_$.]*/.exec(sql.slice(i))
+      if (m) {
+        tokens.push({ kind: 'ident', value: m[0], pos: i, end: i + m[0].length })
+        i += m[0].length
+        continue
+      }
+    }
     const prev = tokens[tokens.length - 1]
     const afterDot = prev?.kind === 'op' && prev.value === '.'
     const num = /^(0[xX][\da-fA-F_]+(\.[\da-fA-F_]*)?([pP][+-]?\d[\d_]*)?|0[bB][01_]+|(\d[\d_]*\.?[\d_]*|\.\d[\d_]*)([eE][+-]?\d[\d_]*)?)/.exec(sql.slice(i))

@@ -1,8 +1,8 @@
 export type Expr =
   | { k: 'lit'; v: unknown; raw?: string; alias?: string }
   | { k: 'id'; parts: string[]; alias?: string }
-  | { k: 'star'; qual?: string[]; except?: string[]; alias?: string }
-  | { k: 'columns'; re: string; except?: string[]; alias?: string }
+  | { k: 'star'; qual?: string[]; except?: string[]; apply?: Expr[]; alias?: string }
+  | { k: 'columns'; re: string; except?: string[]; apply?: Expr[]; alias?: string }
   | {
       k: 'fn'
       name: string
@@ -71,6 +71,8 @@ export interface Select {
   prewhere?: Expr
   where?: Expr
   groupBy?: Expr[] | 'ALL'
+  /** GROUP BY GROUPING SETS: one grouping list per set; groupBy holds their union. */
+  groupSets?: Expr[][]
   totals?: boolean
   /** GROUP BY ... WITH ROLLUP / WITH CUBE: extra rows for subtotals. */
   groupMod?: 'ROLLUP' | 'CUBE'

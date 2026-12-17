@@ -36,7 +36,9 @@ import { join } from 'node:path'
 // sumMapFiltered/sumMapWithOverflow variants, the MySQL/SQL-standard aliases (power, char_length,
 // to_base64, isnull, instr, mod), tuple nesting in the parser, aggregate parameter types for zero
 // max_elements, and RE2 escape / LIKE UTF-8 validation.
-const SCRIPT_GZIP_KIB = 321
+// Raised to 324 KiB for SQL-suite fidelity: GROUPING SETS, APPLY and REGEXP parsing, MySQL @@ variables,
+// untuple, map helpers, array arithmetic and the transform/bar/intDiv/least-greatest argument rules.
+const SCRIPT_GZIP_KIB = 324
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -72,7 +74,8 @@ const SCRIPT_GZIP_KIB = 321
 // then to 1062 KiB for greatCircleAngle's lookup tables, exact integer intDiv, Enum member text
 // and the one-pass analysisOfVariance,
 // then to 1074 KiB for the SQL-suite fidelity batch listed at the Worker-script budget.
-const SOURCE_KIB = 1074
+// then to 1090 KiB for the GROUPING SETS / APPLY / REGEXP / untuple batch listed at the Worker-script budget.
+const SOURCE_KIB = 1090
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

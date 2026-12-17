@@ -1,3 +1,4 @@
+import { exprName } from '../engine/naming'
 import { CHError } from '../errors'
 import { type ClickHouseVersion, compareVersions, parseVersion } from '../versions'
 import type { ArrayJoin, Expr, FrameBound, Join, OrderItem, Query, Select, Statement, TableRef, WindowSpec } from './ast'
@@ -223,14 +224,45 @@ export class Parser {
     if (this.acceptKw('WHERE')) s.where = this.expr()
     if (this.acceptKw('GROUP', 'BY')) {
       if (this.acceptKw('ALL')) s.groupBy = 'ALL'
-      else s.groupBy = this.exprList()
+      else if (this.acceptKw('GROUPING', 'SETS')) {
+        this.expectOp('(')
+        const sets: Expr[][] = []
+        do {
+          if (this.acceptOp('(')) {
+            sets.push(this.exprList())
+            this.expectOp(')')
+          } else sets.push([this.expr()])
+        } while (this.acceptOp(','))
+        this.expectOp(')')
+        // 23.3 reported an equal key twice in one set as a logical error.
+        if (this.before('24') && sets.some((set) => new Set(set.map(exprName)).size !== set.length))
+          throw new CHError(49, 'Aggregate function grouping sets contain duplicate keys')
+        s.groupSets = sets
+        // The union keeps the first occurrence order, so a mask says which keys a set groups by.
+        const union: Expr[] = []
+        const seen = new Set<string>()
+        for (const set of sets)
+          for (const x of set) {
+            const n = exprName(x)
+            if (!seen.has(n)) {
+              seen.add(n)
+              union.push(x)
+            }
+          }
+        s.groupBy = union
+      } else s.groupBy = this.exprList()
       const only = s.groupBy[0] as Expr | undefined
       if (s.groupBy.length === 1 && only?.k === 'fn' && /^(rollup|cube)$/i.test(only.name)) {
         s.groupMod = only.name.toUpperCase() as 'ROLLUP'
         s.groupBy = only.args
       }
-      if (this.acceptKw('WITH', 'ROLLUP')) s.groupMod = 'ROLLUP'
-      else if (this.acceptKw('WITH', 'CUBE')) s.groupMod = 'CUBE'
+      if (this.acceptKw('WITH', 'ROLLUP')) {
+        if (s.groupSets) throw new CHError(48, 'GROUPING SETS with ROLLUP is not implemented')
+        s.groupMod = 'ROLLUP'
+      } else if (this.acceptKw('WITH', 'CUBE')) {
+        if (s.groupSets) throw new CHError(48, 'GROUPING SETS with CUBE is not implemented')
+        s.groupMod = 'CUBE'
+      }
       if (this.acceptKw('WITH', 'TOTALS')) s.totals = true
     }
     // WITH TOTALS also follows a query without GROUP BY (one implicit group).
@@ -608,6 +640,7 @@ export class Parser {
       if (this.acceptKw('NOT')) neg = true
       if (this.acceptKw('LIKE')) e = { k: 'fn', name: neg ? 'notLike' : 'like', args: [e, this.concat()], op: true }
       else if (this.acceptKw('ILIKE')) e = { k: 'fn', name: neg ? 'notILike' : 'ilike', args: [e, this.concat()], op: true }
+      else if (this.acceptKw('REGEXP')) e = { k: 'fn', name: neg ? 'notMatch' : 'match', args: [e, this.concat()], op: true }
       else if (this.acceptKw('IN')) e = { k: 'fn', name: neg ? 'notIn' : 'in', args: [e, this.inRhs()], op: true }
       else {
         this.i = save
@@ -901,6 +934,22 @@ export class Parser {
       } while (this.acceptOp(','))
       if (paren) this.expectOp(')')
       e.except = names
+    }
+    while (this.acceptKw('APPLY')) {
+      const f = this.expr()
+      // APPLY lambda takes exactly one parenthesized identifier and a body.
+      if (f.k === 'fn' && f.name.toLowerCase() === 'lambda') {
+        const params = f.args[0]
+        const one =
+          params?.k === 'tuple'
+            ? params.items.length === 1 && params.items[0]?.k === 'id' && params.items[0].parts.length === 1
+            : params?.k === 'fn' && params.name.toLowerCase() === 'tuple'
+              ? params.args.length === 1 && params.args[0]?.k === 'id' && params.args[0].parts.length === 1
+              : false
+        if (f.args.length !== 2 || !one) this.fail()
+      }
+      if (!e.apply) e.apply = []
+      e.apply.push(f)
     }
     return e
   }

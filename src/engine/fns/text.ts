@@ -503,7 +503,13 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
   },
   hasSubstr: {
     args: [2, 2],
-    ret: arrs('hasSubstr', U8, 0, 1),
+    ret: (a) => {
+      arrs('hasSubstr', U8, 0, 1)(a)
+      const x = elem(a, 0)
+      const y = elem(a, 1)
+      if (!supertype([x, y])) throw new CHError(386, `There is no supertype for types ${typeToString(x)}, ${typeToString(y)}`)
+      return U8
+    },
     run: (v) => {
       const [h, n] = (v as unknown[][]).map((a) => a.map(valueKey)) as [string[], string[]]
       return h.some((_, i) => n.every((k, j) => h[i + j] === k)) || n.length === 0 ? 1 : 0
