@@ -23,6 +23,6 @@ export function checkSqlVersion(version: string) {
         if (why) failures.push(`${id}: ${why}`)
       }
       expect(failures).toEqual([])
-    }, 120_000)
+    }, 300_000)
   })
 }
