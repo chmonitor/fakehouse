@@ -470,6 +470,27 @@ const SERVER_FUNCTION_ALIASES: Record<string, [string, number]> = { MAKEDATE: ['
 /** Data types whose name never takes parameters (containers and parametric types are not listed). */
 const NO_ARG_TYPES = new Set([...Object.keys(INT_BITS), 'Bool', 'Float32', 'Float64', 'String', 'Date', 'Date32', 'UUID', 'IPv4', 'IPv6', 'Nothing', 'Ring'])
 
+/** Aggregates a 25.8 server lists in system.functions but cannot create (error 63). */
+const AGG_UNCREATABLE_BEFORE_26 = new Set([
+  'timeSeriesDeltaToGrid',
+  'timeSeriesDerivToGrid',
+  'timeSeriesInstantDeltaToGrid',
+  'timeSeriesInstantRateToGrid',
+  'timeSeriesLastToGrid',
+  'timeSeriesPredictLinearToGrid',
+  'timeSeriesRateToGrid',
+])
+
+/** Functions that accept a non-nullable Nothing argument; every other scalar rejects it with error 43. */ const NOTHING_ARG_OK = new Set([
+  'totypename',
+  'materialize',
+  'identity',
+  'ignore',
+])
+/** concat propagates Nothing when every argument is Nothing-ish, and rejects a mix with a real type. */
+const nothingArgOk = (name: string, args: Compiled[]): boolean =>
+  NOTHING_ARG_OK.has(name.toLowerCase()) || (/^concat/.test(name) && args.every((a) => bare(a.type).base === 'Nothing'))
+
 /**
  * Whether the recorded server of this version lists the function. Names are
  * case-sensitive, except SQL-style aliases, which the server lists in upper
@@ -606,8 +627,12 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     konst: Boolean(a.konst),
     value: a.konst ? evalConst(a) : undefined,
   }))
-  // A NULL argument answers Nullable(Nothing); a genuinely non-nullable Nothing answers Nothing.
+  // A NULL argument answers Nullable(Nothing); a genuinely non-nullable Nothing answers Nothing,
+  // unless the function rejects it (most do: "Invalid projection column with type Nothing").
   if (!skip && onlyNull) {
+    // Inside a lambda over an empty array Nothing is tolerated: the body never runs.
+    if (!sc.lambda && args.some((a) => a.type.base === 'Nothing') && !nothingArgOk(name, args))
+      throw new CHError(43, `Invalid projection column with type Nothing`)
     if (def.nothing) return konst(args.some((a) => a.type.base === 'Nothing') ? def.nothing : makeNullable(def.nothing), null)
     return konst(args.some((a) => a.type.base === 'Nothing') ? T('Nothing') : T('Nullable(Nothing)'), null)
   }
@@ -1098,6 +1123,8 @@ function compileAggregate(e: Expr & { k: 'fn' }, sc: Scope, agg: ResolvedAgg): C
   if (!sc.grouped) {
     throw new CHError(184, `Aggregate function ${exprName(e)} is found in WHERE or in another place where aggregates are not allowed`)
   }
+  // 25.8 lists these names but has no aggregate behind them; they appear in 26.1.
+  if (Number.parseInt(sc.s.env.version, 10) < 26 && AGG_UNCREATABLE_BEFORE_26.has(agg.base)) throw new CHError(63, `Unknown aggregate function ${e.name}`)
   const rowScope: Scope = { ...sc, grouped: false }
   const args = e.args.map((a) => compile(a, rowScope))
   const params = (e.params ?? []).map((p) => evalConst(compile(p, sc)))

@@ -27,8 +27,10 @@ import { join } from 'node:path'
 // jaro/damerau/base32, natural sort keys and WITH TOTALS parsing,
 // then to 312 KiB for SQL-suite fidelity: intExp saturation, exact dateDiff ticks, wrapping integer avg,
 // byte-wise string functions, binary literals, UUID variants, indexOfAssumeSorted/getSizeOfEnumType
-// and the IPv4/ASOF/table-function argument rules.
-const SCRIPT_GZIP_KIB = 312
+// and the IPv4/ASOF/table-function argument rules,
+// then to 318 KiB for the SQL lexer as data (tokenizeQuery/highlightQuery), WKT LineString/Ring types,
+// per-version contingency and t-test statistics, and Nothing-argument validation.
+const SCRIPT_GZIP_KIB = 318
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -59,8 +61,9 @@ const SCRIPT_GZIP_KIB = 312
 // then to 992 KiB for the histogram aggregate, Nullable date conversions, compact best-effort parsing,
 // morton range masks, WITH FILL bounds and the color-conversion constants,
 // then to 1015 KiB for the SQL-suite fidelity work listed at the Worker-script budget,
-// then to 1023 KiB for the intExp/dateDiff/avg/string-bytes fixes and the new small functions.
-const SOURCE_KIB = 1023
+// then to 1023 KiB for the intExp/dateDiff/avg/string-bytes fixes and the new small functions,
+// then to 1054 KiB for the SQL lexer as data, WKT LineString/Ring types and per-version statistics.
+const SOURCE_KIB = 1054
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

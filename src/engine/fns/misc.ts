@@ -52,6 +52,7 @@ import {
   H3_EDGE_M_V3,
   H3_EDGE_M_V4,
 } from './h3-tables'
+import { highlightQueryString, TOKEN_TYPES, tokenizeQueryString } from './queryTokens'
 import { AS, F64, MONTHS, narrow, S, U32, U64 } from './util'
 
 const utcDay = (y: number, m = 0, d = 1) => Date.UTC(y, m, d) / 1000 / DAY
@@ -360,8 +361,75 @@ function assertSimple(r: Ring): void {
   }
 }
 
-/** arrayROCAUC and arrayAUCPR: walk the scores from the highest, ties as one step; ROC sums trapezoids, PR weights precision by the recall gained. */
-function auc(name: string, roc: boolean, max?: number): ScalarDef {
+/** LineString and Ring are named aliases of a point array; keeping base Array keeps values arrays. */
+const POINT_TYPE = T('Tuple(Float64, Float64)')
+const RING_TYPE: CHType = { base: 'Array', args: [POINT_TYPE], name: 'Ring' }
+const LINESTRING_TYPE: CHType = { base: 'Array', args: [POINT_TYPE], name: 'LineString' }
+
+/** The text between the outer parentheses of `KIND(...)`. */
+function wktBody(s: string, kind: string): string {
+  const m = new RegExp(`^\\s*${kind}\\s*\\(([\\s\\S]*)\\)\\s*$`, 'i').exec(s)
+  if (!m) throw new CHError(36, `Cannot parse WKT: ${s}`)
+  return m[1] as string
+}
+
+/** `1 1, 2 2` → [[1, 1], [2, 2]]. */
+const wktPoints = (body: string): [number, number][] =>
+  body
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => {
+      const n = p.split(/\s+/).map(Number)
+      if (n.length < 2 || n.some(Number.isNaN)) throw new CHError(36, `Cannot parse WKT point: ${p}`)
+      return [n[0] as number, n[1] as number]
+    })
+
+const parseWktLineString = (s: string) => wktPoints(wktBody(s, 'LINESTRING'))
+
+/** The first ring of a POLYGON (or of a MULTIPOLYGON's first polygon). */
+function parseWktRing(s: string): [number, number][] {
+  let body = wktBody(s, 'POLYGON').trim()
+  while (body.startsWith('(')) {
+    let depth = 0
+    let end = -1
+    for (let i = 0; i < body.length; i++) {
+      if (body[i] === '(') depth++
+      else if (body[i] === ')' && --depth === 0) {
+        end = i
+        break
+      }
+    }
+    body = body.slice(1, end)
+  }
+  return wktPoints(body)
+}
+
+const wktPair = (p: [number, number]) => `${p[0]} ${p[1]}`
+
+/** wkt: the WKT text of a point, ring, line string, polygon or multipolygon. */
+function wktOf(v: unknown, t: CHType): string {
+  const b = bare(t)
+  const ring = (r: unknown) => `(${(r as [number, number][]).map(wktPair).join(',')})`
+  if (b.name === 'LineString') return `LINESTRING(${(v as [number, number][]).map(wktPair).join(',')})`
+  if (b.name === 'Ring') return `POLYGON(${ring(v)})`
+  if (isTuple(b)) {
+    const p = v as [number, number]
+    return `POINT(${wktPair(p)})`
+  }
+  if (isArray(b)) {
+    const el = inner(b)
+    if (isArray(el)) return `POLYGON(${(v as unknown[][]).map(ring).join(',')})`
+    return `POLYGON(${ring(v)})`
+  }
+  throw new CHError(43, `Illegal type ${typeToString(t)} of argument of function wkt`)
+}
+
+/** arrayROCAUC and arrayAUCPR: walk the scores from the highest, ties as one step; ROC sums trapezoids, PR weights precision by the recall gained. */ function auc(
+  name: string,
+  roc: boolean,
+  max?: number
+): ScalarDef {
   const at = roc ? 3 : 2
   return def(
     name,
@@ -1241,6 +1309,12 @@ const needArgs = (name: string, n: number) => (a: Arg[]) => {
   if (a.length !== n) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
 }
 
+const enumType = (names: readonly string[]) => `Enum8(${names.map((n, i) => `'${n}' = ${i}`).join(', ')})`
+const HIGHLIGHT_TYPE = T(
+  `Array(Tuple(begin UInt64, end UInt64, type ${enumType(['none', 'keyword', 'identifier', 'function', 'alias', 'substitution', 'number', 'string', 'string_escape', 'string_metacharacter'])}))`
+)
+const TOKENIZE_TYPE = T(`Array(Tuple(begin UInt64, end UInt64, type ${enumType(TOKEN_TYPES)}))`)
+
 export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   sign: def('sign', 'n', I8, (v) => Math.sign(toNumber(v[0])) || 0),
   degrees: def('degrees', 'n', F64, (v) => toNumber(v[0]) * DEG),
@@ -1590,6 +1664,22 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   }),
   extractTextFromHTML: def('extractTextFromHTML', 's', S, (v) => extractHtml(v[0] as string)),
   decodeHTMLComponent: def('decodeHTMLComponent', 's', S, (v) => decodeHtml(v[0] as string)),
+  readWKTLineString: def('readWKTLineString', 's', LINESTRING_TYPE, (v) => parseWktLineString(v[0] as string)),
+  readWKTRing: def('readWKTRing', 's', RING_TYPE, (v) => parseWktRing(v[0] as string)),
+  wkt: def('wkt', '.', S, (v, a) => wktOf(v[0], (a[0] as Arg).type)),
+  // OpenMetrics metric type → the suffixes of its Prometheus time series.
+  timeSeriesMetricTypeToSuffixes: def('timeSeriesMetricTypeToSuffixes', 's', AS, (v) => {
+    const suffixes: Record<string, string[]> = {
+      counter: ['', '_total'],
+      gauge: [''],
+      histogram: ['_bucket', '_count', '_sum'],
+      summary: ['', '_count', '_sum'],
+      info: ['', '_info'],
+    }
+    return suffixes[v[0] as string] ?? ['']
+  }),
+  highlightQuery: def('highlightQuery', 's', HIGHLIGHT_TYPE, (v) => highlightQueryString(v[0] as string).map((t) => [t.begin, t.end, t.type])),
+  tokenizeQuery: def('tokenizeQuery', 's', TOKENIZE_TYPE, (v) => tokenizeQueryString(v[0] as string).map((t) => [t.begin, t.end, t.type])),
   dumpColumnStructure: {
     ...def('dumpColumnStructure', '.', S, (v, a) => {
       const x = a[0] as Arg

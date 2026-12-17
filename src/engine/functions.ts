@@ -231,6 +231,7 @@ function bits(t: CHType): number {
 
 /** toTypeName() of 24.1+ prints a named tuple one element per line; the wire type name stays single-line. */
 function typeNameMultiline(t: CHType): string {
+  if (t.name) return t.name
   if (!t.args.length) return t.base === 'Tuple' ? 'Tuple()' : t.base
   const arg = (a: (typeof t.args)[number]): string => ('base' in a ? typeNameMultiline(a) : 'lit' in a ? a.lit : `${a.field} ${typeNameMultiline(a.type)}`)
   if (t.base === 'Tuple' && t.args.some((a) => !('base' in a) && 'field' in a)) return `Tuple(\n${t.args.map((a) => `    ${arg(a)}`).join(',\n')})`
@@ -2500,6 +2501,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     nulls: 'skip',
     ret: (a, env) => {
       if (!a.length) throw new CHError(35, "Number of arguments for function caseWithExpression doesn't match: passed 0")
+      // 23.x folds a NULL condition to NULL; 24.x treats the last argument as the ELSE.
+      if (env && Number.parseInt(env.version, 10) < 24 && isNothing(bare((a[0] as Arg).type))) return T('Nullable(Nothing)')
       // 23.x and 24.x required constant arguments, except the ELSE. 23.x also folds a NULL.
       if (env && Number.parseInt(env.version, 10) <= 24) {
         const old = Number.parseInt(env.version, 10) < 24
@@ -2515,9 +2518,11 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (!out) throw new CHError(386, 'There is no supertype for types of caseWithExpression results')
       return a.length % 2 === 0 ? out : makeNullable(out)
     },
-    run: (v, a) => {
+    run: (v, a, _r, env) => {
       if (v.length === 1) return v[0]
       const isNothing = (t: CHType) => t.base === 'Nothing'
+      // 23.x folds a NULL condition to NULL; a non-nullable Nothing still goes through equals().
+      if (env && Number.parseInt(env.version, 10) < 24 && a[0]?.type.base === 'Nullable' && isNothing(inner(a[0].type))) return null
       for (let i = 1; i + 1 < v.length; i += 2) {
         // equals() rejects a non-nullable Nothing against any other type.
         const cond = (a[0] as Arg).type
@@ -4109,6 +4114,7 @@ const ONE_OR_MORE = [
   'notILike',
   'notLike',
   'positionCaseInsensitive',
+  'position',
   'pow',
   'replaceAll',
   'replaceOne',

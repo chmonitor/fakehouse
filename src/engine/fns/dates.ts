@@ -1100,8 +1100,10 @@ for (const orNull of [false, true]) {
       if (!isInt((a[0] as Arg).type) && bare((a[0] as Arg).type).base !== 'Bool') throw wrong(from, 0)
       return orNull ? makeNullable(T('String')) : T('String')
     },
-    run: (v) => {
-      const n = BigInt.asIntN(64, BigInt(v[0] as number | bigint | boolean))
+    run: (v, _a, _r, env) => {
+      const raw = BigInt(v[0] as number | bigint | boolean)
+      // 24.x+ wraps the value to a signed 64-bit day number; 23.x treats it as out of range.
+      const n = Number.parseInt(env.version, 10) < 24 ? raw : BigInt.asIntN(64, raw)
       // Years 0000 to 9999.
       if (n < -678941n || n > 2973483n) {
         if (orNull) return null

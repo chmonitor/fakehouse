@@ -741,7 +741,15 @@ export const AGGREGATES: Record<string, AggDef> = {
     run: (rows) => (rows.length && rows.every((r) => valueKey(r[0]) === valueKey(rows[0]?.[0])) ? rows[0]?.[0] : null),
   },
   nothing: { a: '?x*', ret: (args) => args[0] ?? T('Nothing'), run: (_r, _p, args) => (args[0] ? defaultOf(args[0]) : null) },
-  nothingNull: { a: '?x*', ret: () => T('Nullable(Nothing)'), run: () => null },
+  nothingNull: {
+    a: '?x*',
+    ret: (_a, _p, env) => {
+      // 23.3 lists the name but has no aggregate behind it.
+      if (env && Number.parseInt(env.version, 10) < 24) throw new CHError(63, 'Unknown aggregate function nothingNull')
+      return T('Nullable(Nothing)')
+    },
+    run: () => null,
+  },
   nothingUInt64: { a: '?x*', ret: () => U64, run: () => 0, notNullable: true },
   categoricalInformationValue: {
     a: 'uuu*',
@@ -922,20 +930,34 @@ function mutualInfo(t: ReturnType<typeof pairTable>): number {
     }
   return i
 }
-const statAgg = (f: (t: ReturnType<typeof pairTable>) => number): AggDef => ({
+const statAgg = (f: (t: ReturnType<typeof pairTable>, env: Env) => number): AggDef => ({
   a: 'xx',
   ret: (args) => {
     // Composite arguments are not implemented, as on the server.
     if (args.some((t) => isArray(t) || isTuple(t) || bare(t).base === 'Map')) throw new CHError(48, 'fakehouse does not implement this aggregate function')
     return F64
   },
-  run: (rows) => f(pairTable(rows)),
+  run: (rows, _p, _a, env) => f(pairTable(rows), env),
 })
-AGGREGATES.contingency = statAgg((t) => {
-  const c = chiSquare(t)
-  return Math.sqrt(c / (c + t.n))
+/** Before 26.1 the pair statistics ignored empty cells and reported the Theil index negated. */
+const newStats = (env: Env) => Number.parseInt(env.version, 10) >= 26
+/** Pearson chi-squared: over every cell from 26.1, over the non-empty cells before. */
+function chiSquareVersioned(t: ReturnType<typeof pairTable>, all: boolean): number {
+  let c = 0
+  for (const [x, m] of t.cells)
+    for (const [y, o] of m) {
+      const e = ((t.xs.get(x) as number) * (t.ys.get(y) as number)) / t.n
+      c += (o - e) ** 2 / e
+    }
+  if (all) for (const [x, rx] of t.xs) for (const [y, cy] of t.ys) if (!t.cells.get(x)?.has(y)) c += (rx * cy) / t.n
+  return c
+}
+AGGREGATES.contingency = statAgg((t, env) => {
+  const c = chiSquareVersioned(t, newStats(env))
+  // The old code divided the statistic by n before the contingency coefficient.
+  return newStats(env) ? Math.sqrt(c / (c + t.n)) : Math.sqrt(c / (c + t.n * t.n))
 })
-AGGREGATES.cramersV = statAgg((t) => Math.sqrt(chiSquare(t) / (t.n * Math.min(t.xs.size - 1, t.ys.size - 1))))
+AGGREGATES.cramersV = statAgg((t, env) => Math.sqrt(chiSquareVersioned(t, newStats(env)) / (t.n * Math.min(t.xs.size - 1, t.ys.size - 1))))
 AGGREGATES.cramersVBiasCorrected = statAgg((t) => {
   const n = t.n
   const r = t.xs.size
@@ -946,7 +968,151 @@ AGGREGATES.cramersVBiasCorrected = statAgg((t) => {
   const kcorr = k - (k - 1) ** 2 / (n - 1)
   return Math.sqrt(phi2corr / Math.min(kcorr - 1, rcorr - 1))
 })
-AGGREGATES.theilsU = statAgg((t) => mutualInfo(t) / entropy(t.xs, t.n))
+AGGREGATES.theilsU = statAgg((t, env) => {
+  const u = mutualInfo(t) / entropy(t.xs, t.n)
+  return newStats(env) ? u : -u
+})
+
+// ---------------------------------------------------------------------------
+// Two-sample tests. The second argument is the sample index: 0 is one sample,
+// every other value the other; the first argument is the measured value.
+
+interface Moments {
+  n: number
+  mean: number
+  m2: number
+}
+function samples(rows: unknown[][]): [Moments, Moments] {
+  const g: [Moments, Moments] = [
+    { n: 0, mean: 0, m2: 0 },
+    { n: 0, mean: 0, m2: 0 },
+  ]
+  for (const r of rows) {
+    const x = toNumber(r[0])
+    const s = g[toNumber(r[1]) === 0 ? 0 : 1] as Moments
+    s.n++
+    const d = x - s.mean
+    s.mean += d / s.n
+    s.m2 += d * (x - s.mean)
+  }
+  return g
+}
+const sampleVariance = (s: Moments) => (s.n > 1 ? s.m2 / (s.n - 1) : Number.NaN)
+
+/** lgamma via the Lanczos approximation (g = 7, 9 terms). */
+function lgamma(x: number): number {
+  const c = [
+    0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012,
+    9.9843695780195716e-6, 1.5056327351493116e-7,
+  ]
+  if (x < 0.5) return Math.log(Math.PI / Math.sin(Math.PI * x)) - lgamma(1 - x)
+  x -= 1
+  let a = c[0] as number
+  const t = x + 7.5
+  for (let i = 1; i < 9; i++) a += (c[i] as number) / (x + i)
+  return 0.5 * Math.log(2 * Math.PI) + (x + 0.5) * Math.log(t) - t + Math.log(a)
+}
+/** Continued fraction of the incomplete beta function (Numerical Recipes betacf). */
+function betacf(a: number, b: number, x: number): number {
+  const FPMIN = 1e-300
+  let c = 1
+  let d = 1 - ((a + b) * x) / (a + 1)
+  if (Math.abs(d) < FPMIN) d = FPMIN
+  d = 1 / d
+  let h = d
+  for (let m = 1; m <= 300; m++) {
+    const m2 = 2 * m
+    let aa = (m * (b - m) * x) / ((a + m2 - 1) * (a + m2))
+    d = 1 + aa * d
+    if (Math.abs(d) < FPMIN) d = FPMIN
+    c = 1 + aa / c
+    if (Math.abs(c) < FPMIN) c = FPMIN
+    d = 1 / d
+    h *= d * c
+    aa = (-(a + m) * (a + b + m) * x) / ((a + m2) * (a + m2 + 1))
+    d = 1 + aa * d
+    if (Math.abs(d) < FPMIN) d = FPMIN
+    c = 1 + aa / c
+    if (Math.abs(c) < FPMIN) c = FPMIN
+    d = 1 / d
+    const del = d * c
+    h *= del
+    if (Math.abs(del - 1) < 1e-16) break
+  }
+  return h
+}
+/** Regularized incomplete beta I_x(a, b). */
+function incBeta(a: number, b: number, x: number): number {
+  if (x <= 0) return 0
+  if (x >= 1) return 1
+  const bt = Math.exp(lgamma(a + b) - lgamma(a) - lgamma(b) + a * Math.log(x) + b * Math.log(1 - x))
+  return x < (a + 1) / (a + b + 2) ? (bt * betacf(a, b, x)) / a : 1 - (bt * betacf(b, a, 1 - x)) / b
+}
+/** Two-sided p-value of Student's t. */
+const tPValue = (t: number, df: number) => (t === 0 ? 1 : incBeta(df / 2, 0.5, df / (df + t * t)))
+
+function tTest(welch: boolean): AggDef {
+  return {
+    a: 'xx',
+    ret: () => T('Tuple(t_statistic Float64, p_value Float64)'),
+    run: (rows) => {
+      const [x, y] = samples(rows)
+      const vx = sampleVariance(x)
+      const vy = sampleVariance(y)
+      const t = welch
+        ? (x.mean - y.mean) / Math.sqrt(vx / x.n + vy / y.n)
+        : (x.mean - y.mean) / Math.sqrt((((x.n - 1) * vx + (y.n - 1) * vy) / (x.n + y.n - 2)) * (1 / x.n + 1 / y.n))
+      const df = welch ? (vx / x.n + vy / y.n) ** 2 / ((vx / x.n) ** 2 / (x.n - 1) + (vy / y.n) ** 2 / (y.n - 1)) : x.n + y.n - 2
+      return [t, tPValue(t, df)]
+    },
+  }
+}
+AGGREGATES.studentTTest = tTest(false)
+AGGREGATES.welchTTest = tTest(true)
+
+AGGREGATES.studentTTestOneSample = {
+  a: 'x*',
+  ret: (args) => {
+    if (args.length < 2) throw new CHError(36, 'Aggregate function studentTTestOneSample requires two arguments: sample_data and population_mean')
+    return T('Tuple(t_statistic Float64, p_value Float64)')
+  },
+  run: (rows) => {
+    const xs = rows.map((r) => toNumber(r[0]))
+    const mean = xs.reduce((s, x) => s + x, 0) / xs.length
+    const sd = Math.sqrt(xs.reduce((s, x) => s + (x - mean) ** 2, 0) / (xs.length - 1))
+    const popMean = rows.length ? toNumber((rows[0] as unknown[])[1]) : 0
+    const t = (mean - popMean) / (sd / Math.sqrt(xs.length))
+    return [t, tPValue(t, xs.length - 1)]
+  },
+}
+
+AGGREGATES.analysisOfVariance = {
+  a: 'xx',
+  ret: () => T('Tuple(f_statistic Float64, p_value Float64)'),
+  run: (rows) => {
+    const groups = new Map<string, number[]>()
+    for (const r of rows) {
+      const k = valueKey(r[1])
+      const g = groups.get(k) ?? (groups.set(k, []).get(k) as number[])
+      g.push(toNumber(r[0]))
+    }
+    const all = rows.map((r) => toNumber(r[0]))
+    const grand = all.reduce((s, x) => s + x, 0) / all.length
+    let ssb = 0
+    let ssw = 0
+    for (const g of groups.values()) {
+      const m = g.reduce((s, x) => s + x, 0) / g.length
+      ssb += g.length * (m - grand) ** 2
+      for (const x of g) ssw += (x - m) ** 2
+    }
+    const d1 = groups.size - 1
+    const d2 = all.length - groups.size
+    const f = ssb / d1 / (ssw / d2)
+    // The F CDF is I_{d1 f/(d1 f + d2)}(d1/2, d2/2).
+    const p = 1 - incBeta(d1 / 2, d2 / 2, (d1 * f) / (d1 * f + d2))
+    return [f, p]
+  },
+}
 
 // Aggregates fakehouse does not compute: the server's argument checks, then error 48 (or the code after =).
 for (const s of (

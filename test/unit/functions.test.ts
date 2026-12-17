@@ -51,3 +51,28 @@ test('kqlToTimespan reads a number as days and unparsable text as NULL', async (
   const r = await json("SELECT kqlToTimespan(1) AS a, kqlToTimespan('hello') AS b", { headers: { 'X-ClickHouse-Version': '26.10' } })
   expect(r.data).toEqual([{ a: '86400000000000', b: null }])
 })
+
+test('tokenizeQuery keeps whitespace and comments as tokens, with byte offsets', async () => {
+  const r = await json(
+    "SELECT arrayStringConcat(arrayMap(x -> concat(toString(x.1), ':', toString(x.2), '=', toString(x.3)), tokenizeQuery('a 1 --c')), ' ') AS t",
+    { headers: { 'X-ClickHouse-Version': '26.10' } }
+  )
+  expect(r.data).toEqual([{ t: '0:1=BareWord 1:2=Whitespace 2:3=Number 3:4=Whitespace 4:7=Comment' }])
+})
+
+test('highlightQuery marks a statement and returns nothing for a bare expression', async () => {
+  // The server highlights while parsing, so `hello` (not a statement) has no tokens.
+  const r = await json(
+    "SELECT arrayStringConcat(arrayMap(x -> concat(toString(x.1), ':', toString(x.2), '=', toString(x.3)), highlightQuery('SELECT sum(a) FROM t')), ' ') AS h, highlightQuery('hello') AS n",
+    { headers: { 'X-ClickHouse-Version': '26.10' } }
+  )
+  expect(r.data).toEqual([{ h: '0:6=keyword 7:10=function 11:12=identifier 14:18=keyword 19:20=identifier', n: [] }])
+})
+
+test('contingency counts empty cells from 26.1 and keeps the old n² divisor before', async () => {
+  const sql = 'SELECT contingency(number, number % 3) AS c FROM numbers(10)'
+  const before = await json(sql, { headers: { 'X-ClickHouse-Version': '25.8' } })
+  const after = await json(sql, { headers: { 'X-ClickHouse-Version': '26.10' } })
+  expect(before.data).toEqual([{ c: 0.34375250520170975 }])
+  expect(after.data).toEqual([{ c: 0.816496580927726 }])
+})

@@ -8,18 +8,14 @@ export type TypeArg = CHType | { lit: string } | { field: string; type: CHType }
 export interface CHType {
   base: string
   args: TypeArg[]
+  /** A named alias over `base` (Ring, LineString): what the server prints. */
+  name?: string
 }
 
 const isType = (a: TypeArg): a is CHType => 'base' in a
 
-/** Tuple element names that are SQL keywords (or not identifiers) print backticked. */
-const RESERVED_FIELD = new Set(
-  (
-    'values skip select from where insert into table create drop alter join on using as and or not null is in like between case when then else end ' +
-    'union all distinct with group order by limit having offset prewhere sample partition ttl settings format default materialized alias ' +
-    'asc desc ascending descending interval engine index primary granularity'
-  ).split(' ')
-)
+/** Tuple element names the server prints backticked (probed on 26.10: Tuple(`values` UInt8, ...)). */
+const RESERVED_FIELD = new Set('values select from table all distinct'.split(' '))
 let quoteReservedFields = false
 /** 26.x backticks a keyword tuple element name (Tuple(keys String, `values` UInt8)); older versions do not. */
 export const setTypeFieldQuoting = (on: boolean): void => {
@@ -28,6 +24,7 @@ export const setTypeFieldQuoting = (on: boolean): void => {
 const fieldText = (n: string) => (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(n) || (quoteReservedFields && RESERVED_FIELD.has(n.toLowerCase())) ? `\`${n}\`` : n)
 
 export function typeToString(t: CHType): string {
+  if (t.name) return t.name
   if (!t.args.length) return t.base === 'Tuple' ? 'Tuple()' : t.base
   const args = t.args.map((a) => (isType(a) ? typeToString(a) : 'lit' in a ? a.lit : `${fieldText(a.field)} ${typeToString(a.type)}`))
   return `${t.base}(${args.join(', ')})`
