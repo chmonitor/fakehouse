@@ -26,7 +26,7 @@ import {
 import { aggregateType, resolveAggregate, runAggregate } from '../aggregates'
 import type { Arg, Env, ScalarDef } from '../functions'
 import { validText, valueText } from '../text'
-import { compareValues, roundDecimal, toNumber, valueKey } from '../values'
+import { compareValues, roundDecimal, scaleRound, toNumber, valueKey } from '../values'
 import { AS, enc, F64, narrow, S, U32, U64 } from './util'
 
 const U8 = T('UInt8')
@@ -249,7 +249,9 @@ function intRet(fn: string, div: boolean): ScalarDef['ret'] {
       }
       const signed = [x, y].some((t) => !isUnsigned(t) && t.base !== 'Bool')
       const float = [x, y].some(isFloat)
-      return intType(signed, div ? (float ? 64 : widthOf(x)) : Math.min(64, 2 * Math.max(widthOf(x), widthOf(y))))
+      // gcd/lcm double the operand width, capped at 64 bits, but never narrow a 128-bit operand.
+      const maxW = Math.max(widthOf(x), widthOf(y))
+      return intType(signed, div ? (float ? 64 : widthOf(x)) : Math.max(maxW, Math.min(64, 2 * maxW)))
     },
     div ? (t) => numericOnly(t) || isDecimal(t) : (t) => isInt(t) || bare(t).base === 'Bool',
     0,
@@ -573,7 +575,7 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
     ret: typed('countDigits', U8, (t) => isInt(t) || isDecimal(t) || bare(t).base === 'Bool', 0),
     run: (v, a) => {
       const t = bare((a[0] as Arg).type)
-      const n = isDecimal(t) ? BigInt(Math.round(Math.abs(Number(v[0])) * 10 ** decimalScale(t))) : big(v[0])
+      const n = isDecimal(t) ? scaleRound(toNumber(v[0]), decimalScale(t)) : big(v[0])
       return String(n < 0n ? -n : n).length
     },
   },

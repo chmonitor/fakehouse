@@ -1070,6 +1070,23 @@ function tTest(welch: boolean): AggDef {
 AGGREGATES.studentTTest = tTest(false)
 AGGREGATES.welchTTest = tTest(true)
 
+// Stochastic regression aggregates: target and at least one feature. Before 24 a short argument
+// list is a plain count mismatch (42), later it is TOO_FEW_ARGUMENTS_FOR_FUNCTION (35).
+const stochasticRegression = (name: string): AggDef => ({
+  a: 'xx*',
+  ret: (args, _params, env) => {
+    if (args.length < 2)
+      throw new CHError(
+        Number.parseInt(env?.version ?? '', 10) < 24 ? 42 : 35,
+        `Aggregate function ${name} requires at least two arguments: target and model's parameters`
+      )
+    throw new CHError(48, `fakehouse does not implement aggregate function ${name}`)
+  },
+  run: () => null,
+})
+AGGREGATES.stochasticLinearRegression = stochasticRegression('stochasticLinearRegression')
+AGGREGATES.stochasticLogisticRegression = stochasticRegression('stochasticLogisticRegression')
+
 AGGREGATES.studentTTestOneSample = {
   a: 'x*',
   ret: (args) => {
@@ -1088,25 +1105,40 @@ AGGREGATES.studentTTestOneSample = {
 
 AGGREGATES.analysisOfVariance = {
   a: 'xx',
-  ret: () => T('Tuple(f_statistic Float64, p_value Float64)'),
+  ret: (args) => {
+    // The group key must be a native unsigned integer (up to 64 bits).
+    const g = bare(args[1] as CHType)
+    if (!isInt(g) || !isUnsigned(g) || (INT_BITS[g.base] ?? 64) > 64)
+      throw new CHError(36, 'Second argument of aggregate function analysisOfVariance should be a native unsigned integer')
+    return T('Tuple(f_statistic Float64, p_value Float64)')
+  },
   run: (rows) => {
-    const groups = new Map<string, number[]>()
+    // The server keeps per-group count, sum and sum of squares and does the variance in one
+    // pass, so huge values cancel to zero rather than to the true small F.
+    const groups = new Map<number, [number, number, number]>()
+    let sum = 0
     for (const r of rows) {
-      const k = valueKey(r[1])
-      const g = groups.get(k) ?? (groups.set(k, []).get(k) as number[])
-      g.push(toNumber(r[0]))
+      const x = toNumber(r[0])
+      const k = toNumber(r[1])
+      if (!(k >= 0 && k < 1048576))
+        throw new CHError(36, 'Too many groups for analysis of variance (should be no more than 1048576, got at least one group with a bigger index)')
+      sum += x
+      const g = groups.get(k) ?? [0, 0, 0]
+      g[0]++
+      g[1] += x
+      g[2] += x * x
+      groups.set(k, g)
     }
-    const all = rows.map((r) => toNumber(r[0]))
-    const grand = all.reduce((s, x) => s + x, 0) / all.length
+    if (groups.size < 2) throw new CHError(36, 'There should be more than one group to calculate f-statistics')
     let ssb = 0
     let ssw = 0
-    for (const g of groups.values()) {
-      const m = g.reduce((s, x) => s + x, 0) / g.length
-      ssb += g.length * (m - grand) ** 2
-      for (const x of g) ssw += (x - m) ** 2
+    for (const [c, s, q] of groups.values()) {
+      ssb += (s * s) / c
+      ssw += q - (s * s) / c
     }
+    ssb -= (sum * sum) / rows.length
     const d1 = groups.size - 1
-    const d2 = all.length - groups.size
+    const d2 = rows.length - groups.size
     const f = ssb / d1 / (ssw / d2)
     // The F CDF is I_{d1 f/(d1 f + d2)}(d1/2, d2/2).
     const p = 1 - incBeta(d1 / 2, d2 / 2, (d1 * f) / (d1 * f + d2))
@@ -1135,7 +1167,7 @@ for (const s of (
       'distinctDynamicTypes/d distinctJSONPaths/d ' +
       'distinctJSONPathsAndTypes/d groupArrayIntersect/a sumMapFiltered/mm* sumMapFilteredWithOverflow/mm* sumMapWithOverflow/mm* sumMappedArrays/mm* ' +
       'minMappedArrays/mm* maxMappedArrays/mm* lagInFrame/x*# leadInFrame/x*# row_number/x*# lag/x*# lead/x*# cume_dist/x*# percentRank/x*# ntile/x# nth_value/xx# ' +
-      'nonNegativeDerivative/xx# rank/# denseRank/# stochasticLinearRegression/xx* stochasticLogisticRegression/xx* deltaSumTimestamp/nx gini/n ' +
+      'nonNegativeDerivative/xx# rank/# denseRank/# deltaSumTimestamp/nx gini/n ' +
       'estimateCompressionRatio approx_top_k  ' +
       '' +
       '' +

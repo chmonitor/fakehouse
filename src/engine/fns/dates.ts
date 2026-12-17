@@ -140,9 +140,12 @@ function fromCompact(name: string, kind: string): ScalarDef {
     run: (v, a, _r, env) => {
       const raw = toNumber(v[0])
       if (!Number.isFinite(raw)) throw new CHError(36, `Argument of function ${name} must be finite`)
-      // The date part is the nearest integer; the leftover fraction stays as sub-second ticks.
-      const n = time ? Math.round(raw) : Math.trunc(raw)
-      const frac = time && dt64 ? raw - n : 0
+      // Before 26, DateTime64 answers an impossible date as 1900-01-01 with the sub-second part
+      // complemented; 26 adds the signed fraction, so the date can fall before 1900.
+      const complement = dt64 && major(env) < 26
+      // The date part is the integer part; without `complement` the nearest one, with its signed fraction.
+      const n = time && !complement ? Math.round(raw) : Math.trunc(raw)
+      const frac = time && dt64 && !complement ? raw - n : 0
       const ymdN = time ? Math.floor(n / 1e6) : n
       const year = Math.floor(ymdN / 10000)
       // Before 26 the date tables cover 1900..2299; outside that the result is the epoch.
@@ -154,9 +157,21 @@ function fromCompact(name: string, kind: string): ScalarDef {
       const s = hms % 100
       const ok = days !== null && (!time || (h < 24 && mi < 60 && s < 60)) && (kind !== 'Date' || (days >= 0 && days <= 65535))
       if (!kind.startsWith('DateTime')) return ok ? days : 0
-      if (!ok) return dt64 ? ZERO64 + frac : 0
-      const r = unlocal((days as number) * DAY + h * 3600 + mi * 60 + s, (a[dt64 ? 2 : 1]?.value as string) ?? env.tz)
-      return dt64 ? r + frac : Math.min(Math.max(r, 0), 4294967295)
+      if (!ok) {
+        if (!dt64) return 0
+        if (!complement) return ZERO64 + frac
+        const ms = ((Math.round((n - raw) * 1000) % 1000) + 1000) % 1000
+        return ZERO64 + ms / 1000
+      }
+      let r = unlocal((days as number) * DAY + h * 3600 + mi * 60 + s, (a[dt64 ? 2 : 1]?.value as string) ?? env.tz)
+      if (!dt64) return Math.min(Math.max(r, 0), 4294967295)
+      if (!complement) return r + frac
+      let ms = Math.round((raw - n) * 1000)
+      if (ms >= 1000) {
+        ms -= 1000
+        r += 1
+      }
+      return r + ms / 1000
     },
   }
 }

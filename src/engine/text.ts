@@ -1,6 +1,6 @@
 /** Plain-text rendering of values (toString semantics and text formats). */
 
-import { bare, type CHType, decimalScale, dt64Precision, inner, isNullable, time64Scale, tupleElements, typeTimezone } from '../types'
+import { bare, type CHType, decimalScale, dt64Precision, enumValues, inner, isNullable, time64Scale, tupleElements, typeTimezone } from '../types'
 import { formatDate, formatDateTime, formatDateTime64, formatTime } from './values'
 
 export function floatText(v: number, float32 = false): string {
@@ -81,9 +81,13 @@ export function valueText(v: unknown, t: CHType, tz: string, nested = false): st
     case 'UUID':
     case 'IPv4':
     case 'IPv6':
-    case 'Enum8':
-    case 'Enum16':
       return quoteIf(String(v), nested)
+    case 'Enum8':
+    case 'Enum16': {
+      // Enum values may be held as the underlying number; print the member's name.
+      if (typeof v === 'number') for (const [name, n] of enumValues(b)) if (n === v) return quoteIf(name, nested)
+      return quoteIf(String(v), nested)
+    }
     default:
       if (typeof v === 'number' && !Number.isInteger(v)) return floatText(v)
       return String(v)

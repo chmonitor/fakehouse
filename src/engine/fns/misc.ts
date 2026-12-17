@@ -450,7 +450,8 @@ function wktOf(v: unknown, t: CHType): string {
       const off = v[at] as number[] | undefined
       if (off && (off.length !== at + 1 || off.some((x) => x < 0))) throw new CHError(36, `Invalid partial offsets for function ${name}`)
       const en = elem(a[1] as Arg).base.startsWith('Enum') ? enumValues(elem(a[1] as Arg)) : null
-      const pos = (x: unknown) => (en ? (en.get(x as string) as number) : Number(x)) > 0
+      // Enum labels may arrive as their name or as the underlying number.
+      const pos = (x: unknown) => (en && typeof x === 'string' ? (en.get(x) as number) : Number(x)) > 0
       const by = s.map((_, i) => i).sort((i, j) => (s[j] as number) - (s[i] as number))
       const P = l.filter(pos).length
       let tp = 0

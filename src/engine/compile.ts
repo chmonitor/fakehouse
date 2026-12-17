@@ -17,6 +17,7 @@ import {
   canBeNullable,
   decimalScale,
   defaultValue,
+  enumValues,
   hasInt128,
   hasNullable,
   hasWideInt,
@@ -306,7 +307,12 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     const b = ip6Bytes(String(v))
     return b ? ip6Text(b) : badIp(676)
   }
-  if (t.base.startsWith('Enum') || t.base === 'UUID') return String(v)
+  if (t.base.startsWith('Enum')) {
+    // An enum holds its underlying number; a member name converts to it, and text output prints the name.
+    if (typeof v === 'string') return enumValues(t).get(v) ?? v
+    return v
+  }
+  if (t.base === 'UUID') return String(v)
   if (t.base === 'AggregateFunction' && typeof v === 'string') {
     // The any family's state is a flag byte then the value: 0 empty, 1 has a value, 2 a NULL.
     const st = stateOf(to)

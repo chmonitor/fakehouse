@@ -461,6 +461,18 @@ function arithOne(op: string, x: unknown, xt: CHType, y: unknown, yt: CHType, re
       return wrapBig(op === 'plus' ? bx + by : op === 'minus' ? bx - by : bx * by, ret)
     }
   }
+  // intDiv on integers is exact too, and checks the minimal-signed-number overflow.
+  if (op === 'intDiv' && isInt(ret) && isIntegral(x) && isIntegral(y)) {
+    const bx = BigInt(x as number | bigint)
+    const by = BigInt(y as number | bigint)
+    if (by === 0n) throw new CHError(153, 'Division by zero')
+    const xt = bare((a[0] as Arg).type)
+    if (isInt(xt) && !isUnsigned(xt)) {
+      const bits = INT_BITS[xt.base] ?? 64
+      if (bx === -(1n << BigInt(bits - 1)) && BigInt.asIntN(bits, by) === -1n) throw new CHError(153, 'Division of minimal signed number by minus one')
+    }
+    return wrapBig(bx / by, ret)
+  }
   const p = toNumber(x)
   const q = toNumber(y)
   let r: number
@@ -1799,6 +1811,72 @@ function isEmptyValue(v: unknown, t: CHType): boolean {
   return (Array.isArray(v) ? v.length : str(v).length) === 0
 }
 
+/**
+ * greatCircleAngle: the central angle in degrees. The server's lookup-table algorithm
+ * (greatCircleDistance.cpp) is reproduced exactly: near points (< 13 degrees of longitude)
+ * use a tangent-plane metric, far ones the haversine with interpolated sin/cos/asin tables.
+ */
+const GEO_COS_SIZE = 1024
+const GEO_ASIN_SIZE = 512
+const GEO_TABLES = (() => {
+  const cos = Array.from({ length: GEO_COS_SIZE + 1 }, (_, i) => Math.cos((2 * Math.PI * i) / GEO_COS_SIZE))
+  const asin = Array.from({ length: GEO_ASIN_SIZE + 1 }, (_, i) => Math.asin(Math.sqrt(i / GEO_ASIN_SIZE)))
+  // Squared cosine of the latitude for each of 1025 midpoints from -90 to 90 degrees.
+  const metric = Array.from({ length: GEO_COS_SIZE + 1 }, (_, i) => {
+    const c = Math.cos((i * Math.PI) / GEO_COS_SIZE - Math.PI / 2)
+    return c * c
+  })
+  return { cos, asin, metric }
+})()
+const fastCos = (x: number): number => {
+  let y = Math.abs(x) * (GEO_COS_SIZE / Math.PI / 2)
+  const i0 = Math.trunc(y)
+  y -= i0
+  const i = i0 & (GEO_COS_SIZE - 1)
+  const c = GEO_TABLES.cos
+  return (c[i] as number) + ((c[i + 1] as number) - (c[i] as number)) * y
+}
+const fastSin = (x: number): number => {
+  let y = Math.abs(x) * (GEO_COS_SIZE / Math.PI / 2)
+  const i0 = Math.trunc(y)
+  y -= i0
+  const i = (i0 - GEO_COS_SIZE / 4) & (GEO_COS_SIZE - 1)
+  const c = GEO_TABLES.cos
+  return (c[i] as number) + ((c[i + 1] as number) - (c[i] as number)) * y
+}
+const fastAsinSqrt = (x: number): number => {
+  if (x < 0.122) {
+    const y = Math.sqrt(x)
+    return y + x * y * 0.166666666666666 + x * x * y * 0.075 + x * x * x * y * 0.044642857142857
+  }
+  if (x < 0.948) {
+    const z = x * GEO_ASIN_SIZE
+    const i = Math.trunc(z)
+    const t = GEO_TABLES.asin
+    return (t[i] as number) + ((t[i + 1] as number) - (t[i] as number)) * (z - i)
+  }
+  return Math.asin(Math.sqrt(x))
+}
+const degDiff = (f: number): number => {
+  let x = Math.abs(f)
+  if (x > 180) x = 360 - x
+  return x
+}
+function sphereAngle(lon1: number, lat1: number, lon2: number, lat2: number): number {
+  const latDiff = degDiff(lat1 - lat2)
+  const lonDiff = degDiff(lon1 - lon2)
+  if (lonDiff < 13) {
+    const mid = ((lat1 + lat2 + 180) * GEO_COS_SIZE) / 360
+    const i = Math.trunc(mid) & (GEO_COS_SIZE - 1)
+    const m = GEO_TABLES.metric
+    const kLon = (m[i] as number) + ((m[i + 1] as number) - (m[i] as number)) * (mid - i)
+    return Math.sqrt(latDiff * latDiff + kLon * lonDiff * lonDiff)
+  }
+  const half = Math.PI / 360
+  const a = fastSin(latDiff * half) ** 2 + fastCos(lat1 * (Math.PI / 180)) * fastCos(lat2 * (Math.PI / 180)) * fastSin(lonDiff * half) ** 2
+  return (360 / Math.PI) * fastAsinSqrt(a)
+}
+
 export const FUNCTIONS: Record<string, ScalarDef> = {
   // Families in their own modules; definitions below take precedence.
   ...CONSTANTS_FUNCTIONS,
@@ -2683,7 +2761,23 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (Number.parseInt(env.version, 10) < 24 ? v.some((x) => x === null) : v[0] === null) return null
       const from = v[1] as unknown[]
       const to = v[2] as unknown[]
-      const i = from.findIndex((x) => compareValues(x, v[0]) === 0)
+      // Before 24 an enum source with a string list is an illegal argument combination.
+      if (x.base.startsWith('Enum') && Number.parseInt(env.version, 10) < 24 && bare(inner(bare((a[1] as Arg).type))).base === 'String')
+        throw new CHError(43, 'Illegal type of argument of function transform')
+      let i = from.findIndex((x) => compareValues(x, v[0]) === 0)
+      if (i < 0 && x.base.startsWith('Enum')) {
+        // The source list converts to the enum's type: a name that is not a member is an error,
+        // and a member matches by its number.
+        const vals = enumValues(x)
+        const nums = from.map((f) => {
+          if (typeof f !== 'string') return f
+          const n = vals.get(f)
+          if (n === undefined) throw new CHError(Number.parseInt(env.version, 10) < 24 ? 43 : 691, `Unknown element '${f}' of enum ${typeToString(x)}`)
+          return n
+        })
+        const key = typeof v[0] === 'number' ? v[0] : (vals.get(String(v[0])) ?? v[0])
+        i = nums.findIndex((n) => n === key)
+      }
       if (i >= 0) return to[i]
       return v.length === 4 ? v[3] : v[0]
     },
@@ -3469,6 +3563,20 @@ const MORE_FUNCTIONS: Record<string, ScalarDef> = {
     run: (v, a, _r, env) =>
       Math.floor(toEpochSeconds(v[1], (a[1] as Arg).type, typeTimezone((a[1] as Arg).type) ?? env.tz)) -
       Math.floor(toEpochSeconds(v[0], (a[0] as Arg).type, typeTimezone((a[0] as Arg).type) ?? env.tz)),
+  },
+  greatCircleAngle: {
+    args: [4, 4],
+    ret: (a) => {
+      if (a.length !== 4) throw new CHError(42, `Number of arguments for function greatCircleAngle doesn't match: passed ${a.length}, should be 4`)
+      a.forEach((x, i) => {
+        if (!isInt(x.type) && !isFloat(x.type)) throw illegal('greatCircleAngle', x.type, i + 1)
+      })
+      return F64
+    },
+    run: (v) => {
+      const [lon1, lat1, lon2, lat2] = v.map(toNumber) as [number, number, number, number]
+      return sphereAngle(lon1, lat1, lon2, lat2)
+    },
   },
   greatCircleDistance: {
     args: [4, 4],
