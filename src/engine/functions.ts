@@ -846,6 +846,15 @@ function comparable(a: unknown, at: CHType, b: unknown, bt: CHType, tz: string, 
   }
   if (typeof a === 'boolean') a = a ? 1 : 0
   if (typeof b === 'boolean') b = b ? 1 : 0
+  // FixedString values are stored without their trailing NULs; the server compares the padded bytes.
+  if (typeof a === 'string' && typeof b === 'string') {
+    const width = (t: CHType): number => (bare(t).base === 'FixedString' ? Number((bare(t).args[0] as { lit: string }).lit) : 0)
+    const w = Math.max(width(at), width(bt))
+    if (w) {
+      a = (a as string).padEnd(w, '\0')
+      b = (b as string).padEnd(w, '\0')
+    }
+  }
   // A Bool beside a string reads the string as a Bool ('true'/'1'), not as a number.
   if (ia === 'Bool' && typeof b === 'string') return [a as number, /^(true|1)$/i.test(b.trim()) ? 1 : 0]
   if (ib === 'Bool' && typeof a === 'string') return [/^(true|1)$/i.test(a.trim()) ? 1 : 0, b as number]
@@ -2665,7 +2674,12 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   extractAll: {
     ret: fixed(T('Array(String)')),
-    run: (v) => [...str(v[0]).matchAll(re2(str(v[1]), true))].map((m) => (m.length > 1 ? (m[1] ?? '') : m[0])),
+    run: (v) => {
+      const pattern = str(v[1])
+      // An empty pattern finds no match on the server.
+      if (!pattern) return []
+      return [...str(v[0]).matchAll(re2(pattern, true))].map((m) => (m.length > 1 ? (m[1] ?? '') : m[0]))
+    },
   },
   extractAllGroups: {
     args: [2, 2],
@@ -3743,7 +3757,21 @@ const MORE_FUNCTIONS: Record<string, ScalarDef> = {
   timeSeriesPrometheusValueToString: { ret: oneNum(S), run: (v) => String(toNumber(v[0])) },
   // KQL names for the arithmetic functions; a scalar argument maps over an array.
   // The same arithmetic as modulo, registered under its own name (the old planner names it as written).
-  moduloLegacy: arith('modulo'),
+  moduloLegacy: {
+    ...arith('modulo'),
+    // The legacy result keeps only the right operand's width (moduloLegacy(-199, 200) is Int8).
+    ret: (a, env) => {
+      const x = bare(a[0]?.type as CHType)
+      const y = bare(a[1]?.type as CHType)
+      if (isInt(x) && isInt(y)) return intType(!isUnsigned(x) && x.base !== 'Bool', Math.min(64, bits(y)))
+      return arith('modulo').ret(a, env)
+    },
+    // The legacy remainder is wrapped to that narrower type (-199 % 200 as Int8 is 57).
+    run: (v, a, ret, env) => {
+      const r = arith('modulo').run(v, a, ret, env)
+      return typeof r === 'number' && isInt(ret) ? wrapInt(r, ret) : r
+    },
+  },
   kqlMultiply: arithMap('kqlMultiply', 'multiply'),
   kqlDivide: arithMap('kqlDivide', 'divide', (x, y) => (isInt(x) && isInt(y) ? 'intDiv' : 'divide')),
   divideExact: arithMap('divideExact', 'divide', (x, y) => (isInt(x) && isInt(y) ? 'intDiv' : 'divide')),

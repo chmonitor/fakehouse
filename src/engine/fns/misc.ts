@@ -2078,8 +2078,9 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
     1,
     2
   ),
-  // Weeks start on Monday and 1970-01-01 was a Thursday.
-  toRelativeWeekNum: def('toRelativeWeekNum', 'ts', U32, (v, a, _r, env) => Math.floor((dayNum(v[0], a, env, v[1]) + 3) / 7), 1, 2),
+  // Weeks start on Monday and 1970-01-01 was a Thursday. The server divides as C++ does:
+  // before the epoch a negative quotient truncates toward zero, it does not floor.
+  toRelativeWeekNum: def('toRelativeWeekNum', 'ts', U32, (v, a, _r, env) => Math.trunc((dayNum(v[0], a, env, v[1]) + 3) / 7), 1, 2),
   addMicroseconds: addFraction('addMicroseconds', 1e-6, 6),
   addMilliseconds: addFraction('addMilliseconds', 1e-3, 3),
   toDateTime32: def(

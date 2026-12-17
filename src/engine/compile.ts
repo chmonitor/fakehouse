@@ -1013,9 +1013,14 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
       dateToSecs = meetsMinVersion(sc.s.version, 24, 8) && isDate(left.type) && (isDateTime(rhsEl) || isDateTime64(rhsEl))
       const rows = isArray(t) || isTuple(t) ? (v as unknown[]) : [v]
       if (isDecimal(left.type)) for (const x of rows) checkDecimalOperand(left.type, x)
-      keys = new Set(rows.map(toKey))
-      // A tuple is also one row: (1, 2) IN tuple(1, 2), tuple(tuple(1)) IN tuple(tuple(1)).
-      if (isTuple(t)) keys.add(toKey(v))
+      // An Array tested against an Array whose elements are not arrays compares with the whole
+      // right side: [1, 2] IN [1, 2] is 1 and [1] IN [1, 2] is 0.
+      if (isArray(bare(left.type)) && isArray(t) && !isArray(inner(t))) keys = new Set([toKey(v)])
+      else {
+        keys = new Set(rows.map(toKey))
+        // A tuple is also one row: (1, 2) IN tuple(1, 2), tuple(tuple(1)) IN tuple(tuple(1)).
+        if (isTuple(t)) keys.add(toKey(v))
+      }
     } else dynamic = r
   }
   return {
@@ -1342,6 +1347,17 @@ function compileNode(e: Expr, sc: Scope): Compiled {
       return x.konst ? konst(to, ev({ row: [] })) : { type: to, ev }
     }
     case 'case': {
+      // The old planner folds a literal condition of a searched CASE before typing it.
+      if (!e.base && sc.s.version.major < 24) {
+        let whens = e.whens
+        while (whens.length) {
+          const [w] = whens[0] as [Expr, Expr]
+          if (w.k !== 'lit' || w.v === null) break
+          if (w.v) return compile((whens[0] as [Expr, Expr])[1], sc)
+          whens = whens.slice(1)
+        }
+        if (whens.length !== e.whens.length) return whens.length ? compile({ ...e, whens }, sc) : compile(e.else ?? { k: 'lit', v: null }, sc)
+      }
       const base = e.base ? compile(e.base, sc) : null
       const whenArgs = e.whens.map(([w]) => compile(w, sc))
       const whens = base ? whenArgs.map((w) => compileScalar('equals', [base, w], sc)) : whenArgs
@@ -1492,8 +1508,12 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     if (cc.konst && cv !== null) {
       const chosen = truthy(cv) ? 1 : 2
       const picked = compile(chosen === 1 ? then : els, sc)
-      // Before 24 the old planner folds the whole call, name included.
-      if (Number.parseInt(sc.s.env.version, 10) < 24) return picked
+      // Before 24 the old planner folds the whole call, name included. Only a subquery condition
+      // is folded by name: a constant function call keeps its if() name.
+      if (Number.parseInt(sc.s.env.version, 10) < 24) {
+        if (cond.k === 'subq') noteFoldedIf(e, chosen === 1 ? then : els)
+        return picked
+      }
       let other: Compiled | null = null
       try {
         other = compile(chosen === 1 ? els : then, sc)
@@ -1509,6 +1529,18 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   }
   if (lower === 'multiif') {
     if (e.args.length < 3 || e.args.length % 2 === 0) throw new CHError(42, `Invalid number of arguments for function ${name}`)
+    // The old planner folds a literal condition and analyzes only the chosen branch.
+    if (Number.parseInt(sc.s.env.version, 10) < 24) {
+      let rest = e.args
+      while (rest.length >= 3) {
+        const c = rest[0]
+        if (c?.k !== 'lit' || c.v === null) break
+        if (c.v) return compile(rest[1] as Expr, sc)
+        rest = rest.slice(2)
+      }
+      if (rest.length === 1) return compile(rest[0] as Expr, sc)
+      if (rest !== e.args) return compile({ ...e, args: rest }, sc)
+    }
     const a = e.args.map((x) => compile(x, sc))
     const conds = a.filter((_, i) => i % 2 === 0 && i < a.length - 1)
     const branches = a.filter((_, i) => i % 2 === 1 || i === a.length - 1)
