@@ -51,7 +51,7 @@ import {
   typeToString,
 } from '../types'
 import { type ClickHouseVersion, meetsMinVersion } from '../versions'
-import { AGGREGATES, AggState, aggregateType, type ResolvedAgg, resolveAggregate, runAggregate, stateOf, stateRows } from './aggregates'
+import { AGGREGATES, AggState, aggregateType, checkStateBytes, type ResolvedAgg, resolveAggregate, runAggregate, stateOf, stateRows } from './aggregates'
 import { ip6Bytes, ip6Text } from './fns/convert'
 import { narrow } from './fns/util'
 import { type Arg, CASE_INSENSITIVE, defaultFor, type Env, lookupFunction, rejectsZeroArgs } from './functions'
@@ -358,6 +358,7 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
   if (t.base === 'AggregateFunction' && typeof v === 'string') {
     // The any family's state is a flag byte then the value: 0 empty, 1 has a value, 2 a NULL.
     const st = stateOf(to)
+    if (st) checkStateBytes(v, st.name)
     const def = st?.r.def
     if (
       st &&
@@ -365,11 +366,11 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     ) {
       const arg = st.args[0] as CHType
       const flag = v.length ? v.charCodeAt(0) : 0
-      if (flag === 0) return new AggState([])
-      if (flag === 1) return new AggState([[readStateValue(v.slice(1), arg)]])
+      if (flag === 0) return new AggState([], v)
+      if (flag === 1) return new AggState([[readStateValue(v.slice(1), arg)]], v)
       if (flag === 2) {
         if (!hasNullable(arg)) throw new CHError(117, 'Incorrect data type of argument of aggregate function: NULL in a non-Nullable state')
-        return new AggState([[null]])
+        return new AggState([[null]], v)
       }
     }
   }

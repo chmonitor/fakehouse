@@ -76,6 +76,9 @@ export function valueText(v: unknown, t: CHType, tz: string, nested = false): st
       const vt = inner(b, 1)
       return `{${[...(v as Map<unknown, unknown>)].map(([k, x]) => `${valueText(k, kt, tz, true)}:${valueText(x, vt, tz, true)}`).join(',')}}`
     }
+    case 'AggregateFunction':
+      // A state prints as its serialized bytes, quoted and escaped like a String inside arrays.
+      return quoteIf(String(v), nested)
     case 'String':
     case 'FixedString':
     case 'UUID':

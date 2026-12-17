@@ -47,8 +47,9 @@ import { join } from 'node:path'
 // Raised to 328 KiB for SQL-suite fidelity: analyzer-order subquery numbering, NOT precedence,
 // 64-bit-wrapping integer sums, exact wide CASTs of large literals and binary-literal cast errors.
 // Raised to 329 KiB for old-planner naming rewrites (MySQL aliases, distributive aggregates over
-// arithmetic), FixedString comparison padding and array-literal IN semantics.
-const SCRIPT_GZIP_KIB = 329
+// arithmetic), FixedString comparison padding and array-literal IN semantics,
+// then to 330 KiB for byte-exact aggregate state serialization and state-byte validation.
+const SCRIPT_GZIP_KIB = 330
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -94,7 +95,8 @@ const SCRIPT_GZIP_KIB = 329
 // sums, exact wide CASTs of large literals and binary-literal cast errors.
 // then to 1130 KiB for the old-planner naming rewrites, FixedString comparison padding, the
 // legacy modulo type and array-literal IN semantics.
-const SOURCE_KIB = 1130
+// then to 1137 KiB for byte-exact aggregate state serialization and state-byte validation.
+const SOURCE_KIB = 1137
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

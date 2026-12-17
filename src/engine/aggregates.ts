@@ -32,7 +32,7 @@ import {
 } from '../types'
 import type { Env } from './functions'
 import { sumType, sumWrap, wrapInt } from './functions'
-import { valueText } from './text'
+import { stringBytes, valueText } from './text'
 import { compareValues, rowKey, toNumber, truthy, valueKey } from './values'
 
 /** Incremental state of an aggregate over a sliding window frame. */
@@ -1808,13 +1808,164 @@ export const isAggregateName = (name: string) => resolveAggregate(name) !== null
 
 /** An aggregate function state (-State): the argument rows it has seen, so -Merge and finalizeAggregation can finish it later. */
 export class AggState {
-  constructor(readonly rows: unknown[][]) {}
+  /** text is the state's serialized bytes (as binary string text), what toString and hex print. */
+  constructor(
+    readonly rows: unknown[][],
+    readonly text = ''
+  ) {}
+  toString(): string {
+    return this.text
+  }
+}
+
+/** Bytes as binary string text: bytes above 0x7f become lone low surrogates that stringBytes turns back. */
+const byteText = (bytes: number[]): string => bytes.map((b) => (b < 0x80 ? String.fromCharCode(b) : String.fromCharCode(0xdc00 + b))).join('')
+const varUInt = (n: number): number[] => {
+  const out: number[] = []
+  do {
+    out.push((n & 0x7f) | (n > 0x7f ? 0x80 : 0))
+    n = Math.floor(n / 128)
+  } while (n)
+  return out
+}
+const le = (n: number, width: number): number[] => Array.from({ length: width }, (_, i) => Math.floor(n / 2 ** (8 * i)) & 0xff)
+
+/** Native bytes of one scalar value (integers and strings), for states that embed values. */
+function serializeScalarText(v: unknown, t: CHType): string {
+  const b = bare(t)
+  if (isStringLike(b)) return String(v)
+  const bits = INT_BITS[b.base] ?? 64
+  const n = BigInt.asUintN(bits, BigInt(typeof v === 'boolean' ? +v : Math.trunc(toNumber(v))))
+  return byteText(Array.from({ length: bits / 8 }, (_, i) => Number((n >> BigInt(8 * i)) & 255n)))
+}
+const isStringLike = (t: CHType) => t.base === 'String' || t.base === 'FixedString'
+
+/**
+ * Serialized bytes of an aggregate state, for toString/hex. Only the functions whose
+ * format the oracle pins down are written; anything else has no text.
+ */
+function serializeStateText(r: ResolvedAgg, rows: unknown[][], params: unknown[], args: CHType[], env: Env, n = r.combinators.length): string {
+  if (n === 0) return serializeBaseText(r.base, rows, params, args, env)
+  const outer = r.combinators[n - 1]
+  switch (outer) {
+    case 'State':
+      return serializeStateText(r, rows, params, args, env, n - 1)
+    case 'ForEach': {
+      const width = Math.max(0, ...rows.map((row) => ((row[0] as unknown[]) ?? []).length))
+      const types = args.map((t) => inner(bare(t)))
+      const out = le(width, 8)
+      for (let i = 0; i < width; i++) {
+        const sub = rows.map((row) => (row as unknown[][]).map((a) => a[i])).filter((x) => x[0] !== undefined)
+        out.push(...Array.from(serializeStateText(r, sub, params, types, env, n - 1), (c) => c.charCodeAt(0) & 0xff))
+      }
+      return byteText(out)
+    }
+    default:
+      return serializeStateText(r, rows, params, args, env, n - 1)
+  }
+}
+
+function serializeBaseText(base: string, rows: unknown[][], params: unknown[], args: CHType[], env: Env): string {
+  const major = Number.parseInt(env.version, 10)
+  if (base === 'count') return byteText(varUInt(rows.length))
+  if (base === 'avg') {
+    // Avg keeps the sum then the count: the sum in the argument's accumulator type, the count as a varint.
+    const t = bare(args[0] as CHType)
+    if (!(isInt(t) || t.base === 'Bool')) return ''
+    let sum = 0n
+    for (const row of rows) if (row[0] !== null) sum += typeof row[0] === 'bigint' ? (row[0] as bigint) : BigInt(Math.trunc(toNumber(row[0])))
+    const bits = (INT_BITS[t.base] ?? 64) > 64 ? (INT_BITS[t.base] as number) : 64
+    const wrapped = isUnsigned(t) || t.base === 'Bool' ? BigInt.asUintN(bits, sum) : BigInt.asIntN(bits, sum)
+    const out: number[] = []
+    for (let n = wrapped, i = 0; i < bits / 8; i++, n >>= 8n) out.push(Number(n & 255n))
+    out.push(...varUInt(rows.length))
+    return byteText(out)
+  }
+  if (base === 'sumMap' || base === 'sumMapFiltered' || base === 'sumMapWithOverflow' || base === 'sumMapFilteredWithOverflow') {
+    // The sums as a Map: varint size then each key and its summed value, keys in order.
+    const filter = base.startsWith('sumMapFiltered') ? (params[0] as unknown[]) : null
+    const keyType = inner(bare(args[0] as CHType))
+    const valType = sumType(inner(bare(args[1] as CHType)))
+    const sums = new Map<string, { k: unknown; v: number }>()
+    for (const row of rows) {
+      const keys = row[0] as unknown[]
+      const vals = row[1] as unknown[]
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]
+        if (filter && !filter.some((f) => valueKey(f) === valueKey(k))) continue
+        const id = valueKey(k)
+        const hit = sums.get(id)
+        if (hit) hit.v += toNumber(vals[i])
+        else sums.set(id, { k, v: toNumber(vals[i]) })
+      }
+    }
+    const entries = [...sums.values()].sort((a, b) => compareValues(a.k, b.k))
+    const out: number[] = [...varUInt(entries.length)]
+    for (const e of entries) {
+      out.push(...Array.from(serializeScalarText(e.k, keyType), (c) => c.charCodeAt(0) & 0xff))
+      out.push(...Array.from(serializeScalarText(e.v, valType), (c) => c.charCodeAt(0) & 0xff))
+    }
+    return byteText(out)
+  }
+  if (base === 'uniq') {
+    const arg = args[0]
+    const nullable = arg !== undefined && hasNullable(arg)
+    const hashes: number[] = []
+    for (const row of rows) {
+      if (row[0] === null) continue
+      const h = uniqHash(row[0])
+      // A value hashed another way (strings, floats) is not reproduced: leave the state without text.
+      if (h === null) return ''
+      hashes.push(h)
+    }
+    const distinct = [...new Set(hashes)]
+    // uniq keeps a set of 32-bit hashes: [version 0 from 26.x][flag 0][varint size][hashes].
+    const out: number[] = nullable ? [1] : []
+    if (major >= 26) out.push(0)
+    out.push(0, ...varUInt(distinct.length))
+    for (const h of distinct) out.push(...le(h, 4))
+    return byteText(out)
+  }
+  return ''
 }
 
 /** The rows of a state; anything else (a state cast from bytes) is unreadable to fakehouse. */
 export function stateRows(v: unknown): unknown[][] {
   if (!(v instanceof AggState)) throw new CHError(33, 'Cannot read all data of the aggregate function state')
   return v.rows
+}
+
+/**
+ * Reject state bytes a cast cannot hold, for the functions whose format is known: a
+ * short fixed-width read is CANNOT_READ_ALL_DATA (33) and a huge container size is
+ * TOO_LARGE_ARRAY_SIZE (128), as the server reports them.
+ */
+export function checkStateBytes(v: string, name: string): void {
+  const bytes = stringBytes(v)
+  if (/^topK/.test(name)) {
+    // A version byte and a 64-bit capacity come first.
+    if (bytes.length < 9) throw new CHError(33, 'Cannot read all data of the aggregate function state')
+    return
+  }
+  if (/^minDistinct/.test(name)) {
+    // -Distinct keeps a set: a varint size, then the values. A size past any real array is refused.
+    let n = 0
+    let shift = 1
+    for (let i = 0; i < bytes.length && i < 10; i++) {
+      const b = bytes[i] as number
+      n += (b & 0x7f) * shift
+      shift *= 128
+      if (!(b & 0x80)) break
+    }
+    if (n > 2 ** 32) throw new CHError(128, 'Too large array size')
+    return
+  }
+  if (/^minForEach/.test(name)) {
+    // -ForEach keeps an Array of nested states: its UInt64 size comes first.
+    let n = 0n
+    for (let i = 0; i < Math.min(8, bytes.length); i++) n |= BigInt(bytes[i] as number) << BigInt(8 * i)
+    if (n > 2n ** 32n) throw new CHError(128, 'Too large array size')
+  }
 }
 
 const stateName = (r: ResolvedAgg, n: number, params: unknown[]) =>
@@ -1994,8 +2145,10 @@ export function runAggregate(r: ResolvedAgg, rows: unknown[][], params: unknown[
       const seen = new Set<string>()
       return next(rows.filter((row) => !seen.has(rowKey(row)) && Boolean(seen.add(rowKey(row)))))
     }
-    case 'State':
-      return new AggState(r.combinators[n - 2] === 'Merge' ? rows.flatMap((row) => stateRows(row[0])) : rows)
+    case 'State': {
+      const data = r.combinators[n - 2] === 'Merge' ? rows.flatMap((row) => stateRows(row[0])) : rows
+      return new AggState(data, serializeStateText(r, data, params, args, env, n))
+    }
     case 'Merge': {
       const st = mergeSource(r, n, args)
       return runAggregate(
