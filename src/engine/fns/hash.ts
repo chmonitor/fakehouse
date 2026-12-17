@@ -29,6 +29,11 @@ function fold64(a: bigint, b: bigint): bigint {
   return mul(y, k)
 }
 
+/** Hash128to64 with `a` as the low half: the fold `UniqVariadicHash` applies between arguments. */
+export const hash128to64 = fold64
+/** CityHash64 over raw bytes (the hash uniq's sketches use for String keys). */
+export const cityHash64Bytes = (b: Bytes): bigint => city64(b)
+
 function fmix64(k: bigint): bigint {
   k ^= k >> 33n
   k = mul(k, 0xff51afd7ed558ccdn)
@@ -1097,6 +1102,9 @@ function scalarBytes(x: unknown, t: CHType): Bytes {
   }
   return le(BigInt(typeof x === 'boolean' ? +x : (x as number | bigint)), WIDTH[s] ?? (INT_BITS[s] ?? 64) / 8)
 }
+
+/** The in-memory bytes of one scalar value, as ClickHouse hashes them. */
+export const scalarBytesOf = (x: unknown, t: CHType): Bytes => scalarBytes(x, t)
 
 interface Fam {
   h: Impl
