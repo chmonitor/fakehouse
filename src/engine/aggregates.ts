@@ -11,6 +11,7 @@ import {
   decimalScale,
   defaultValue,
   hasNullable,
+  INT_BITS,
   inner,
   isArray,
   isDecimal,
@@ -20,6 +21,7 @@ import {
   isNumber,
   isTimeLike,
   isTuple,
+  isUnsigned,
   makeNullable,
   parseType,
   stripLC,
@@ -377,7 +379,20 @@ export const AGGREGATES: Record<string, AggDef> = {
   avg: {
     a: 'n',
     ret: () => F64,
-    run: (rows) => (rows.length ? rows.reduce((s, r) => s + toNumber(r[0]), 0) / rows.length : Number.NaN),
+    run: (rows, _p, args) => {
+      if (!rows.length) return Number.NaN
+      const t = bare(args[0] as CHType)
+      // An integer average sums in the server's 64-bit accumulator, which wraps on overflow.
+      if (isInt(t) || t.base === 'Bool') {
+        let sum = 0n
+        for (const r of rows) sum += typeof r[0] === 'bigint' ? (r[0] as bigint) : BigInt(Math.trunc(toNumber(r[0])))
+        const wide = (INT_BITS[t.base] ?? 0) > 64
+        const bits = wide ? (INT_BITS[t.base] as number) : 64
+        const wrapped = isUnsigned(t) || t.base === 'Bool' ? BigInt.asUintN(bits, sum) : BigInt.asIntN(bits, sum)
+        return Number(wrapped) / rows.length
+      }
+      return rows.reduce((s, r) => s + toNumber(r[0]), 0) / rows.length
+    },
   },
   min: minmax(-1),
   max: minmax(1),

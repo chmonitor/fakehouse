@@ -183,9 +183,11 @@ export function tokenize(sql: string): Token[] {
         len = close + doc[0].length - i
       } else {
         const b = bin as RegExpExecArray
-        const digits = b[1]
-          ? (b[2] as string).padStart(Math.ceil((b[2] as string).length / 8) * 8, '0')
-          : (b[3] as string).padStart((b[3] as string).length + ((b[3] as string).length % 2), '0')
+        const raw = b[1] ? (b[2] as string) : (b[3] as string)
+        const size = b[1] ? 8 : 2
+        // A binary literal is an integer: leading zero bits do not count toward its byte length.
+        const bits = b[1] ? raw.replace(/^0+/, '') : raw
+        const digits = bits.padStart(Math.ceil(bits.length / size) * size, '0') || (raw ? '0'.repeat(size) : '')
         const bytes = Uint8Array.from(digits.match(b[1] ? /.{8}/g : /../g) ?? [], (x) => Number.parseInt(x, b[1] ? 2 : 16))
         value = new TextDecoder().decode(bytes)
         if (value.includes('\ufffd')) value = String.fromCharCode(...bytes)

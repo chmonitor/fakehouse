@@ -954,7 +954,7 @@ CONVERT_FUNCTIONS.IPv6CIDRToRange = {
 }
 
 /** UUID bytes (FixedString(16)) and back; variant 2 stores the first three groups little-endian. */
-const swapGroups = (b: number[]) => [...b.slice(0, 4).reverse(), ...b.slice(4, 6).reverse(), ...b.slice(6, 8).reverse(), ...b.slice(8)]
+export const swapGroups = (b: number[]) => [...b.slice(0, 4).reverse(), ...b.slice(4, 6).reverse(), ...b.slice(6, 8).reverse(), ...b.slice(8)]
 CONVERT_FUNCTIONS.UUIDNumToString = {
   ret: (a, env) => {
     need(a)

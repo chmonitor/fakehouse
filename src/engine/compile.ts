@@ -270,6 +270,9 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     if (typeof v === 'string') {
       const s = v.trim()
       const n = Number(s)
+      // A float target also accepts the special spellings NaN and inf.
+      if (isFloat(t) && /^[+-]?(nan|inf(inity)?)$/i.test(s))
+        return /nan/i.test(s) ? Number.NaN : s.startsWith('-') ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY
       if (s === '' || Number.isNaN(n)) {
         // The number readers report a broken leading sign as CANNOT_PARSE_NUMBER, other junk as text.
         if (/^[+-]/.test(s) && !/^[+-]?[0-9]/.test(s)) throw new CHError(72, `Cannot parse number '${v}'`)
@@ -531,6 +534,9 @@ const SUPPORT_DISABLED = new Set([
 /** Functions whose zero-argument call reports NOT_IMPLEMENTED (48) rather than an argument-count error. */
 const ZERO_ARG_NOT_IMPLEMENTED = new Set(['TRANSACTIONLATESTSNAPSHOT', 'TRANSACTIONOLDESTSNAPSHOT'])
 
+/** Functions whose zero-argument call reports ILLEGAL_TYPE_OF_ARGUMENT (43). */
+const ZERO_ARG_ILLEGAL_TYPE = new Set(['MVTENCODEGEOM'])
+
 const zones = new Map<string, boolean>()
 function validZone(tz: string): boolean {
   let ok = zones.get(tz)
@@ -559,6 +565,7 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     if (args.length === 0 && SUPPORT_DISABLED.has(name.toUpperCase())) throw new CHError(344, `Support for function ${name} is disabled`)
     if (args.length === 0 && ZERO_ARG_UNSUPPORTED.has(name.toUpperCase())) throw new CHError(35, `Unsupported method for function ${name}`)
     if (args.length === 0 && ZERO_ARG_NOT_IMPLEMENTED.has(name.toUpperCase())) throw new CHError(48, `Function ${name} is not implemented`)
+    if (args.length === 0 && ZERO_ARG_ILLEGAL_TYPE.has(name.toUpperCase())) throw new CHError(43, `Illegal type of argument of function ${name}`)
     // nested answers UNSUPPORTED_METHOD only in 24.x and 25.x; stem is disabled before 26.
     if (args.length === 0 && /^nested$/i.test(name) && sc.s.version.major >= 24 && sc.s.version.major < 26)
       throw new CHError(35, `Unsupported method for function ${name}`)

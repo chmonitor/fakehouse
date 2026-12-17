@@ -37,6 +37,7 @@ import {
 import type { Arg, Env, ScalarDef } from '../functions'
 import { bytesString } from '../text'
 import { civil, DAY, formatDate, parseDate, parseDateTime, toEpochSeconds, toNumber, tzOffset } from '../values'
+import { swapGroups } from './convert'
 import { DATES_FUNCTIONS, weekOf } from './dates'
 import { H3_CORE } from './h3'
 import {
@@ -1871,8 +1872,17 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   UUIDStringToNum: def(
     'UUIDStringToNum',
     'sn',
-    T('FixedString(16)'),
-    (v) => bytesString(Uint8Array.from((uuidText(v[0])?.replace(/-/g, '') ?? '0'.repeat(32)).match(/../g) ?? [], (h) => Number.parseInt(h, 16))),
+    (a, env) => {
+      // The variant picks the byte order of the whole column, so it must be constant.
+      if (a[1] && !a[1].konst)
+        throw new CHError(Number.parseInt(env?.version ?? '', 10) < 24 ? 69 : 44, 'Second argument of function UUIDStringToNum must be constant')
+      return T('FixedString(16)')
+    },
+    (v) => {
+      const bytes = (uuidText(v[0])?.replace(/-/g, '') ?? '0'.repeat(32)).match(/../g) ?? []
+      const b = bytes.map((h) => Number.parseInt(h, 16))
+      return bytesString(Uint8Array.from(v[1] === 2 ? swapGroups(b) : b))
+    },
     1,
     2
   ),

@@ -256,11 +256,22 @@ const age: ScalarDef = {
     }
     const size = UNIT_SECONDS[unit]
     if (!size || (size < 1 && major(env) < 24)) throw new CHError(36, `Function age does not support '${unit}' unit`)
+    // Sub-second units count the unit boundaries between the values, exactly, in integer ticks:
+    // .299999 to the next second crosses 701 millisecond boundaries, not 700.
+    if (size < 1) {
+      const ns = (val: unknown, t: CHType) => {
+        const p = bare(t).base === 'DateTime64' ? dt64Precision(t) : 0
+        return BigInt(Math.round(toEpochSeconds(val, t, tz) * 10 ** p)) * 10n ** BigInt(9 - p)
+      }
+      const unitNs = BigInt(Math.round(size * 1e9))
+      const span = ns(v[2], (a[2] as Arg).type) - ns(v[1], (a[1] as Arg).type)
+      const q = span / unitNs
+      // BigInt division truncates; the server's count is a floor.
+      return Number(span < 0n && span % unitNs !== 0n ? q - 1n : q)
+    }
     // 23.3 drops the sub-second part of both values (truncating, not flooring) before subtracting.
     const whole = major(env) < 24 ? Math.trunc : (n: number) => n
-    const q = (whole(y) - whole(x)) / size
-    // DateTime64 values are floats: 5.1 s / 1 ms can come out as 5099.9999.
-    return Math.trunc(size < 1 ? Math.round(q * 1e3) / 1e3 : q)
+    return Math.trunc((whole(y) - whole(x)) / size)
   },
 }
 

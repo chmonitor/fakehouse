@@ -24,8 +24,11 @@ import { join } from 'node:path'
 // morton range masks and the color-conversion constants,
 // then to 311 KiB for SQL-suite fidelity: version-aware locate/least-greatest/dateDiff and DateTime64
 // subtraction, deltaSumTimestamp, serialization-stream names, IPv4-to-number conversions, mortonDecode,
-// jaro/damerau/base32, natural sort keys and WITH TOTALS parsing.
-const SCRIPT_GZIP_KIB = 311
+// jaro/damerau/base32, natural sort keys and WITH TOTALS parsing,
+// then to 312 KiB for SQL-suite fidelity: intExp saturation, exact dateDiff ticks, wrapping integer avg,
+// byte-wise string functions, binary literals, UUID variants, indexOfAssumeSorted/getSizeOfEnumType
+// and the IPv4/ASOF/table-function argument rules.
+const SCRIPT_GZIP_KIB = 312
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -55,8 +58,9 @@ const SCRIPT_GZIP_KIB = 311
 // comparisons and IN sets, FixedString-preserving functions, CAST/Enum/window naming),
 // then to 992 KiB for the histogram aggregate, Nullable date conversions, compact best-effort parsing,
 // morton range masks, WITH FILL bounds and the color-conversion constants,
-// then to 1015 KiB for the SQL-suite fidelity work listed at the Worker-script budget.
-const SOURCE_KIB = 1015
+// then to 1015 KiB for the SQL-suite fidelity work listed at the Worker-script budget,
+// then to 1023 KiB for the intExp/dateDiff/avg/string-bytes fixes and the new small functions.
+const SOURCE_KIB = 1023
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

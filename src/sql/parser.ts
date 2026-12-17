@@ -434,6 +434,10 @@ export class Parser {
         do j.using.push(this.ident())
         while (this.acceptOp(','))
         if (paren) this.expectOp(')')
+        // ASOF join needs at least the equality key and the asof column: USING with one name is
+        // refused (NOT_IMPLEMENTED in 26.x, a syntax error before).
+        if (j.using && strictness === 'ASOF' && j.using.length < 2)
+          throw new CHError(this.version && compareVersions(this.version, parseVersion('26')) >= 0 ? 48 : 62, 'ASOF JOIN with USING needs two columns')
       }
       s.joins.push(j)
     }

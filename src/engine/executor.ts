@@ -205,6 +205,11 @@ export function resolveTable(ref: TableRef, s: Session, ctes: Map<string, Query>
 
 function constArg(e: Expr | undefined, s: Session): string {
   if (!e) throw new CHError(42, 'Table function requires more arguments')
+  if (e.k === 'star') {
+    // 24.8 reads the asterisk as the constant zero; the other versions reject it.
+    if (s.version.major === 24) return '0'
+    throw new CHError(36, 'Illegal type of argument of table function')
+  }
   if (e.k === 'id') return e.parts.join('.')
   const sc = scopeFor(s, [], new Map(), new Map(), null)
   return String(evalConst(compile(e, sc)))
@@ -219,7 +224,8 @@ function tableFunction(ref: TableRef & { k: 'func' }, s: Session, ctes: Map<stri
       // 23.3 needs at least one argument and takes at most two; the empty and stepped forms came in 24.
       const old = s.version.major < 24
       if (old && (args.length === 0 || args.length > 2)) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${args.length}`)
-      const a = args.map((x) => toNumber(constArg(x, s)))
+      // 24.8 drops an asterisk argument instead of rejecting it.
+      const a = (s.version.major === 24 ? args.filter((x) => x.k !== 'star') : args).map((x) => toNumber(constArg(x, s)))
       const start = a.length > 1 ? (a[0] as number) : 0
       const count = a.length > 1 ? a[1] : a[0]
       const step = a.length > 2 ? (a[2] as number) : 1
@@ -953,6 +959,8 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     })
     // Key sets as bit masks, the first key in the highest bit: ROLLUP drops keys from the right, CUBE walks every subset.
     const n = keys.length
+    // The key mask is a 64-bit word on the server, and JS bitwise operators only cover 32 bits.
+    if (sel.groupMod && n > 32) throw new CHError(161, `Too many keys in GROUP BY ${sel.groupMod} modifier: ${n}`)
     const full = 2 ** n - 1
     const sets =
       sel.groupMod === 'ROLLUP'
@@ -1176,7 +1184,11 @@ function withFill(rows: unknown[][], keys: unknown[][], orderSpec: { o: OrderIte
     }
     let cur = fromC ? toKeyNum(fromC.ev({ row: [] }), fromC.type) : g.length ? toNumber((g[0] as unknown[])[col]) : Number.NaN
     const end = toC ? toKeyNum(toC.ev({ row: [] }), toC.type) : null
-    if (Number.isNaN(cur)) continue
+    // A NaN key cannot be stepped through: keep the rows without filling.
+    if (Number.isNaN(cur)) {
+      out.push(...g)
+      continue
+    }
     const before = (a: number, b: number) => (dir > 0 ? a < b : a > b)
     const inRange = (x: number) => end === null || before(x, end)
     for (const r of g) {

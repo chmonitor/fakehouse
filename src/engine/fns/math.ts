@@ -12,6 +12,7 @@ import {
   isFloat,
   isInt,
   isNumber,
+  isStringType,
   isTuple,
   isUnsigned,
   makeNullable,
@@ -24,7 +25,7 @@ import type { Arg, ScalarDef } from '../functions'
 import { bytesString, stringBytes } from '../text'
 import { compareValues, toNumber } from '../values'
 import { ip6Bytes, ip6Text } from './convert'
-import { F64, narrow } from './util'
+import { enc, F64, narrow } from './util'
 
 /** Every argument must be numeric (Bool included), and there must be exactly `n` of them. */
 function check(fn: string, a: Arg[], n: number) {
@@ -300,17 +301,31 @@ for (const [name, base] of [
       check(name, a, 1)
       return T('UInt64')
     },
-    run: (v, _a, _r, env) => {
+    run: (v, a, _r, env) => {
       const major = Number.parseInt(env.version, 10)
       // 25.8 made NaN an argument error; earlier it fell through to the shift.
       if (Number.isNaN(toNumber(v[0])) && (major > 25 || (major === 25 && Number.parseInt(env.version.split('.')[1] ?? '0', 10) >= 8)))
         throw new CHError(36, `Argument for function ${name} cannot be NaN`)
       if (base === 10n && Number.isNaN(toNumber(v[0]))) return narrow(0n)
-      const n = big(v[0])
+      const x = toNumber(v[0])
       const max = 2n ** 64n - 1n
-      // 2^n: before 25 the shift count wraps modulo 64, 25 gives 0 from 64 up and 26 saturates. 10^n has no entry past 19.
-      if (base === 2n) return narrow(major < 25 ? 1n << BigInt.asUintN(6, n) : n < 0n ? 0n : n >= 64n ? (major < 26 ? 0n : max) : 1n << n)
-      return narrow(n < 0n || n > 19n ? 0n : 10n ** n)
+      // +inf saturates from 25.8; before that it fell through the shift (2^0 = 1) and 10^n gave 0.
+      if (!Number.isFinite(x)) {
+        if (x > 0 && major >= 25) return narrow(max)
+        if (base === 10n) return narrow(0n)
+      }
+      // A negative float is clamped to zero in every version; a negative integer still wraps before 25.
+      if (x < 0 && (base === 10n || isFloat((a[0] as Arg).type))) return narrow(0n)
+      const n = big(v[0])
+      // 2^n: before 25 the shift count wraps modulo 64; 25.8 reads it as a signed 64-bit value and
+      // saturates, and 26.10 saturates but keeps the unsigned value of a UInt64 argument.
+      if (base === 2n) {
+        if (major < 25) return narrow(1n << BigInt.asUintN(6, n))
+        if (major === 25 ? BigInt.asIntN(64, n) < 0n : n < 0n) return narrow(0n)
+        return narrow(n >= 64n ? max : 1n << n)
+      }
+      // 10^n reads its argument as a signed value and saturates at UInt64 from 20 up.
+      return narrow(BigInt.asIntN(64, n) < 0n ? 0n : n > 19n ? max : 10n ** n)
     },
   }
 }
@@ -379,12 +394,29 @@ for (const [name, all] of [
 }
 MATH_FUNCTIONS.bitHammingDistance = {
   ret: (a, env) => {
+    // A string operand compares as bytes and gives UInt64.
+    if (a.length === 2 && (isStringType((a[0] as Arg).type) || isStringType((a[1] as Arg).type))) return T('UInt64')
     check('bitHammingDistance', a, 2)
     // From 24 the result holds one bit per input bit: a 256-bit first argument needs 16 bits.
     return Number.parseInt(env?.version ?? '', 10) >= 24 && bitsOf((a[0] as Arg).type) >= 256 ? T('UInt16') : T('UInt8')
   },
   // Before 24.1 only the low 64-bit limb of a wide type is compared.
   run: (v, a, _r, env) => {
+    // A string is compared byte by byte with the shorter one zero-padded.
+    if (typeof v[0] === 'string' || typeof v[1] === 'string') {
+      const x = enc.encode(typeof v[0] === 'string' ? v[0] : String(v[0]))
+      const y = enc.encode(typeof v[1] === 'string' ? v[1] : String(v[1]))
+      const n = Math.max(x.length, y.length)
+      let bits = 0
+      for (let i = 0; i < n; i++) {
+        let z = (x[i] ?? 0) ^ (y[i] ?? 0)
+        while (z) {
+          bits += z & 1
+          z >>= 1
+        }
+      }
+      return bits
+    }
     const wide = Number.parseInt(env.version, 10) >= 24
     if (!wide) {
       const x = BigInt.asUintN(64, big(v[0]))

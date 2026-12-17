@@ -404,7 +404,18 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
   substringIndex: substringIndex(),
   substringIndexUTF8: substringIndex(true),
   SUBSTRING_INDEX: substringIndex(),
-  repeat: { args: [2, 2], ret: strs('repeat', S, 0), run: (v) => str(v[0]).repeat(Math.max(0, toNumber(v[1]))), lc: true },
+  repeat: {
+    args: [2, 2],
+    ret: strs('repeat', S, 0),
+    run: (v) => {
+      const s = str(v[0])
+      const n = Math.max(0, toNumber(v[1]))
+      // The server refuses a result past max_string_size (16 MiB) instead of exhausting memory.
+      if (!(s.length * n <= 16 * 1024 * 1024)) throw new CHError(131, 'Too large string size')
+      return s.repeat(n)
+    },
+    lc: true,
+  },
   leftPad: pad(true, false),
   rightPad: pad(false, false),
   leftPadUTF8: pad(true, true),
@@ -710,6 +721,8 @@ function sfn(
   return { args, ret: strs(name, ret, ...pos), run: (v, a, _r, env) => run(padFixed(str(v[0]), a[0]), v, a, env) }
 }
 const bytes = (s: string) => enc.encode(s)
+/** The raw bytes of a String value: our strings keep one byte per code unit. */
+const rawBytes = (s: string) => Array.from(s, (c) => c.charCodeAt(0) & 0xff)
 const fromBytes = (b: ArrayLike<number>) => dec.decode(Uint8Array.from(b))
 
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
@@ -907,11 +920,12 @@ define({
     run: (v) => cut(String(v[0]).match(/[A-Za-z]+/g) ?? [], v[1]),
   },
   splitByAlpha: { args: [1, 2], ret: (a) => typed('splitByAlpha', T('Array(String)'), isInt, 1)(a), run: (v) => cut(String(v[0]).split(/[^A-Za-z]+/), v[1]) },
-  stringBytesUniq: sfn('stringBytesUniq', (s) => new Set(bytes(s)).size, U16),
+  // The byte functions see a String's raw bytes, one per code unit here.
+  stringBytesUniq: sfn('stringBytesUniq', (s) => new Set(rawBytes(s)).size, U16),
   stringBytesEntropy: sfn(
     'stringBytesEntropy',
     (s) => {
-      const b = bytes(s)
+      const b = rawBytes(s)
       const counts = new Map<number, number>()
       for (const x of b) counts.set(x, (counts.get(x) ?? 0) + 1)
       let h = 0

@@ -765,6 +765,9 @@ function comparable(a: unknown, at: CHType, b: unknown, bt: CHType, tz: string, 
   }
   if (typeof a === 'boolean') a = a ? 1 : 0
   if (typeof b === 'boolean') b = b ? 1 : 0
+  // A Bool beside a string reads the string as a Bool ('true'/'1'), not as a number.
+  if (ia === 'Bool' && typeof b === 'string') return [a as number, /^(true|1)$/i.test(b.trim()) ? 1 : 0]
+  if (ib === 'Bool' && typeof a === 'string') return [/^(true|1)$/i.test(a.trim()) ? 1 : 0, b as number]
   if (typeof a === 'string' && typeof b === 'number') return [Number(a), b]
   if (typeof a === 'number' && typeof b === 'string') return [a, Number(b)]
   return [a, b]
@@ -837,9 +840,12 @@ function parseTupleText(s: string): unknown[] | null {
 
 function cmp(pred: (c: number) => boolean): ScalarDef {
   return {
-    ret: (a) => {
+    ret: (a, env) => {
       const ta = bare((a[0] as Arg).type)
       const tb = bare((a[1] as Arg).type)
+      // Before 24 a Bool does not compare with a string at all.
+      if (Number.parseInt(env?.version ?? '', 10) < 24 && ((ta.base === 'Bool' && isStringType(tb)) || (tb.base === 'Bool' && isStringType(ta))))
+        throw new CHError(53, `Cannot compare ${typeToString(ta)} with ${typeToString(tb)}`)
       const strIdx = isStringType(ta) ? 0 : isStringType(tb) ? 1 : -1
       if (isTuple(ta) !== isTuple(tb) && strIdx >= 0) {
         const s = a[strIdx] as Arg
@@ -2276,8 +2282,18 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
             : Math.floor((dy + 3) / 7) - Math.floor((dx + 3) / 7)
         return dy - dx
       }
-      if (size >= 1) return Math.floor(y / size) - Math.floor(x / size)
-      return Math.round((y - x) * (unit === 'nanosecond' ? 1e9 : unit === 'microsecond' ? 1e6 : 1e3))
+      // 23.3 divides each value truncating, so -0.877 to 9.123 counts 9 seconds; from 24.8 it is 10 (floor).
+      if (size >= 1)
+        return env && Number.parseInt(env.version, 10) < 24 ? Math.trunc(y / size) - Math.trunc(x / size) : Math.floor(y / size) - Math.floor(x / size)
+      // Sub-second units arrived in 24.x. Each value is divided in integer ticks (truncating),
+      // then the two quotients are subtracted: that counts the boundaries the server counts.
+      if (env && Number.parseInt(env.version, 10) < 24) throw new CHError(36, `Function dateDiff does not support '${raw}' unit`)
+      const ns = (val: unknown, t: CHType) => {
+        const p = bare(t).base === 'DateTime64' ? dt64Precision(t) : 0
+        return BigInt(Math.round(toEpochSeconds(val, t, tz) * 10 ** p)) * 10n ** BigInt(9 - p)
+      }
+      const unitNs = BigInt(Math.round(size * 1e9))
+      return Number(ns(v[2], yt) / unitNs - ns(v[1], xt) / unitNs)
     },
   },
   timezone: { ret: fixed(S), run: (_v, _a, _r, env) => env.tz },
@@ -2896,8 +2912,10 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         throw new CHError(43, 'Arguments of function range cannot be Nullable')
       // Only integers up to 64 bits are accepted; 128/256-bit arguments are an illegal column.
       if (a.some((x) => /^U?Int(128|256)$/.test(bare(x.type).base))) throw new CHError(44, 'Illegal type of argument of function range')
-      const t = supertype(a.map((x) => bare(x.type)))
-      if (!t || !a.every((x) => isInt(x.type) || bare(x.type).base === 'Bool')) throw illegal('range', (a.find((x) => !isInt(x.type)) ?? (a[0] as Arg)).type)
+      // An IPv4 address is its UInt32 everywhere a number is expected.
+      const norm = (x: Arg) => (bare(x.type).base === 'IPv4' ? T('UInt32') : x.type)
+      const t = supertype(a.map((x) => bare(norm(x))))
+      if (!t || !a.every((x) => isInt(norm(x)) || bare(x.type).base === 'Bool')) throw illegal('range', (a.find((x) => !isInt(norm(x))) ?? (a[0] as Arg)).type)
       return { base: 'Array', args: [t] }
     },
     run: (v, a, ret) => {
@@ -2907,7 +2925,9 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
           throw new CHError(36, 'Arguments of function range cannot be Nullable')
         return null
       }
-      const [s, e, step] = (v.length === 1 ? [0, v[0], 1] : [v[0], v[1], v[2] ?? 1]).map((x) => BigInt(x as bigint))
+      // An IPv4 value is a dotted quad; it counts as its UInt32.
+      const asBig = (x: unknown) => (typeof x === 'string' ? BigInt(x.split('.').reduce((s, p) => s * 256 + Number(p), 0)) : BigInt(x as bigint))
+      const [s, e, step] = (v.length === 1 ? [0, v[0], 1] : [v[0], v[1], v[2] ?? 1]).map(asBig)
       if (!step) throw new CHError(36, 'The third argument of function range must not be zero')
       const n = (e as bigint) > (s as bigint) ? ((e as bigint) - (s as bigint) + (step as bigint) - 1n) / (step as bigint) : 0n
       if (n > 100000000n)
@@ -3925,6 +3945,44 @@ for (const unit of ['Nanosecond', 'Microsecond', 'Millisecond', 'Second', 'Minut
 }
 FUNCTIONS.substr = FUNCTIONS.substring as ScalarDef
 FUNCTIONS.mid = FUNCTIONS.substring as ScalarDef
+FUNCTIONS.getSizeOfEnumType = {
+  args: [1, 1],
+  ret: (a) => {
+    const t = bare((a[0] as Arg).type)
+    if (t.base === 'Enum8') return T('UInt8')
+    if (t.base === 'Enum16') return T('UInt16')
+    throw new CHError(43, `Illegal type ${typeToString(t)} of argument of function getSizeOfEnumType`)
+  },
+  run: (_v, a) => enumValues(bare((a[0] as Arg).type)).size,
+}
+FUNCTIONS.indexOfAssumeSorted = {
+  args: [2, 2],
+  ret: (a) => {
+    if (!isArray((a[0] as Arg).type)) throw new CHError(43, `Illegal type ${typeToString((a[0] as Arg).type)} of argument of function indexOfAssumeSorted`)
+    // The needle must share a type with the array elements.
+    if (!supertype([inner(bare((a[0] as Arg).type)), (a[1] as Arg).type])) throw new CHError(169, 'Bad type of field in function indexOfAssumeSorted')
+    return T('UInt64')
+  },
+  run: (v) => {
+    const arr = v[0] as unknown[]
+    let lo = 0
+    let hi = arr.length
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (compareValues(arr[mid], v[1]) < 0) lo = mid + 1
+      else hi = mid
+    }
+    return lo < arr.length && compareValues(arr[lo], v[1]) === 0 ? lo + 1 : 0
+  },
+}
+// SQL-standard spelling, resolved in any case from 24.8 (23.3 does not know it).
+FUNCTIONS.current_timestamp = {
+  ...(FUNCTIONS.now as ScalarDef),
+  run: (v, a, r, env) => {
+    if (Number.parseInt(env.version, 10) < 24) throw new CHError(46, 'Unknown function current_timestamp')
+    return (FUNCTIONS.now as ScalarDef).run(v, a, r, env)
+  },
+}
 FUNCTIONS.lcase = FUNCTIONS.lower as ScalarDef
 FUNCTIONS.ucase = FUNCTIONS.upper as ScalarDef
 FUNCTIONS.replace = FUNCTIONS.replaceAll as ScalarDef
@@ -3963,6 +4021,7 @@ export const CASE_INSENSITIVE = new Set([
   'least',
   'greatest',
   'now',
+  'current_timestamp',
   'today',
   'yesterday',
   'position',
