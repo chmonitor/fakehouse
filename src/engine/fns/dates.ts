@@ -87,12 +87,18 @@ function startOfDate(unit: string, last = false): ScalarDef {
   const name = `to${last ? 'LastDayOf' : 'StartOf'}${unit}`
   const week = unit === 'Week'
   return {
-    ret: (a) => {
+    ret: (a, env) => {
       sig(name, a, 1, week ? 3 : 2)
       check(name, a, 0, 'time')
       if (week) check(name, a, 1, 'num')
       check(name, a, week ? 2 : 1, 'tz')
-      return T(bare((a[0] as Arg).type).base === 'Date32' ? 'Date32' : 'Date')
+      const base = bare((a[0] as Arg).type).base
+      // The week functions always answer Date; 23.3's toLastDayOfWeek has no Date32 overload.
+      if (week) {
+        if (last && base === 'Date32' && env && major(env) < 24) throw new CHError(46, `Unknown function ${name}`)
+        return T('Date')
+      }
+      return T(base === 'Date32' ? 'Date32' : 'Date')
     },
     run: (v, a, r, env) => {
       const day =
@@ -276,6 +282,8 @@ const dateTrunc: ScalarDef = {
     if (START[u[0]?.toUpperCase() + u.slice(1)]) return T(wide(t) && !(old && base === 'DateTime64') ? 'Date32' : 'Date')
     if (!UNIT_SECONDS[u]) throw new CHError(36, `Unknown value '${u}' of first argument of function dateTrunc`)
     if (isDate(t) && (UNIT_SECONDS[u] as number) < DAY) throw wrong('dateTrunc', 1)
+    // Sub-second units need DateTime64; a plain DateTime is too coarse (23.3 rejects the unit's case first).
+    if (isDateTime(t) && (UNIT_SECONDS[u] as number) < 1 && (!env || major(env) >= 24)) throw wrong('dateTrunc', 1)
     const tzName = zn ?? typeTimezone(t)
     if (UNIT_SECONDS[u] < 1) return T(`DateTime64(${u[0] === 'n' ? 9 : u.startsWith('mic') ? 6 : 3}${tzName ? `, '${tzName}'` : ''})`)
     if (base === 'DateTime64' && old) return dtType(tzName)
@@ -302,7 +310,14 @@ const dateTrunc: ScalarDef = {
 }
 
 /** MySQL week algorithm: [year the week belongs to, week number] of a day number; ClickHouse's modes 0-9. */
-function weekOf(n: number, mode: number): [number, number] {
+export function weekOf(n: number, mode: number): [number, number] {
+  // Modes 8 and 9: the week containing January 1 is week 1, and the week's last day names its year.
+  if (mode >= 8) {
+    const start = n - mod(n + (mode & 1 ? 3 : 4), 7)
+    const end = start + 6
+    const y = ymd(end)[0]
+    return [y, Math.floor((end - utcDay(y, 0, 1)) / 7) + 1]
+  }
   const mon = mode & 1
   const fw = (mode & 4) ^ (mon ? 0 : 4)
   const [y0, m0, d0] = ymd(n)
@@ -1223,7 +1238,8 @@ DATES_FUNCTIONS.MAKEDATE = {
       sig(name, a, 2, 2)
       check(name, a, 0, 'time')
       check(name, a, 1, 'num')
-      if (field > 2 && isDate((a[0] as Arg).type)) throw wrong(name, 0)
+      // A clock field of a Date answers a DateTime (the date at midnight, then the field).
+      if (field > 2 && isDate((a[0] as Arg).type)) return T('DateTime')
       return bare((a[0] as Arg).type)
     },
     run: (v, a, _r, env) => {
@@ -1236,8 +1252,12 @@ DATES_FUNCTIONS.MAKEDATE = {
       f[field] = Math.trunc(toNumber(v[1])) - (field === 1 ? 1 : 0)
       const local = utcDay(f[0] as number, f[1] as number, f[2] as number) * DAY + (f[3] as number) * 3600 + (f[4] as number) * 60 + (f[5] as number)
       const day = local / DAY
-      // A Date outside its range is the zero date.
-      return isDate(t) ? (bare(t).base === 'Date' && !(day >= 0 && day <= 65535) ? 0 : day) : unlocal(local, tz) + (s - Math.floor(s))
+      if (isDate(t) && field <= 2) {
+        // A Date outside its range is the zero date.
+        return bare(t).base === 'Date' && !(day >= 0 && day <= 65535) ? 0 : day
+      }
+      const out = unlocal(local, tz)
+      return out + (s - Math.floor(s))
     },
   }
 })

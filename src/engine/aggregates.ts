@@ -919,6 +919,16 @@ for (const s of (
   }
 }
 
+/** histogram has no default bucket count: a call without its parameter is an arity error. */
+AGGREGATES.histogram = {
+  a: 'x',
+  ret: (_args, params) => {
+    if (params.length !== 1) throw new CHError(42, "Number of arguments for aggregate function histogram doesn't match: the bucket count is required")
+    throw new CHError(48, 'fakehouse does not implement aggregate function histogram')
+  },
+  run: () => null,
+}
+
 /** topK and topKWeighted: the most frequent values (by count or summed weight), ties in first-seen order. */
 function topK(weighted: boolean): AggDef {
   return {

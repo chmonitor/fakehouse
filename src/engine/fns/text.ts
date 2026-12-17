@@ -534,6 +534,11 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
     args: [1, 1],
     ret: (a, env) => {
       const t = bare((a[0] as Arg).type)
+      if (t.base === 'FixedString') {
+        // 23.3 has no FixedString overload; later ones count bits in a UInt16.
+        if (Number.parseInt(env?.version ?? '', 10) < 24) throw new CHError(43, 'Illegal type FixedString of argument of function bitCount')
+        return T('UInt16')
+      }
       const wide = (INT_BITS[t.base] ?? 0) > 128 && Number.parseInt(env?.version ?? '', 10) >= 24
       return isStringType(t) ? U64 : typed('bitCount', wide ? T('UInt16') : U8, numericOnly, 0)(a)
     },
@@ -787,7 +792,11 @@ function translate(name: string, utf8: boolean): ScalarDef {
   const [split, join] = units(utf8)
   return {
     args: [3, 3],
-    ret: strs(name, S, 0, 1, 2),
+    ret: (a) => {
+      strs(name, S, 0, 1, 2)(a)
+      const t = bare((a[0] as Arg).type)
+      return t.base === 'FixedString' ? t : S
+    },
     // A character of 'from' without a partner in 'to' is deleted; the first mapping of a repeated character wins.
     run: (v, _a, _r, env) => {
       const to = split(str(v[2]))
@@ -1444,8 +1453,10 @@ define({
   arrayFlattenedLength: { args: [1, 1], ret: arrs('arrayFlattenedLength', U64, 0), run: (v) => (v[0] as unknown[]).flat(Number.POSITIVE_INFINITY).length },
   array_position: {
     args: [2, 2],
-    ret: arrs('array_position', makeNullable(U64), 0),
-    run: (v) => 1 + (v[0] as unknown[]).findIndex((x) => valueKey(x) === valueKey(v[1])),
+    // A NULL array keeps the function's own return type, not Nullable(Nothing).
+    nulls: 'skip',
+    ret: (a) => (bare((a[0] as Arg).type).base === 'Nothing' ? makeNullable(U64) : arrs('array_position', makeNullable(U64), 0)(a)),
+    run: (v) => (v[0] === null ? null : 1 + (v[0] as unknown[]).findIndex((x) => valueKey(x) === valueKey(v[1]))),
   },
   regexpPosition: sfn('regexpPosition', (s, v) => s.search(rx(str(v[1]))) + 1, U64, [2, 3], [0, 1]),
   matchCaseInsensitive: sfn('matchCaseInsensitive', (s, v) => (rx(str(v[1]), 'ui').test(s) ? 1 : 0), U8, [2, 2], [0, 1]),

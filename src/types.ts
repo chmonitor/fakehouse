@@ -111,8 +111,20 @@ function canonType(base: string, args: TypeArg[]): CHType {
   if ((base === 'DateTime64' || base === 'Time64') && args.length === 0) return { base, args: [{ lit: '3' }] }
   const p = DECIMAL_PRECISION[base]
   if (p) return { base: 'Decimal', args: [{ lit: p }, args[0] ?? { lit: '0' }] }
-  // Enum values print as 'a' = 1.
-  if (/^Enum(8|16)$/.test(base)) return { base, args: args.map((a) => ('lit' in a ? { lit: a.lit.replace(/^('(?:[^'\\]|\\.)*')\s*=\s*/, '$1 = ') } : a)) }
+  // Enum prints by value: Enum8/16 with `'a' = 1`, and a bare Enum picks its width and numbers names 1, 2, ...
+  if (base === 'Enum' || /^Enum(8|16)$/.test(base)) {
+    const pairs = args.map((a, i) => {
+      if (!('lit' in a)) return null
+      const m = /^('(?:[^'\\]|\\.)*')\s*(?:=\s*(-?\d+))?$/.exec(a.lit.trim())
+      return m ? { name: m[1] as string, value: m[2] === undefined ? i + 1 : Number(m[2]) } : null
+    })
+    if (pairs.every((p) => p !== null)) {
+      const list = (pairs as { name: string; value: number }[]).sort((x, y) => x.value - y.value)
+      const wide = base === 'Enum16' || (base === 'Enum' && list.some((p) => p.value < -128 || p.value > 127))
+      return { base: wide ? 'Enum16' : 'Enum8', args: list.map((p) => ({ lit: `${p.name} = ${p.value}` })) }
+    }
+    return { base, args }
+  }
   if (base.toUpperCase() === 'DECIMAL') return { base: 'Decimal', args: [args[0] ?? { lit: '10' }, args[1] ?? { lit: '0' }] }
   return { base, args }
 }

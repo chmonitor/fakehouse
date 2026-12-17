@@ -37,7 +37,7 @@ import {
 import type { Arg, Env, ScalarDef } from '../functions'
 import { bytesString } from '../text'
 import { civil, DAY, formatDate, parseDate, parseDateTime, toEpochSeconds, toNumber, tzOffset } from '../values'
-import { DATES_FUNCTIONS } from './dates'
+import { DATES_FUNCTIONS, weekOf } from './dates'
 import { H3_CORE } from './h3'
 import {
   H3_AREA_KM2_V3,
@@ -164,6 +164,8 @@ const ENTITIES: Record<string, string> = {
   kscr: '\u{1d4c0}',
   uscr: '\u{1d4ca}',
   sscr: '\u{1d4c8}',
+  nGt: '≫⃒',
+  nLt: '≪⃒',
 }
 const decodeHtml = (s: string) =>
   s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
@@ -1607,7 +1609,7 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   JSONExtractCaseInsensitive: jsonExtract('JSONExtractCaseInsensitive', true),
   ...jsonFamily(),
   // The server prefixes a backslash to these characters (NUL and '-' included, '}' not).
-  regexpQuoteMeta: def('regexpQuoteMeta', 's', S, (v) => (v[0] as string).replace(/[\0|()^$.[?*+{-]/g, '\\$&')),
+  regexpQuoteMeta: def('regexpQuoteMeta', 's', S, (v) => (v[0] as string).replace(/[\0\\|()^$.[?*+{-]/g, '\\$&')),
   JSONArrayLength: def(
     'JSONArrayLength',
     's',
@@ -1712,7 +1714,14 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
     'Tns',
     U32,
     (v, a, _r, env) => {
-      const w = weekIn(v[0], a, toNumber(v[1] ?? 0) | 2, v[2], env)
+      const mode = toNumber(v[1] ?? 0)
+      // Modes 8 and 9 name the week-year themselves (the week containing January 1).
+      if (mode >= 8) {
+        const c = cal(v[0], (a[0] as Arg).type, env, v[2])
+        const [y, w] = weekOf(Math.floor(c.local / DAY), mode)
+        return y * 100 + w
+      }
+      const w = weekIn(v[0], a, mode | 2, v[2], env)
       const c = cal(v[0], (a[0] as Arg).type, env, v[2])
       // A week at the edge of the year can belong to the neighbouring one.
       return (c.y + (c.m === 1 && w >= 52 ? -1 : c.m === 12 && w === 1 ? 1 : 0)) * 100 + w

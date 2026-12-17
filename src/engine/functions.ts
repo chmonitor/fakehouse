@@ -57,6 +57,7 @@ import {
   checkDecimalOperand,
   civil,
   compareValues,
+  constantStringToNumber,
   DAY,
   parseDate,
   parseDateTime,
@@ -759,6 +760,13 @@ function cmp(pred: (c: number) => boolean): ScalarDef {
         throw new CHError(43, `Illegal types ${typeToString(ta)}, ${typeToString(tb)} for comparison`)
       let x = v[0]
       let y = v[1]
+      // A constant string beside a number reads as that number's type.
+      const numStr = isInt(ta) || isFloat(ta) ? (isStringType(tb) ? 1 : -1) : isStringType(ta) && (isInt(tb) || isFloat(tb)) ? 0 : -1
+      if (numStr >= 0 && (a[numStr] as Arg).konst) {
+        const n = constantStringToNumber(String(numStr === 0 ? x : y), numStr === 0 ? tb : ta)
+        if (numStr === 0) x = n
+        else y = n
+      }
       if (isTuple(ta) && isStringType(tb)) y = parseTupleText(String(y)) ?? y
       else if (isStringType(ta) && isTuple(tb)) x = parseTupleText(String(x)) ?? x
       if (isTuple(ta) || isTuple(tb)) {
@@ -773,6 +781,25 @@ function cmp(pred: (c: number) => boolean): ScalarDef {
 }
 
 const str = (v: unknown) => (v === null || v === undefined ? '' : String(v))
+
+/** Number() plus ClickHouse's spellings of the special values (any case, optional sign). */
+function floatFrom(x: unknown): number {
+  if (typeof x !== 'string') return toNumber(x)
+  const t = x.trim().toLowerCase()
+  if (/^[+-]?(inf|infinity)$/.test(t)) return t.startsWith('-') ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY
+  if (/^[+-]?nan$/.test(t)) return Number.NaN
+  return Number(x)
+}
+
+/** startsWith/endsWith: two strings, or an array and its prefix/suffix of elements. */
+function arrayStarts(hay: unknown, needle: unknown, dir: 'starts' | 'ends'): boolean {
+  if (!Array.isArray(hay)) return dir === 'starts' ? str(hay).startsWith(str(needle)) : str(hay).endsWith(str(needle))
+  const h = hay as unknown[]
+  const n = (Array.isArray(needle) ? needle : [needle]) as unknown[]
+  if (n.length > h.length) return false
+  const cut = dir === 'starts' ? h.slice(0, n.length) : h.slice(h.length - n.length)
+  return n.every((x, i) => valueKey(x) === valueKey(cut[i]))
+}
 
 /** Non-empty regular expression matches in a string. */
 function countMatches(flags: string): ScalarDef {
@@ -1857,8 +1884,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v: unknown[], a: Arg[], _r: CHType, env: Env) => valueText(v[0], (a[0] as Arg).type, typeTimezone((a[0] as Arg).type) ?? (str(v[1]) || env.tz)),
     lc: true,
   },
-  toFloat64: { ret: fixed(F64), run: (v) => (typeof v[0] === 'string' ? Number(v[0]) : toNumber(v[0])) },
-  toFloat32: { ret: fixed(T('Float32')), run: (v) => Math.fround(toNumber(v[0])) },
+  toFloat64: { ret: fixed(F64), run: (v) => floatFrom(v[0]) },
+  toFloat32: { ret: fixed(T('Float32')), run: (v) => Math.fround(floatFrom(v[0])) },
   toFloat64OrZero: {
     ret: fixed(F64),
     run: (v) => {
@@ -2143,7 +2170,17 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   lengthUTF8: { ret: fixed(U64), run: (v) => [...str(v[0])].length },
   empty: { ret: fixed(U8), run: (v, a) => (isEmptyValue(v[0], (a[0] as Arg).type) ? 1 : 0) },
   notEmpty: { ret: fixed(U8), run: (v, a) => (isEmptyValue(v[0], (a[0] as Arg).type) ? 0 : 1) },
-  concat: { ret: fixed(S), run: (v, a, _r, env) => v.map((x, i) => (typeof x === 'string' ? x : valueText(x, (a[i] as Arg).type, env.tz))).join(''), lc: true },
+  concat: {
+    ret: (a) => {
+      const ts = a.map((x) => bare(x.type))
+      // Two or more arrays concatenate element-wise; one array is one array argument, joined as text.
+      if (a.length > 1 && ts.every((t) => t.base === 'Array')) return { base: 'Array', args: [supertype(ts.map((t) => inner(t))) ?? T('String')] }
+      return S
+    },
+    run: (v, a, r, env) =>
+      bare(r).base === 'Array' ? (v as unknown[][]).flat() : v.map((x, i) => (typeof x === 'string' ? x : valueText(x, (a[i] as Arg).type, env.tz))).join(''),
+    lc: true,
+  },
   substring: lcString((v) => {
     const s = str(v[0])
     const bytes = new TextEncoder().encode(s)
@@ -2188,12 +2225,16 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (t.base === 'Nothing') return T('Nullable(Nothing)')
       if (t.base === 'Array') return t
       if (t.base === 'Tuple') return { base: 'Tuple', args: [...t.args].reverse() }
+      if (t.base === 'FixedString') return t
       return S
     },
-    run: (v) => {
+    run: (v, a) => {
       const x = v[0]
       if (x === null) return null
       if (Array.isArray(x)) return [...x].reverse()
+      const t = bare((a[0] as Arg).type)
+      // FixedString is N raw bytes: reverse the padded value.
+      if (t.base === 'FixedString') return [...String(x).padEnd(Number((t.args[0] as { lit: string }).lit), '\0')].reverse().join('')
       return [...String(x)].reverse().join('')
     },
   },
@@ -2206,8 +2247,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   replaceRegexpAll: lcString((v) => re2Replace(re2(str(v[1]), true), str(v[0]), str(v[2]), true)),
   position: { ret: fixed(U64), run: (v) => bytePos(str(v[0]), str(v[1]), false) },
   positionCaseInsensitive: { ret: fixed(U64), run: (v) => bytePos(str(v[0]), str(v[1]), true) },
-  startsWith: { ret: fixed(U8), run: (v) => (str(v[0]).startsWith(str(v[1])) ? 1 : 0) },
-  endsWith: { ret: fixed(U8), run: (v) => (str(v[0]).endsWith(str(v[1])) ? 1 : 0) },
+  startsWith: { ret: fixed(U8), run: (v) => (arrayStarts(v[0], v[1], 'starts') ? 1 : 0) },
+  endsWith: { ret: fixed(U8), run: (v) => (arrayStarts(v[0], v[1], 'ends') ? 1 : 0) },
   extract: {
     ret: fixed(S),
     run: (v) => {
@@ -2500,6 +2541,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         return vt
       }
       if (!isArray(t)) throw illegal('arrayElement', (a[0] as Arg).type)
+      // An array of indexes picks several elements.
+      if (isArray((a[1] as Arg).type)) return { base: 'Array', args: [stripLC(inner(t))] }
       return stripLC(inner(t))
     },
     run: (v, a, ret) => {
@@ -2510,9 +2553,16 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         return defaultFor(ret)
       }
       const arr = v[0] as unknown[]
-      const i = toNumber(v[1])
-      const x = i > 0 ? arr[i - 1] : i < 0 ? arr[arr.length + i] : undefined
-      return x === undefined ? defaultFor(ret) : x
+      const pick = (n: number) => {
+        const i = toNumber(n)
+        const x = i > 0 ? arr[i - 1] : i < 0 ? arr[arr.length + i] : undefined
+        return x === undefined ? undefined : x
+      }
+      if (Array.isArray(v[1])) {
+        const el = inner(ret)
+        return (v[1] as unknown[]).map((n) => pick(toNumber(n)) ?? defaultFor(el))
+      }
+      return pick(toNumber(v[1])) ?? defaultFor(ret)
     },
   },
   tupleElement: {

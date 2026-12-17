@@ -202,18 +202,28 @@ export const CONVERT_FUNCTIONS: Record<string, ScalarDef> = {
       else if (typeof x === 'string' && t.base !== 'UUID' && t.base !== 'IPv6') bytes = [...fixedBytes(x, t)]
       else if (typeof x === 'string') bytes = [...x.replace(/-/g, '').matchAll(/../g)].map((m) => Number.parseInt(m[0], 16))
       else {
-        const dec = t.base.startsWith('Decimal')
+        const dec = isDecimal(t)
+        // A Decimal's storage width follows its precision: 32, 64, 128 or 256 bits.
+        const precision = dec ? Number((bare(t).args[0] as { lit: string }).lit) : 0
         const w = isFloat(t)
           ? t.base === 'Float32'
             ? 4
             : 8
           : t.base === 'Date'
             ? 2
-            : t.base === 'Date32' || t.base === 'DateTime' || t.base === 'Decimal32'
+            : t.base === 'Date32' || t.base === 'DateTime'
               ? 4
-              : t.base === 'DateTime64' || dec
+              : t.base === 'DateTime64'
                 ? 8
-                : (INT_BITS[t.base] ?? 8) / 8
+                : dec
+                  ? precision <= 9
+                    ? 4
+                    : precision <= 18
+                      ? 8
+                      : precision <= 38
+                        ? 16
+                        : 32
+                  : (INT_BITS[t.base] ?? 8) / 8
         // Floats and decimals come out in memory (little-endian) byte order, integers and dates most significant byte first.
         const n = isFloat(t) ? floatBits(x as number, w) : BigInt.asUintN(w * 8, toBig(dec ? (x as number) * 10 ** decimalScale(t) : x) ?? 0n)
         const le = isFloat(t) || dec

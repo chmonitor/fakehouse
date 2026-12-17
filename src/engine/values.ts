@@ -8,7 +8,7 @@
  */
 
 import { CHError } from '../errors'
-import { bare, type CHType, decimalScale, dt64Precision, typeTimezone } from '../types'
+import { bare, type CHType, decimalScale, dt64Precision, INT_BITS, isUnsigned, typeTimezone, typeToString } from '../types'
 
 const DAY = 86400
 
@@ -221,6 +221,28 @@ export function valueKey(v: unknown): string {
 }
 
 export const rowKey = (vals: unknown[]) => vals.map(valueKey).join('\u0002')
+
+/**
+ * A constant string read as a number for comparison: text that is not a number is a type
+ * mismatch, and one that does not fit the number's type compares as NaN (every comparison false).
+ */
+export function constantStringToNumber(s: string, t: CHType): number {
+  const b = bare(t)
+  const text = s.trim()
+  const bits = INT_BITS[b.base]
+  if (bits !== undefined) {
+    if (!/^[+-]?\d+$/.test(text)) throw new CHError(53, `Cannot parse string '${s}' as ${typeToString(t)}`)
+    const n = Number(text)
+    const [lo, hi] = isUnsigned(b) ? [0, 2 ** bits - 1] : [-(2 ** (bits - 1)), 2 ** (bits - 1) - 1]
+    return n < lo || n > hi ? Number.NaN : n
+  }
+  const lower = text.toLowerCase()
+  if (/^[+-]?(inf|infinity)$/.test(lower)) return lower.startsWith('-') ? -Infinity : Infinity
+  if (/^[+-]?nan$/.test(lower)) return Number.NaN
+  const n = Number(text)
+  if (Number.isNaN(n)) throw new CHError(53, `Cannot parse string '${s}' as ${typeToString(t)}`)
+  return n
+}
 
 export function toNumber(v: unknown): number {
   if (typeof v === 'number') return v

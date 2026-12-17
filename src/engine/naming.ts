@@ -121,6 +121,8 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
       // a float element turns the integer ones into floats too ([1, 2., 3] is [1., 2., 3.]).
       const floatish = arrayCommon && e.items.some((x) => x.k === 'lit' && typeof x.v === 'number' && (!Number.isInteger(x.v) || /[.eE]/.test(x.raw ?? '')))
       const el = (x: Expr): string => {
+        // Elements print as their common type's values: Bool is 1/0 inside an array.
+        if (x.k === 'lit' && typeof x.v === 'boolean') return x.v ? '1' : '0'
         if (floatish && x.k === 'lit' && typeof x.v === 'number' && Number.isInteger(x.v) && !/[.eE]/.test(x.raw ?? '')) {
           const t = floatText(x.v)
           return /[.eE]/.test(t) ? t : `${t}.`
@@ -160,7 +162,7 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
         const a = e.args[0]
         if (a && a.k === 'cast' && a.e.k === 'lit' && !a.e.alias) {
           const v = a.e.v
-          if (typeof v === 'number') {
+          if (typeof v === 'number' || typeof v === 'bigint') {
             const raw = a.e.raw === undefined ? undefined : a.e.raw.startsWith('-') ? a.e.raw.slice(1) : `-${a.e.raw}`
             return nameOf({ ...a, e: { ...a.e, v: -v, raw } }, sub, old)
           }
@@ -193,7 +195,11 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
       if (!params && /^array$/i.test(name) && (aliasNames || e.args.every(litEl))) return `[${args}]`
       if (!params && /^tuple$/i.test(name) && (aliasNames || (e.args.length !== 1 && e.args.every(litEl)))) return `(${args})`
       const base = `${name}${params}(${args})`
-      return e.over ? `${base} OVER (${windowName(e.over)})` : base
+      if (!e.over) return base
+      // A bare named window prints without parentheses.
+      return e.over.ref && !e.over.partitionBy.length && !e.over.orderBy.length && !e.over.frame
+        ? `${base} OVER ${e.over.ref}`
+        : `${base} OVER (${windowName(e.over)})`
     }
   }
 }
@@ -210,7 +216,10 @@ function castName(e: Expr & { k: 'cast' }, sub: (e: Expr) => string, _old: boole
         ? e.e.raw
         : sub(e.e)
   // From 26.x a wide-integer CAST quotes its literal too (a negative one stays an expression, unquoted).
-  const wide = wideCastQuoted && /^(U?Int)(128|256)$/.test(e.type) && !(e.e.k === 'lit' && typeof e.e.raw === 'string' && e.e.raw.startsWith('-'))
+  const wide =
+    wideCastQuoted &&
+    (/^(U?Int)(128|256)$/.test(e.type) || /^Decimal/.test(e.type)) &&
+    !(e.e.k === 'lit' && typeof e.e.raw === 'string' && e.e.raw.startsWith('-'))
   if (
     (e.op || wide) &&
     (e.e.k === 'lit' || e.e.k === 'tuple' || (e.e.k === 'array' && !hasNull(e.e) && e.e.items.every(isLit))) &&
@@ -218,9 +227,28 @@ function castName(e: Expr & { k: 'cast' }, sub: (e: Expr) => string, _old: boole
     !/^'.*'$/s.test(inner)
   )
     inner = `'${inner.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
-  // The type argument is named as written: an alias or identifier keeps its name, a literal its text.
-  const type = e.typeExpr ? sub(e.typeExpr) : `'${e.type.replace(/[\\']/g, '\\$&')}'`
+  // The type argument is named as written, with ClickHouse's argument separator: an alias or
+  // identifier keeps its name, a literal type gets a space after each comma.
+  const type = e.typeExpr ? sub(e.typeExpr) : `'${spacedType(e.type).replace(/[\\']/g, '\\$&')}'`
   return `CAST(${inner}, ${type})`
+}
+
+/** Type text as the server names it: `, ` between args, outside quoted enum bodies. */
+function spacedType(s: string): string {
+  let out = ''
+  let quoted = false
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i] as string
+    if (quoted && c === '\\') {
+      out += c + (s[i + 1] ?? '')
+      i++
+      continue
+    }
+    if (c === "'") quoted = !quoted
+    out += c
+    if (c === ',' && !quoted && s[i + 1] !== ' ') out += ' '
+  }
+  return out
 }
 
 function windowName(w: NonNullable<(Expr & { k: 'fn' })['over']>): string {

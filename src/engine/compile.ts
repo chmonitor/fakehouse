@@ -54,7 +54,18 @@ import { type Arg, CASE_INSENSITIVE, defaultFor, type Env, lookupFunction, rejec
 import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError, unknownSetting } from './messages'
 import { exprName } from './naming'
 import { valueText } from './text'
-import { checkDecimalOperand, compareValues as cmpForSort, DAY, parseDate, parseDateTime, rowKey, toNumber, truthy, valueKey } from './values'
+import {
+  checkDecimalOperand,
+  compareValues as cmpForSort,
+  constantStringToNumber,
+  DAY,
+  parseDate,
+  parseDateTime,
+  rowKey,
+  toNumber,
+  truthy,
+  valueKey,
+} from './values'
 
 export interface Col {
   name: string
@@ -429,6 +440,9 @@ function evalConst(c: Compiled): unknown {
 
 const serverFunctions = new Map<string, Set<string>>()
 
+/** Aliases the server resolves but system.functions does not list: name → [target, first major version]. */
+const SERVER_FUNCTION_ALIASES: Record<string, [string, number]> = { MAKEDATE: ['makeDate', 24] }
+
 /** Data types whose name never takes parameters (containers and parametric types are not listed). */
 const NO_ARG_TYPES = new Set([...Object.keys(INT_BITS), 'Bool', 'Float32', 'Float64', 'String', 'Date', 'Date32', 'UUID', 'IPv4', 'IPv6', 'Nothing', 'Ring'])
 
@@ -444,7 +458,8 @@ function serverHasFunction(version: string, name: string): boolean {
     set = new Set([...names, ...names.filter((f) => f === f.toUpperCase() || CASE_INSENSITIVE.has(f.toLowerCase())).map((f) => `~${f.toLowerCase()}`)])
     serverFunctions.set(version, set)
   }
-  return set.has(name) || set.has(`~${name.toLowerCase()}`)
+  const alias = SERVER_FUNCTION_ALIASES[name]
+  return set.has(name) || set.has(`~${name.toLowerCase()}`) || (alias !== undefined && Number(version.split('.')[0]) >= alias[1] && set.has(alias[0]))
 }
 
 /** Per function, how often a JavaScript crash was reported as an argument error; scripts/sql-report.ts lists them as engine bugs. */
@@ -462,7 +477,35 @@ function guarded<R>(name: string, nargs: number, f: () => R): R {
 }
 
 /** Functions whose zero-argument call answers UNSUPPORTED_METHOD (35), not an argument-count error. */
-const ZERO_ARG_UNSUPPORTED = new Set(['JSON_EXISTS', 'JSON_QUERY', 'JSON_VALUE'])
+const ZERO_ARG_UNSUPPORTED = new Set([
+  'JSON_EXISTS',
+  'JSON_QUERY',
+  'JSON_VALUE',
+  // Distance/ML functions answer UNSUPPORTED_METHOD for an empty argument list.
+  'L2DISTANCETRANSPOSED',
+  'L2DISTANCETRANSPOSEDQUANTIZED',
+  'COSINEDISTANCETRANSPOSED',
+  'COSINEDISTANCETRANSPOSEDQUANTIZED',
+  'DOTPRODUCTTRANSPOSED',
+  'DOTPRODUCTTRANSPOSEDQUANTIZED',
+  'ARRAYFOLD',
+])
+
+/** Functions whose optional support the recorded server lacks: they answer SUPPORT_IS_DISABLED (344). */
+const SUPPORT_DISABLED = new Set([
+  'DETECTCHARSET',
+  'DETECTLANGUAGE',
+  'DETECTLANGUAGEMIXED',
+  'DETECTLANGUAGEUNKNOWN',
+  'FUZZQUERY',
+  'IPCRYPTDECRYPT',
+  'IPCRYPTENCRYPT',
+  'IPCRYPTPREFIXDECRYPT',
+  'IPCRYPTPREFIXENCRYPT',
+  'LEMMATIZE',
+  'PREDICTXGBOOST',
+  'SYNONYMS',
+])
 
 const zones = new Map<string, boolean>()
 function validZone(tz: string): boolean {
@@ -489,6 +532,7 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     if (args.some((a) => bare(a.type).base === 'Nothing')) return konst(T('Nullable(Nothing)'), null)
     // The real server has it: a call without arguments fails its argument check, anything else is a gap in fakehouse.
     // The JSON path functions report UNSUPPORTED_METHOD rather than an argument count.
+    if (args.length === 0 && SUPPORT_DISABLED.has(name.toUpperCase())) throw new CHError(344, `Support for function ${name} is disabled`)
     if (args.length === 0 && ZERO_ARG_UNSUPPORTED.has(name.toUpperCase())) throw new CHError(35, `Unsupported method for function ${name}`)
     if (args.length === 0) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
     throw new CHError(48, `fakehouse does not implement function ${name}`)
@@ -811,7 +855,12 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
   else if (rhs.k === 'tuple') {
     const items = rhs.items.map((x) => compile(x, sc))
     if (items.every((x) => x.konst)) {
-      const vals = items.map((x) => evalConst(x))
+      const vals = items.map((x, i) => {
+        const v = evalConst(x)
+        // A constant string in a numeric set reads as the left operand's type.
+        const t = (items[i] as Compiled).type
+        return isStringType(t) && (isInt(left.type) || isFloat(left.type)) && typeof v === 'string' ? constantStringToNumber(v, left.type) : v
+      })
       if (isDecimal(left.type)) for (const x of vals) checkDecimalOperand(left.type, x)
       keys = new Set(vals.map((x) => toKey(x)))
       // A parenthesized list is also one tuple row: (1, 2) IN (1, 2).
