@@ -48,8 +48,10 @@ import { join } from 'node:path'
 // 64-bit-wrapping integer sums, exact wide CASTs of large literals and binary-literal cast errors.
 // Raised to 329 KiB for old-planner naming rewrites (MySQL aliases, distributive aggregates over
 // arithmetic), FixedString comparison padding and array-literal IN semantics,
-// then to 330 KiB for byte-exact aggregate state serialization and state-byte validation.
-const SCRIPT_GZIP_KIB = 330
+// then to 330 KiB for byte-exact aggregate state serialization and state-byte validation,
+// then to 331 KiB for getMostSubtype (arrayIntersect element types), constant-column tracking
+// through subquery columns, and the per-version if()/toRelativeWeekNum/toUnixTimestamp rules.
+const SCRIPT_GZIP_KIB = 331
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -95,8 +97,10 @@ const SCRIPT_GZIP_KIB = 330
 // sums, exact wide CASTs of large literals and binary-literal cast errors.
 // then to 1130 KiB for the old-planner naming rewrites, FixedString comparison padding, the
 // legacy modulo type and array-literal IN semantics.
-// then to 1137 KiB for byte-exact aggregate state serialization and state-byte validation.
-const SOURCE_KIB = 1137
+// then to 1137 KiB for byte-exact aggregate state serialization and state-byte validation,
+// then to 1148 KiB for getMostSubtype, constant-column tracking and the per-version
+// if()/toRelativeWeekNum/toUnixTimestamp/concat rules.
+const SOURCE_KIB = 1148
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

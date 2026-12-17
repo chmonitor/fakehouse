@@ -439,7 +439,122 @@ export function supertype(types: CHType[], major = 999): CHType | null {
   return out
 }
 
-/** Remove LowCardinality at every level (aggregate functions see full columns). */
+/**
+ * ClickHouse's getMostSubtype: the most specific type every input converts to
+ * (arrayIntersect uses it for its element type). Null when the server would
+ * throw NO_COMMON_TYPE.
+ */
+export function mostSubtype(types: CHType[], throwIfNothing = false, force = false): CHType | null {
+  const none = (): CHType | null => (throwIfNothing ? null : T('Nothing'))
+  if (types.length === 0) return none()
+  if (types.length === 1) {
+    const only = types[0] as CHType
+    if (throwIfNothing && bare(only).base === 'Nothing') return null
+    return only
+  }
+  const first = types[0] as CHType
+  if (types.every((t) => typeToString(t) === typeToString(first))) return first
+  if (types.some((t) => bare(t).base === 'Nothing')) return none()
+  const all = types.map((t) => bare(t))
+
+  if (all.some((t) => t.base === 'Array')) {
+    if (!all.every((t) => t.base === 'Array')) return none()
+    return {
+      base: 'Array',
+      args: [
+        mostSubtype(
+          all.map((t) => inner(t)),
+          false,
+          force
+        ) ?? T('Nothing'),
+      ],
+    }
+  }
+
+  if (all.some((t) => t.base === 'Tuple')) {
+    if (!all.every((t) => t.base === 'Tuple') || new Set(all.map((t) => t.args.length)).size !== 1) return none()
+    const size = (all[0] as CHType).args.length
+    const els: CHType[] = []
+    for (let i = 0; i < size; i++) {
+      const st = mostSubtype(
+        all.map((t) => tupleElements(t)[i]?.type as CHType),
+        throwIfNothing,
+        force
+      )
+      if (!st) return null
+      els.push(st)
+    }
+    return { base: 'Tuple', args: els }
+  }
+
+  const nullable = types.filter((t) => t.base === 'Nullable')
+  if (nullable.length) {
+    const nested = types.map((t) => (t.base === 'Nullable' ? inner(t) : t))
+    // force: a nullable argument makes the intersection nullable too, even when
+    // another one is not (the result column keeps a null map).
+    if (nullable.length === types.length || force) return makeNullable(mostSubtype(nested, false, force) ?? T('Nothing'))
+    return mostSubtype(nested, throwIfNothing, force)
+  }
+
+  if (all.some((t) => isStringType(t))) {
+    if (!all.every((t) => isStringType(t))) return none()
+    const fixed = all.filter((t) => t.base === 'FixedString')
+    if (fixed.length) {
+      const width = (fixed[0] as CHType).args[0] as { lit: string }
+      if (!fixed.every((t) => (t.args[0] as { lit: string }).lit === width.lit)) return none()
+      return T(`FixedString(${width.lit})`)
+    }
+    return T('String')
+  }
+
+  if (all.some((t) => isTimeLike(t))) {
+    return all.every((t) => isTimeLike(t)) ? T('Date') : none()
+  }
+
+  {
+    let allNumbers = true
+    let minSigned = 0
+    let minUnsigned = 0
+    let minMantissa = 0
+    const minimize = (cur: number, v: number) => (cur === 0 || v < cur ? v : cur)
+    for (const t of all) {
+      const bits = INT_BITS[t.base]
+      if (bits !== undefined) {
+        if (isUnsigned(t)) minUnsigned = minimize(minUnsigned, bits)
+        else minSigned = minimize(minSigned, bits)
+      } else if (t.base === 'Float32') minMantissa = minimize(minMantissa, 24)
+      else if (t.base === 'Float64') minMantissa = minimize(minMantissa, 53)
+      else if (t.base === 'BFloat16') minMantissa = minimize(minMantissa, 8)
+      else allNumbers = false
+    }
+    if (minSigned || minUnsigned || minMantissa) {
+      if (!allNumbers) return none()
+      if (!minSigned && !minUnsigned) return minMantissa <= 8 ? T('BFloat16') : minMantissa <= 24 ? T('Float32') : T('Float64')
+      // Signed and unsigned of the same width: the unsigned type is the more specific one.
+      if (minUnsigned && (!minSigned || minUnsigned <= minSigned)) return intType(false, minUnsigned)
+      return intType(true, minSigned)
+    }
+  }
+
+  if (all.every((t) => isDecimal(t))) {
+    const scale = Math.min(...all.map((t) => decimalScale(t)))
+    const prec = Math.min(...all.map((t) => Number((t.args[0] as { lit: string }).lit)))
+    return T(`Decimal(${prec}, ${scale})`)
+  }
+
+  return none()
+}
+
+/** The in-memory size is fully determined by the type (no value-dependent strings or containers). */
+export function fixedSizeType(t: CHType): boolean {
+  const b = t.base === 'LowCardinality' ? inner(t) : t
+  // A Nullable column costs one byte more when the value is not NULL, except for Nothing (always NULL).
+  if (b.base === 'Nullable') return inner(b).base === 'Nothing'
+  if (b.base === 'String' || b.base === 'Array' || b.base === 'Map') return false
+  if (b.base === 'Tuple') return tupleElements(b).every((e) => fixedSizeType(e.type))
+  return true
+}
+
 export function removeLowCardinality(t: CHType): CHType {
   if (t.base === 'LowCardinality') return removeLowCardinality(inner(t))
   if (!t.args.length) return t

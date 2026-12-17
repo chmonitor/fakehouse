@@ -50,6 +50,7 @@ function sizeOf(v: unknown, t: CHType, mode: number): number {
 // Strings carry a terminator in memory before 25.8.
 const sizeFn = (block: boolean): ScalarDef => ({
   ret: () => T('UInt64'),
+  constTypes: true,
   run: (v, a, _r, env) => {
     const mode = block ? 2 : Number.parseInt(env.version, 10) < 25 ? 1 : 0
     return v.reduce((s: number, x, i) => s + sizeOf(x, (a[i] as Arg).type, mode), 0)

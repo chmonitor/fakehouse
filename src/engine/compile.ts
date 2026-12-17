@@ -19,6 +19,7 @@ import {
   defaultValue,
   enumValues,
   fitsLiteralInt,
+  fixedSizeType,
   hasInt128,
   hasNullable,
   hasWideInt,
@@ -79,6 +80,8 @@ export interface Col {
   quals: string[]
   /** ALIAS columns: selectable by name, left out of `SELECT *`. */
   hidden?: boolean
+  /** A constant column keeps its value: reading it gives a constant expression. */
+  konst?: { value: unknown }
 }
 
 export interface Relation {
@@ -494,8 +497,9 @@ function compileId(e: Expr & { k: 'id' }, sc: Scope): Compiled {
   }
   const idx = lookupColumn(sc, parts)
   if (idx >= 0) {
-    const type = (sc.cols[idx] as Col).type
-    return { type, ev: (c) => c.row[idx] }
+    const col = sc.cols[idx] as Col
+    if (col.konst) return konst(col.type, col.konst.value)
+    return { type: col.type, ev: (c) => c.row[idx] }
   }
   if (parts.length > 1) {
     const base = compileId({ k: 'id', parts: parts.slice(0, -1) }, sc)
@@ -727,6 +731,18 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     return run(vals, plain, ret, (perInstance && rowEnv(c)) || env)
   }
   if (perInstance) return { type: ret, ev }
+  // A function whose result depends only on types (byteSize over fixed-size values)
+  // returns a constant column even when its arguments are not constant.
+  if (!def.stateful && def.constTypes && plain.every((a) => fixedSizeType(a.type)))
+    return konst(
+      ret,
+      run(
+        plain.map((a) => defaultValue(a.type)),
+        plain,
+        ret,
+        env
+      )
+    )
   if (!def.stateful && args.every((a) => a.konst) && !/^(now|now64|rand|rowNumberInAllBlocks|rowNumberInBlock|materialize)$/.test(name)) {
     let value: unknown
     try {
@@ -1054,10 +1070,25 @@ function compileLogical(e: Expr & { k: 'fn' }, sc: Scope, op: 'and' | 'or'): Com
   const nullable = args.some((a) => hasNullable(a.type))
   const bool = args.some((a) => bare(a.type).base === 'Bool')
   const base = bool ? T('Bool') : U8
+  const type = nullable ? makeNullable(base) : base
+  const out = (x: boolean): unknown => (bool ? x : x ? 1 : 0)
+  // A column of Nullable(Nothing) can only hold NULL, so with the other arguments
+  // constant the result is constant too (isConstant(and(arrayJoin([NULL]), 1)) is 1).
+  const nullOnly = (a: Compiled) => (a.type.base === 'Nullable' ? inner(a.type).base === 'Nothing' : bare(a.type).base === 'Nothing')
+  if (args.every((a) => a.konst || nullOnly(a))) {
+    const known = args.map((a) => (a.konst ? { konst: true, v: evalConst(a) } : { konst: false, v: null as unknown }))
+    if (op === 'and') {
+      if (known.some((k) => k.konst && k.v !== null && !truthy(k.v))) return konst(type, out(false))
+      if (known.some((k) => !k.konst || k.v === null)) return konst(type, null)
+      return konst(type, out(true))
+    }
+    if (known.some((k) => k.konst && k.v !== null && truthy(k.v))) return konst(type, out(true))
+    if (known.some((k) => !k.konst || k.v === null)) return konst(type, null)
+    return konst(type, out(false))
+  }
   return {
-    type: nullable ? makeNullable(base) : base,
+    type,
     ev: (c) => {
-      const out = (x: boolean): unknown => (bool ? x : x ? 1 : 0)
       let sawNull = false
       for (const a of args) {
         const v = a.ev(c)
@@ -1535,7 +1566,12 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
       let rest = e.args
       while (rest.length >= 3) {
         const c = rest[0]
-        if (c?.k !== 'lit' || c.v === null) break
+        if (c?.k !== 'lit') break
+        // A NULL condition is false: the old planner drops that branch and keeps folding.
+        if (c.v === null) {
+          rest = rest.slice(2)
+          continue
+        }
         if (c.v) return compile(rest[1] as Expr, sc)
         rest = rest.slice(2)
       }

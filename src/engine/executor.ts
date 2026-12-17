@@ -445,7 +445,9 @@ function valuesTable(args: Expr[], s: Session): Relation {
 
 function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): Relation {
   const right = resolveTable(j.table, s, ctes)
-  const cols = [...left.cols, ...right.cols]
+  // An outer join fills unmatched rows with defaults, so a joined column is not
+  // constant even when the subquery that made it was.
+  const cols = [...left.cols, ...right.cols].map(({ konst, ...c }) => c)
   if (j.kind === 'COMMA' || j.kind === 'CROSS') {
     return { cols, rows: left.rows.flatMap((l) => right.rows.map((r) => [...l, ...r])) }
   }
@@ -1255,7 +1257,28 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     })
     out = idx.map((i) => out[i] as (typeof out)[number])
   }
-  const cols: Col[] = outputs.map((o) => ({ name: o.name, type: o.c.type, quals: [] }))
+  // Merging the result block: columns that share a name must have the same
+  // structure (type, and the same value when constant). ClickHouse reports the
+  // clash as AMBIGUOUS_COLUMN_NAME instead of returning two different columns.
+  for (let i = 0; i < outputs.length; i++) {
+    for (let j = 0; j < i; j++) {
+      const x = outputs[i] as (typeof outputs)[number]
+      const y = outputs[j] as (typeof outputs)[number]
+      if (x.name !== y.name) continue
+      const differs =
+        typeToString(x.c.type) !== typeToString(y.c.type) ||
+        // From 26.10 two constant columns with the same name and type may hold
+        // different values; before that the block merge rejects them.
+        (!meetsMinVersion(s.version, 26, 10) && x.c.konst && y.c.konst && rowKey([x.c.ev({ row: [] })]) !== rowKey([y.c.ev({ row: [] })]))
+      if (differs) throw new CHError(352, `Block structure mismatch in (columns with identical name must have identical structure) stream: column '${x.name}'`)
+    }
+  }
+  const cols: Col[] = outputs.map((o) => ({
+    name: o.name,
+    type: o.c.type,
+    quals: [],
+    ...(o.c.konst ? { konst: { value: o.c.ev({ row: [] }) } } : {}),
+  }))
   let resultRows = out.map((r) => r.vals)
   const fillIdx = orderSpec.findIndex((x) => x.o.fill)
   if (fillIdx >= 0)

@@ -19,7 +19,7 @@ import {
   isTuple,
   isUnsigned,
   makeNullable,
-  stripNullable,
+  mostSubtype,
   supertype,
   T,
   typeToString,
@@ -464,12 +464,31 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
   arrayIntersect: {
     ret: (a) => {
       arrs('arrayIntersect', S, ...a.map((_, i) => i))(a)
-      // The server types the result by the last array, nullable only when every array is.
-      const elems = a.map((x) => inner(bare(x.type)))
-      const last = stripNullable(elems[elems.length - 1] as CHType)
-      return { base: 'Array', args: [elems.every(hasNullable) ? makeNullable(last) : last] }
+      // The server's getReturnTypeImpl: an element type Nothing makes the result
+      // Nothing, arrays made only of NULLs do not narrow it, and the rest is
+      // getMostSubtype (the most specific type every argument converts to).
+      const nested: CHType[] = []
+      let hasNothing = false
+      let hasOnlyNull = false
+      for (const x of a) {
+        const el = inner(bare(x.type))
+        if (bare(el).base === 'Nothing') hasNothing = true
+        else if (el.base === 'Nullable' && inner(el).base === 'Nothing') hasOnlyNull = true
+        else nested.push(el)
+      }
+      if (hasNothing) return { base: 'Array', args: [T('Nothing')] }
+      let el: CHType
+      if (!nested.length) el = hasOnlyNull ? makeNullable(T('Nothing')) : T('Nothing')
+      else {
+        const st = mostSubtype(nested, true)
+        if (!st) throw new CHError(386, `There is no common subtype for types ${nested.map(typeToString).join(', ')}`)
+        el = st
+      }
+      // Only NULL is common with an array of NULLs, and the common type may not hold it.
+      if (hasOnlyNull && !hasNullable(el) && !isNothing(el)) el = T('Nothing')
+      return { base: 'Array', args: [el] }
     },
-    // Before 24 the server walked its hash set backwards for a single array.
+    // Before 24 the server walked its hash set backwards, which reverses the order.
     run: (v, _a, _r, env) => {
       const others = v.slice(1).map((a) => new Set((a as unknown[]).map(valueKey)))
       const seen = new Set<string>()
@@ -479,7 +498,7 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
         seen.add(k)
         return true
       })
-      return v.length === 1 && Number.parseInt(env.version, 10) < 24 ? out.reverse() : out
+      return Number.parseInt(env.version, 10) < 24 ? out.reverse() : out
     },
   },
   arrayCompact: {

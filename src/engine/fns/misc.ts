@@ -2080,7 +2080,23 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   ),
   // Weeks start on Monday and 1970-01-01 was a Thursday. The server divides as C++ does:
   // before the epoch a negative quotient truncates toward zero, it does not floor.
-  toRelativeWeekNum: def('toRelativeWeekNum', 'ts', U32, (v, a, _r, env) => Math.trunc((dayNum(v[0], a, env, v[1]) + 3) / 7), 1, 2),
+  toRelativeWeekNum: def(
+    'toRelativeWeekNum',
+    'ts',
+    U32,
+    (v, a, _r, env) => {
+      const n = Math.trunc((dayNum(v[0], a, env, v[1]) + 3) / 7)
+      const t = bare((a[0] as Arg).type)
+      const [maj, min] = env.version.split('.').map(Number)
+      // From 26.10 the Int64 (DateTime64) and Int32 (Date32) overloads clamp the
+      // week number to [0, UInt16 max] like ToStartOfDayImpl; pre-epoch dates wrap.
+      if ((maj as number) > 26 || ((maj as number) === 26 && (min as number) >= 10))
+        if (t.base === 'DateTime64' || t.base === 'Date32') return Math.min(Math.max(n, 0), 65535)
+      return n
+    },
+    1,
+    2
+  ),
   addMicroseconds: addFraction('addMicroseconds', 1e-6, 6),
   addMilliseconds: addFraction('addMilliseconds', 1e-3, 3),
   toDateTime32: def(

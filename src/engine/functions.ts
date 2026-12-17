@@ -115,6 +115,8 @@ export interface ScalarDef {
   nonNullable?: boolean
   /** Result is LowCardinality when every non-constant argument is. */
   lc?: boolean
+  /** The result depends only on the argument types: with fixed-size types it is a constant. */
+  constTypes?: boolean
   args?: [number, number]
 }
 
@@ -2163,6 +2165,10 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (a.length !== 3) throw new CHError(42, `Number of arguments for function clamp doesn't match: passed ${a.length}, should be 3`)
       const st = supertype(a.map((x) => x.type))
       if (!st) throw new CHError(386, 'There is no supertype for the arguments of clamp')
+      // A signed/unsigned 64-bit mix has no common type: the server does not widen
+      // to Int128 unless an argument already is wider than 64 bits.
+      if (hasWideInt(st) && !a.some((x) => hasWideInt(x.type)))
+        throw new CHError(386, `There is no supertype for types ${a.map((x) => typeToString(x.type)).join(', ')}`)
       return st
     },
     run: (v) => {
@@ -2348,12 +2354,18 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         throw new CHError(44, 'Illegal column of argument of function toUnixTimestamp')
       return U32
     },
-    // The result is UInt32, so it wraps: negative offsets and values past 2106 come back mod 2^32.
+    // The result is UInt32: DateTime and Date wrap, but a DateTime64 outside its range overflows.
     run: (v, a, _r, env) => {
       const x = v[0]
-      const tz = isDate((a[0] as Arg).type) ? env.tz : partTz(a, env)
-      if (typeof x === 'string' && hasNullable((a[0] as Arg).type) && parseDateTime(x, tz) === null) return null
-      const n = toEpochSeconds(x, (a[0] as Arg).type, tz)
+      const t = (a[0] as Arg).type
+      const tz = isDate(t) ? env.tz : partTz(a, env)
+      if (typeof x === 'string' && hasNullable(t) && parseDateTime(x, tz) === null) return null
+      const n = toEpochSeconds(x, t, tz)
+      if (bare(t).base === 'DateTime64') {
+        const secs = Math.trunc(n)
+        if (secs < 0 || secs > 4294967295) throw new CHError(407, 'Convert overflow')
+        return secs
+      }
       const exact = typeof x === 'bigint' ? x : Number.isFinite(n) ? BigInt(Math.trunc(n)) : 0n
       return Number(BigInt.asUintN(32, exact))
     },
@@ -2578,14 +2590,20 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   empty: { ret: fixed(U8), run: (v, a) => (isEmptyValue(v[0], (a[0] as Arg).type) ? 1 : 0) },
   notEmpty: { ret: fixed(U8), run: (v, a) => (isEmptyValue(v[0], (a[0] as Arg).type) ? 0 : 1) },
   concat: {
-    ret: (a) => {
+    ret: (a, env) => {
       const ts = a.map((x) => bare(x.type))
+      // From 24.8 concatenating only tuples builds a tuple out of their elements.
+      if (a.length > 1 && ts.every((t) => t.base === 'Tuple') && Number.parseInt(env?.version ?? '', 10) >= 24)
+        return { base: 'Tuple', args: ts.flatMap((t) => tupleElements(t).map((e) => e.type)) }
       // Two or more arrays concatenate element-wise; one array is one array argument, joined as text.
       if (a.length > 1 && ts.every((t) => t.base === 'Array')) return { base: 'Array', args: [supertype(ts.map((t) => inner(t))) ?? T('String')] }
       return S
     },
-    run: (v, a, r, env) =>
-      bare(r).base === 'Array' ? (v as unknown[][]).flat() : v.map((x, i) => (typeof x === 'string' ? x : valueText(x, (a[i] as Arg).type, env.tz))).join(''),
+    run: (v, a, r, env) => {
+      const rb = bare(r).base
+      if (rb === 'Array' || rb === 'Tuple') return (v as unknown[][]).flat()
+      return v.map((x, i) => (typeof x === 'string' ? x : valueText(x, (a[i] as Arg).type, env.tz))).join('')
+    },
     lc: true,
   },
   substring: lcString((v) => {

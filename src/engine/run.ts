@@ -132,7 +132,8 @@ class FixtureCatalog implements Catalog {
     }
     const first = parts[0]
     if (!first) return { cols: [], rows: [] }
-    return { cols: first.cols, rows: parts.flatMap((p) => p.rows) }
+    // A column constant within one server is not constant across the cluster.
+    return { cols: first.cols.map(({ konst, ...c }) => c), rows: parts.flatMap((p) => p.rows) }
   }
 }
 
