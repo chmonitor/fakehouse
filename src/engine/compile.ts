@@ -1072,7 +1072,9 @@ function compileWindow(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     }
   }
   const args = e.args.map((a) => compile(a, sc))
-  const params = (e.params ?? []).map((p) => evalConst(compile(p, sc)))
+  const paramExprs = (e.params ?? []).map((p) => compile(p, sc))
+  const params = paramExprs.map((p) => evalConst(p))
+  const paramTypes = paramExprs.map((p) => p.type)
   const name = e.name
   const agg = serverAggregate(sc, name)
   const argTypes = args.map((a) => removeLowCardinality(a.type))
@@ -1083,7 +1085,7 @@ function compileWindow(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   else if (['percent_rank', 'cume_dist'].includes(lower)) ret = T('Float64')
   else if (['laginframe', 'leadinframe', 'first_value', 'last_value', 'nth_value', 'any', 'anylast'].includes(lower) && !agg?.combinators.length)
     ret = removeLowCardinality((args[0] as Compiled).type)
-  else if (agg) ret = guarded(name, args.length, () => aggregateType(agg, argTypes, params, agg.combinators.length, sc.s.env))
+  else if (agg) ret = guarded(name, args.length, () => aggregateType(agg, argTypes, params, agg.combinators.length, sc.s.env, paramTypes))
   else throw new CHError(63, `Unknown aggregate function ${name}`)
   const slot: WindowSlot = {
     name,
@@ -1133,13 +1135,15 @@ function compileAggregate(e: Expr & { k: 'fn' }, sc: Scope, agg: ResolvedAgg): C
   if (Number.parseInt(sc.s.env.version, 10) < 26 && AGG_UNCREATABLE_BEFORE_26.has(agg.base)) throw new CHError(63, `Unknown aggregate function ${e.name}`)
   const rowScope: Scope = { ...sc, grouped: false }
   const args = e.args.map((a) => compile(a, rowScope))
-  const params = (e.params ?? []).map((p) => evalConst(compile(p, sc)))
+  const paramExprs = (e.params ?? []).map((p) => compile(p, sc))
+  const params = paramExprs.map((p) => evalConst(p))
+  const paramTypes = paramExprs.map((p) => p.type)
   let r = agg
   // count(DISTINCT a, b) is uniqExact(a, b) on the server.
   if (e.distinct)
     r = r.base === 'count' && !r.combinators.length ? (resolveAggregate('uniqExact') as ResolvedAgg) : { ...r, combinators: [...r.combinators, 'Distinct'] }
   const types = args.map((a) => removeLowCardinality(a.type))
-  const ret = guarded(e.name, args.length, () => aggregateType(r, types, params, r.combinators.length, sc.s.env))
+  const ret = guarded(e.name, args.length, () => aggregateType(r, types, params, r.combinators.length, sc.s.env, paramTypes))
   const env = sc.s.env
   return {
     type: ret,

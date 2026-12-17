@@ -110,7 +110,8 @@ export function parseTime(text: string): number | null {
 
 /** Local wall-clock text → epoch seconds in a timezone. */
 export function parseDateTime(text: string, tz = 'UTC'): number | null {
-  const m = /^\s*(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?)?\s*(Z)?\s*$/.exec(text)
+  // The date part accepts '-', '/' or '.' as its separator, as the server does.
+  const m = /^\s*(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?)?\s*(Z)?\s*$/.exec(text)
   if (!m) {
     if (/^\d+$/.test(text.trim())) return Number(text)
     return null

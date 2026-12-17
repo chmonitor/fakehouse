@@ -825,7 +825,9 @@ export class Parser {
       }
       if (this.acceptOp(')')) return { k: 'tuple', items: [] }
       const first = this.aliased(this.expr())
-      if (this.acceptOp(')')) return first
+      // Before 26 a tuple keeps one level of parens: ((1, 2)) is a one-element tuple of a tuple.
+      if (this.acceptOp(')'))
+        return first.k === 'tuple' && this.version && compareVersions(this.version, parseVersion('26')) < 0 ? { k: 'tuple', items: [first] } : first
       const items = [first]
       while (this.acceptOp(',')) {
         if (this.isOp(')')) break

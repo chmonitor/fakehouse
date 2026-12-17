@@ -16,6 +16,7 @@ import {
   isInt,
   isNothing,
   isStringType,
+  isTuple,
   isUnsigned,
   makeNullable,
   stripNullable,
@@ -543,6 +544,57 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
 
+  // arrayReduceInRanges: one aggregate result per (offset, length) range, offset 1-based like arraySlice.
+  arrayReduceInRanges: {
+    args: [0, Number.POSITIVE_INFINITY],
+    ret: (a, env) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function arrayReduceInRanges doesn't match: passed 0")
+      const name = a[0]?.konst && typeof a[0].value === 'string' ? a[0].value : undefined
+      if (name === undefined) throw new CHError(44, 'First argument for function arrayReduceInRanges must be constant string: name of aggregate function')
+      arrs('arrayReduceInRanges', S, ...a.slice(2).map((_, i) => i + 2))(a)
+      const rng = bare((a[1] as Arg).type)
+      if (!isArray(rng) || !isTuple(inner(rng)))
+        throw new CHError(43, `Illegal type ${typeToString((a[1] as Arg).type)} of second argument for function arrayReduceInRanges`)
+      const [fn, params] = parseAgg(name)
+      const r = resolveAggregate(fn)
+      if (!r) throw new CHError(63, `Aggregate function ${fn} is not found`)
+      return {
+        base: 'Array',
+        args: [
+          aggregateType(
+            r,
+            a.slice(2).map((x) => inner(bare(x.type))),
+            params,
+            r.combinators.length,
+            env
+          ),
+        ],
+      }
+    },
+    run: (v, a, ret, env) => {
+      const [fn, params] = parseAgg(String(v[0]))
+      const ranges = v[1] as [unknown, unknown][]
+      const cols = v.slice(2) as unknown[][]
+      const n = Math.max(0, ...cols.map((c) => c.length))
+      const elem = inner(bare(ret))
+      return ranges.map(([off, len]) => {
+        const o = toNumber(off)
+        // A positive offset counts from 1; a negative one from the end; anything before the start is empty.
+        const start = o > 0 ? o - 1 : n + o
+        const rows: unknown[][] = []
+        if (start >= 0) for (let i = start; i < Math.min(n, start + toNumber(len)); i++) rows.push(cols.map((c) => c[i]))
+        return runAggregate(
+          resolveAggregate(fn)!,
+          rows,
+          params,
+          a.slice(2).map((x) => inner(bare(x.type))),
+          elem,
+          env
+        )
+      })
+    },
+  },
+
   bitCount: {
     args: [1, 1],
     ret: (a, env) => {
@@ -891,7 +943,14 @@ define({
   encodeXMLComponent: sfn('encodeXMLComponent', (s) =>
     s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c] as string)
   ),
-  initcap: sfn('initcap', initcap(/[a-z0-9]/i)),
+  // FixedString in, FixedString out from 24; 23.3 always answers String.
+  initcap: {
+    ...sfn('initcap', initcap(/[a-z0-9]/i)),
+    ret: (a, env) => {
+      const t = bare((a[0] as Arg).type)
+      return t.base === 'FixedString' && env && major(env) >= 24 ? t : S
+    },
+  },
   initcapUTF8: sfn('initcapUTF8', initcap(/[\p{L}\p{N}]/u)),
   positionUTF8: {
     args: [2, 3],

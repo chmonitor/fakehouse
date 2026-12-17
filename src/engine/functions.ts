@@ -37,6 +37,7 @@ import {
   isUnsigned,
   makeNullable,
   narrowWide,
+  parseType,
   stripLC,
   stripNullable,
   supertype,
@@ -717,7 +718,7 @@ function wrapBig(r: bigint, t: CHType): number | bigint {
 
 const isIntegral = (v: unknown) => typeof v === 'bigint' || (typeof v === 'number' && Number.isInteger(v))
 
-function wrapInt(r: number, t: CHType): number | bigint {
+export function wrapInt(r: number, t: CHType): number | bigint {
   const b = INT_BITS[bare(t).base] ?? 64
   if (b >= 64) {
     const x = Math.trunc(r)
@@ -933,6 +934,16 @@ function countMatches(flags: string): ScalarDef {
   }
 }
 
+/** True when the string's bytes form valid UTF-8 (our strings keep one byte per code unit). */
+function validUtf8Bytes(s: string): boolean {
+  try {
+    new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(Uint8Array.from(s, (c) => c.charCodeAt(0) & 0xff))
+    return true
+  } catch {
+    return false
+  }
+}
+
 const likeCache = new Map<string, RegExp>()
 function likeToRegex(pattern: string, flags = ''): RegExp {
   const key = `${flags}:${pattern}`
@@ -943,6 +954,13 @@ function likeToRegex(pattern: string, flags = ''): RegExp {
     likeCache.set(key, hit)
   }
   return hit
+}
+
+/** 23.3 compiles a LIKE pattern as a UTF-8 regexp, so an invalid one fails there. */
+function likeRegex(pattern: string, flags: string, env: Env): RegExp {
+  if (Number.parseInt(env.version, 10) < 24 && !validUtf8Bytes(pattern))
+    throw new CHError(427, `Cannot compile regexp: invalid UTF-8 sequence in pattern ${pattern}`)
+  return likeToRegex(pattern, flags)
 }
 
 function compileLike(pattern: string, flags: string): RegExp {
@@ -962,10 +980,22 @@ function compileLike(pattern: string, flags: string): RegExp {
 
 const reCache = new Map<string, RegExp>()
 /** RE2 pattern → JS RegExp (handles the inline flags RE2 allows). */
+/** Letter escapes RE2 accepts; any other escaped letter is a compile error (427) on the server. */
+const RE2_LETTER_ESCAPES = new Set('abBdDsSwWfnrtvAzZCpPxXuUQE'.split(''))
+
+function checkRe2(pattern: string): void {
+  for (let i = 0; i < pattern.length; i++) {
+    if (pattern[i] !== '\\') continue
+    const c = pattern[++i]
+    if (c !== undefined && /[a-zA-Z]/.test(c) && !RE2_LETTER_ESCAPES.has(c)) throw new CHError(427, `Cannot compile regexp: invalid escape sequence \\${c}`)
+  }
+}
+
 export function re2(pattern: string, global = false): RegExp {
   const key = `${global}:${pattern}`
   let r = reCache.get(key)
   if (!r) {
+    checkRe2(pattern)
     let flags = global ? 'gu' : 'u'
     let p = pattern
     const m = /^\(\?([imsU]+)\)/.exec(p)
@@ -1808,7 +1838,7 @@ function isEmptyValue(v: unknown, t: CHType): boolean {
       .split('.')
       .every((x) => Number(x) === 0)
   if (b.base === 'IPv6') return (ip6Bytes(String(v)) ?? []).every((x) => x === 0)
-  return (Array.isArray(v) ? v.length : str(v).length) === 0
+  return (Array.isArray(v) ? v.length : v instanceof Map ? v.size : str(v).length) === 0
 }
 
 /**
@@ -1946,10 +1976,10 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   revision: { ret: fixed(T('UInt32')), run: (_v, _a, _r, env) => env.revision },
   displayName: { ret: fixed(S), run: (_v, _a, _r, env) => env.hostName },
   initialQueryID: { ret: fixed(S), run: (_v, _a, _r, env) => env.queryId },
-  like: { ret: fixed(U8), run: (v) => (likeToRegex(str(v[1]), 's').test(str(v[0])) ? 1 : 0) },
-  notLike: { ret: fixed(U8), run: (v) => (likeToRegex(str(v[1]), 's').test(str(v[0])) ? 0 : 1) },
-  ilike: { ret: fixed(U8), run: (v) => (likeToRegex(str(v[1]), 'is').test(str(v[0])) ? 1 : 0) },
-  notILike: { ret: fixed(U8), run: (v) => (likeToRegex(str(v[1]), 'is').test(str(v[0])) ? 0 : 1) },
+  like: { ret: fixed(U8), run: (v, _a, _r, env) => (likeRegex(str(v[1]), 's', env).test(str(v[0])) ? 1 : 0) },
+  notLike: { ret: fixed(U8), run: (v, _a, _r, env) => (likeRegex(str(v[1]), 's', env).test(str(v[0])) ? 0 : 1) },
+  ilike: { ret: fixed(U8), run: (v, _a, _r, env) => (likeRegex(str(v[1]), 'is', env).test(str(v[0])) ? 1 : 0) },
+  notILike: { ret: fixed(U8), run: (v, _a, _r, env) => (likeRegex(str(v[1]), 'is', env).test(str(v[0])) ? 0 : 1) },
   match: { ret: fixed(U8), run: (v) => (re2(str(v[1])).test(str(v[0])) ? 1 : 0) },
   isNull: { ret: fixed(U8), run: (v) => (v[0] === null ? 1 : 0), nulls: 'skip' },
   isNotNull: { ret: fixed(U8), run: (v) => (v[0] === null ? 0 : 1), nulls: 'skip' },
@@ -2434,11 +2464,19 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     const end = len === undefined ? bytes.length : len >= 0 ? off + len : bytes.length + len
     return new TextDecoder().decode(bytes.slice(Math.max(off, 0), Math.max(end, 0)))
   }),
-  substringUTF8: lcString((v) => {
+  substringUTF8: lcString((v, _a, env) => {
     const s = [...str(v[0])]
     const off = toNumber(v[1])
-    const start = off > 0 ? off - 1 : off < 0 ? Math.max(s.length + off, 0) : 0
-    const end = v[2] === undefined ? undefined : toNumber(v[2]) >= 0 ? start + toNumber(v[2]) : s.length + toNumber(v[2])
+    // An offset of 0 selects nothing, like the byte version.
+    if (off === 0) return ''
+    let start = off > 0 ? off - 1 : s.length + off
+    let len = v[2] === undefined ? undefined : toNumber(v[2])
+    // From 26 a start before the string eats into a positive length rather than clamping alone.
+    if (start < 0) {
+      if (len !== undefined && len >= 0 && Number.parseInt(env.version, 10) >= 26) len = Math.max(0, len + start)
+      start = 0
+    }
+    const end = len === undefined ? undefined : len >= 0 ? start + len : s.length + len
     return s.slice(start, end).join('')
   }),
   // left/right are byte-based (like substring): a negative count drops bytes from the other end.
@@ -3134,6 +3172,40 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       return m
     },
   },
+  mapFromArrays: {
+    args: [2, 2],
+    ret: (a) => {
+      const ks = bare((a[0] as Arg).type)
+      const vs = bare((a[1] as Arg).type)
+      if (!isArray(ks) || !isArray(vs)) throw illegal('mapFromArrays', !isArray(ks) ? ks : vs)
+      return { base: 'Map', args: [inner(ks), inner(vs)] }
+    },
+    run: (v) => {
+      const m = new Map<unknown, unknown>()
+      const ks = v[0] as unknown[]
+      const vs = v[1] as unknown[]
+      ks.forEach((k, i) => {
+        m.set(k, vs[i])
+      })
+      return m
+    },
+  },
+  getSubcolumn: {
+    args: [2, 2],
+    ret: (a) => {
+      const t = bare((a[0] as Arg).type)
+      if (!isTuple(t)) throw illegal('getSubcolumn', t)
+      const name = a[1]?.konst && typeof a[1].value === 'string' ? a[1].value : undefined
+      if (name === undefined) throw new CHError(44, 'Second argument for function getSubcolumn must be a constant string')
+      const el = tupleElements(t).find((e) => e.name === name)
+      if (!el) throw new CHError(47, `Unknown subcolumn ${name}`)
+      return el.type
+    },
+    run: (v, a) => {
+      const idx = tupleElements(bare((a[0] as Arg).type)).findIndex((e) => e.name === str(v[1]))
+      return (v[0] as unknown[])[idx]
+    },
+  },
   mapKeys: { ret: (a) => ({ base: 'Array', args: [inner(bare((a[0] as Arg).type), 0)] }), run: (v) => [...(v[0] as Map<unknown, unknown>).keys()] },
   mapValues: { ret: (a) => ({ base: 'Array', args: [inner(bare((a[0] as Arg).type), 1)] }), run: (v) => [...(v[0] as Map<unknown, unknown>).values()] },
   toTypeName: {
@@ -3142,6 +3214,21 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     nulls: 'skip',
   },
   toLowCardinality: { ret: (a) => ({ base: 'LowCardinality', args: [(a[0] as Arg).type] }), run: (v) => v[0] },
+  // defaultValueOfTypeName: the default value of the type named by a constant string.
+  defaultValueOfTypeName: {
+    args: [1, 1],
+    ret: (a) => {
+      const arg = a[0] as Arg
+      if (!isStringType(bare(arg.type))) throw illegal('defaultValueOfTypeName', arg.type)
+      if (!arg.konst || typeof arg.value !== 'string') throw new CHError(44, 'Argument of function defaultValueOfTypeName must be a constant string')
+      try {
+        return parseType(arg.value)
+      } catch {
+        throw new CHError(50, `Unknown data type family: ${arg.value}`)
+      }
+    },
+    run: (_v, _a, r) => defaultValue(r),
+  },
   toUUID: { ret: fixed(T('UUID')), run: (v) => str(v[0]) },
   // IPv4 values are dotted text, so a number is rendered as its four bytes.
   toIPv4: {
@@ -3178,6 +3265,24 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
 FUNCTIONS.vectorSum = FUNCTIONS.tuplePlus as ScalarDef
 FUNCTIONS.vectorDifference = FUNCTIONS.tupleMinus as ScalarDef
 FUNCTIONS.scalarProduct = FUNCTIONS.dotProduct as ScalarDef
+
+// SQL-standard spellings: char_length counts characters, power is pow.
+FUNCTIONS.power = FUNCTIONS.pow as ScalarDef
+FUNCTIONS.char_length = FUNCTIONS.lengthUTF8 as ScalarDef
+FUNCTIONS.character_length = FUNCTIONS.lengthUTF8 as ScalarDef
+// MySQL spellings.
+FUNCTIONS.to_base64 = FUNCTIONS.base64Encode as ScalarDef
+FUNCTIONS.from_base64 = FUNCTIONS.base64Decode as ScalarDef
+FUNCTIONS.isnull = FUNCTIONS.isNull as ScalarDef
+FUNCTIONS.instr = FUNCTIONS.positionCaseInsensitive as ScalarDef
+FUNCTIONS.mod = FUNCTIONS.modulo as ScalarDef
+FUNCTIONS.moduloOrZero = {
+  ...(FUNCTIONS.modulo as ScalarDef),
+  run: (v, a, r, env) => {
+    if (toNumber(v[1]) === 0) return isFloat(bare(r)) ? 0 : wrapInt(0, r)
+    return (FUNCTIONS.modulo as ScalarDef).run(v, a, r, env)
+  },
+} as ScalarDef
 
 // intDivOrZero gains tuple support; before 24.1 a tuple argument divides as Float64 (or NULL by zero).
 const intDivOrZeroBase = TEXT_FUNCTIONS.intDivOrZero as ScalarDef
@@ -4154,6 +4259,9 @@ export const CASE_INSENSITIVE = new Set([
   'sqrt',
   'exp',
   'pow',
+  'power',
+  'char_length',
+  'character_length',
   'version',
   'timezone',
   'hostname',
@@ -4168,6 +4276,15 @@ export const CASE_INSENSITIVE = new Set([
   'mid',
   'if',
   'multiif',
+  'repeat',
+  'initcap',
+  'revision',
+  'isnull',
+  'instr',
+  'mod',
+  'moduloorzero',
+  'to_base64',
+  'from_base64',
   // NOT (x) and friends parse as function calls.
   'not',
   'and',

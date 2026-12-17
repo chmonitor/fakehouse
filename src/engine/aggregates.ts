@@ -31,7 +31,7 @@ import {
   typeToString,
 } from '../types'
 import type { Env } from './functions'
-import { sumType } from './functions'
+import { sumType, wrapInt } from './functions'
 import { valueText } from './text'
 import { compareValues, rowKey, toNumber, truthy, valueKey } from './values'
 
@@ -43,7 +43,8 @@ export interface WindowState {
 }
 
 export interface AggDef {
-  ret: (args: CHType[], params: unknown[], env?: Env) => CHType
+  /** paramTypes are the parameter expressions' types, when the caller knows them. */
+  ret: (args: CHType[], params: unknown[], env?: Env, paramTypes?: CHType[]) => CHType
   run: (rows: unknown[][], params: unknown[], args: CHType[], env: Env) => unknown
   /**
    * Sliding-window state: when present, a frame that only moves forward reuses
@@ -443,8 +444,8 @@ export const AGGREGATES: Record<string, AggDef> = {
   },
   uniqHLL12: { a: 'xx*', ret: () => U64, run: (rows) => new Set(rows.map((r) => rowKey(r))).size, notNullable: true },
   groupArray: {
-    ret: (args, params, env) => {
-      positiveParam('groupArray', params, env)
+    ret: (args, params, env, paramTypes) => {
+      zeroParam('groupArray', params, paramTypes, env)
       return { base: 'Array', args: [stripNullable(args[0] as CHType)] }
     },
     run: (rows, params) => {
@@ -454,11 +455,13 @@ export const AGGREGATES: Record<string, AggDef> = {
     notNullable: true,
   },
   groupUniqArray: {
-    ret: (args, params, env) => {
-      positiveParam('groupUniqArray', params, env)
+    ret: (args, params, env, paramTypes) => {
+      zeroParam('groupUniqArray', params, paramTypes, env)
       return { base: 'Array', args: [stripNullable(args[0] as CHType)] }
     },
-    run: (rows) => {
+    run: (rows, params) => {
+      // A zero max_elements keeps nothing.
+      if (params.length && toNumber(params[0]) === 0) return []
       const seen = new Map<string, unknown>()
       for (const r of rows) seen.set(valueKey(r[0]), r[0])
       return [...seen.values()]
@@ -595,7 +598,10 @@ export const AGGREGATES: Record<string, AggDef> = {
   },
   groupArraySorted: {
     a: 'x;1',
-    ret: (args, [n]) => ({ base: 'Array', args: [positive('groupArraySorted', n) && stripNullable(args[0] as CHType)] }),
+    ret: (args, [n], env, paramTypes) => {
+      if (!zeroParam('groupArraySorted', [n], paramTypes, env)) positive('groupArraySorted', n)
+      return { base: 'Array', args: [stripNullable(args[0] as CHType)] }
+    },
     run: (rows, [n]) =>
       rows
         .map((r) => r[0])
@@ -880,11 +886,12 @@ AGGREGATES.exponentialMovingAverage = {
 // groupArraySample is not computed, but its parameters are checked before the "not implemented" error.
 AGGREGATES.groupArraySample = {
   a: 'x*:1',
-  ret: (_args, params, env) => {
-    positiveParam('groupArraySample', params, env)
+  ret: (args, params, env, paramTypes) => {
+    // A zero max_elements is answered (with nothing); sampling itself is not computed.
+    if (zeroParam('groupArraySample', params, paramTypes, env)) return { base: 'Array', args: [stripNullable(args[0] as CHType)] }
     throw new CHError(48, 'fakehouse does not implement aggregate function groupArraySample')
   },
-  run: () => null,
+  run: () => [],
 }
 
 // Contingency-table statistics: cramersV, cramersVBiasCorrected, theilsU and contingency.
@@ -1146,6 +1153,75 @@ AGGREGATES.analysisOfVariance = {
   },
 }
 
+// intervalLengthSum(x, y): the length of the union of the [min(x, y), max(x, y)] intervals. Both
+// arguments share one template type on the server.
+AGGREGATES.intervalLengthSum = {
+  a: 'xx',
+  ret: (args) => {
+    for (const [i, t] of args.entries()) {
+      const b = bare(t)
+      if (!isNumber(b) && !isTimeLike(b))
+        throw new CHError(43, `Illegal type ${typeToString(t)} of argument #${i + 1} for aggregate function intervalLengthSum`)
+      if (i && typeToString(b) !== typeToString(bare(args[0] as CHType)))
+        throw new CHError(43, `Illegal type ${typeToString(t)} of argument #2 for aggregate function intervalLengthSum`)
+    }
+    return T('UInt64')
+  },
+  run: (rows) => {
+    const ivs = rows
+      .map((r) => [toNumber(r[0]), toNumber(r[1])] as [number, number])
+      .map(([x, y]) => [Math.min(x, y), Math.max(x, y)] as [number, number])
+      .sort((p, q) => p[0] - q[0])
+    let total = 0
+    let start = 0
+    let end = 0
+    let open = false
+    for (const [s, e] of ivs) {
+      if (!open) {
+        ;[start, end, open] = [s, e, true]
+      } else if (s <= end) end = Math.max(end, e)
+      else {
+        total += end - start
+        ;[start, end] = [s, e]
+      }
+    }
+    if (open) total += end - start
+    return total
+  },
+}
+
+// sumMapFiltered(keys)(arrays...): sumMap that keeps only the keys named in its parameter.
+function mapFiltered(overflow: boolean): AggDef {
+  const base = mapAgg('sum', overflow)
+  const filterOf = (params: unknown[]) => {
+    if (!params.length || !Array.isArray(params[0]))
+      throw new CHError(43, 'Aggregate function sumMapFiltered requires a constant array of keys as its parameter')
+    return params[0] as unknown[]
+  }
+  return {
+    ...base,
+    ret: (args, params, env) => {
+      filterOf(params)
+      return base.ret(args, [], env)
+    },
+    run: (rows, params, args, env) => {
+      const keys = new Set(filterOf(params).map(valueKey))
+      const filtered = rows.map((r) => {
+        const [ks, ...vs] = (r.length === 1 ? r[0] : r) as unknown[][]
+        const idx: number[] = []
+        ;(ks ?? []).forEach((k, i) => {
+          if (keys.has(valueKey(k))) idx.push(i)
+        })
+        return [idx.map((i) => (ks as unknown[])[i]), ...vs.map((v) => idx.map((i) => v[i]))]
+      })
+      return base.run(filtered, [], args, env)
+    },
+  }
+}
+AGGREGATES.sumMapWithOverflow = mapAgg('sum', true)
+AGGREGATES.sumMapFiltered = mapFiltered(false)
+AGGREGATES.sumMapFilteredWithOverflow = mapFiltered(true)
+
 // Aggregates fakehouse does not compute: the server's argument checks, then error 48 (or the code after =).
 for (const s of (
   'MVTEncode groupFormat hierarchicalKMeans groupArraySample histogram meanZTest sequenceCount sequenceMatch sequenceMatchEvents ' +
@@ -1404,13 +1480,18 @@ function topK(weighted: boolean): AggDef {
 function moving(avg: boolean): AggDef {
   const name = avg ? 'groupArrayMovingAvg' : 'groupArrayMovingSum'
   return {
-    ret: (args, params) => {
-      if (params.length) positive(name, params[0])
+    ret: (args, params, env, paramTypes) => {
+      // 23.3 accepted a signed zero (and kept nothing); 24.8 and later reject any zero.
+      if (Number.parseInt(env?.version ?? '', 10) < 24) {
+        if (!zeroParam(name, params, paramTypes, env) && params.length) positive(name, params[0])
+      } else if (params.length) positive(name, params[0])
       const t = sumType(args[0] as CHType)
       return { base: 'Array', args: [avg && !isDecimal(t) ? F64 : t] }
     },
     run: (rows, params, args) => {
       const w = params.length ? toNumber(params[0]) : rows.length
+      // A zero window keeps no element: a sum of nothing is 0, an average of nothing is NULL.
+      if (w === 0) return rows.map(() => (avg ? null : 0))
       const v = rows.map((r) => toNumber(r[0]))
       // Decimal averages divide the scaled integer and truncate, as the server does.
       const k = isDecimal(args[0] as CHType) ? 10 ** decimalScale(args[0] as CHType) : 0
@@ -1425,6 +1506,23 @@ function moving(avg: boolean): AggDef {
 
 function positive(name: string, n: unknown): true {
   if (!(Number.isInteger(n) && (n as number) > 0)) throw new CHError(36, `Parameter for aggregate function ${name} should be a positive integer`)
+  return true
+}
+
+/**
+ * A max_elements parameter, including zero. Before 25.8 an unsigned zero errors but a signed
+ * one is accepted and keeps nothing; 25.8 and later reject zero whatever its type.
+ * Returns true when the parameter is a (signed, pre-25.8) zero.
+ */
+function zeroParam(name: string, params: unknown[], paramTypes?: CHType[], env?: Env): boolean {
+  if (!params.length) return false
+  if (toNumber(params[0]) !== 0) {
+    positiveParam(name, params, env)
+    return false
+  }
+  const t = paramTypes?.[0] === undefined ? undefined : bare(paramTypes[0] as CHType)
+  const signedInt = t !== undefined && isInt(t) && !isUnsigned(t)
+  if (Number.parseInt(env?.version ?? '', 10) >= 25 || !signedInt) positive(name, params[0])
   return true
 }
 
@@ -1505,7 +1603,7 @@ function bits(op: (a: bigint, b: bigint) => bigint): AggDef {
 }
 
 /** sumMap, minMap, maxMap over (keys, values...) arrays or one tuple of them: per key, sorted by key. */
-function mapAgg(op: 'sum' | 'min' | 'max'): AggDef {
+function mapAgg(op: 'sum' | 'min' | 'max', overflow = false): AggDef {
   const parts = (args: CHType[]) => (args.length === 1 && isTuple(args[0] as CHType) ? tupleElements(bare(args[0] as CHType)).map((e) => e.type) : args)
   return {
     nullAware: true,
@@ -1518,7 +1616,7 @@ function mapAgg(op: 'sum' | 'min' | 'max'): AggDef {
         base: 'Tuple',
         args: ts.map((t, i) => {
           const el = stripNullable(inner(bare(t)))
-          return { base: 'Array', args: [i && op === 'sum' ? sumType(el) : el] }
+          return { base: 'Array', args: [i && op === 'sum' && !overflow ? sumType(el) : el] }
         }),
       }
     },
@@ -1543,7 +1641,8 @@ function mapAgg(op: 'sum' | 'min' | 'max'): AggDef {
             const x = col[i]
             const cur = e[1][j]
             if (cur === undefined) e[1][j] = x
-            else if (op === 'sum') e[1][j] = toNumber(cur) + toNumber(x)
+            else if (op === 'sum')
+              e[1][j] = overflow ? wrapInt(toNumber(cur) + toNumber(x), inner(bare(parts(args)[j + 1] as CHType))) : toNumber(cur) + toNumber(x)
             else if (compareValues(x, cur) * (op === 'min' ? -1 : 1) > 0) e[1][j] = x
           })
         })
@@ -1724,9 +1823,9 @@ function mergeSource(r: ResolvedAgg, n: number, args: CHType[]) {
 /** A Nullable anywhere inside a Tuple makes the whole value nullable. */
 const nullableDeep = (t: CHType): boolean => hasNullable(t) || (bare(t).base === 'Tuple' && tupleElements(bare(t)).some((e) => nullableDeep(e.type)))
 
-export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[], n = r.combinators.length, env?: Env): CHType {
+export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[], n = r.combinators.length, env?: Env, paramTypes?: CHType[]): CHType {
   const outer = r.combinators[n - 1]
-  const next = (a: CHType[], p = params) => aggregateType(r, a, p, n - 1, env)
+  const next = (a: CHType[], p = params) => aggregateType(r, a, p, n - 1, env, paramTypes)
   switch (outer) {
     case undefined: {
       // An argument that is only NULL makes every aggregate but count and uniq NULL.
@@ -1735,12 +1834,13 @@ export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[],
       const ret = r.def.ret(
         args.map((t) => (r.def.nullAware ? t : stripNullable(t))),
         params,
-        env
+        env,
+        paramTypes
       )
       // From 26.x a Nullable inside a Tuple makes the whole result Nullable; earlier only a top-level one does.
       const major = Number.parseInt(env?.version ?? '', 10)
       const nullableArg = major >= 26 ? args.some((t) => nullableDeep(t)) : args.some((t) => hasNullable(t))
-      if (nullableArg && !r.def.notNullable && !r.def.nullAware && !r.combinators.includes('OrDefault')) {
+      if (nullableArg && !r.def.notNullable && !r.def.nullAware) {
         const wrapped = makeNullable(ret)
         // 26.x wraps a Tuple whose elements are all Nullable (the tuple itself can be NULL); -If does not.
         const allNullableTuple = ret.base === 'Tuple' && tupleElements(ret).every((e) => hasNullable(e.type))

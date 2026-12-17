@@ -135,6 +135,8 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
     }
     case 'tuple': {
       const items = e.items.map(sub).join(', ')
+      // A one-element tuple holding a tuple keeps the tuple() call to stay unambiguous.
+      if (old && e.items.length === 1 && e.items[0]?.k === 'tuple') return `tuple(${items})`
       // The old planner writes a non-literal tuple as the tuple() call.
       return old && !e.items.every(isLit) ? `tuple(${items})` : `(${items})`
     }
@@ -171,7 +173,16 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
       }
       // EXISTS (subquery) is named as the server's in(1, subquery) rewrite.
       if (/^exists$/i.test(e.name) && e.args.length === 1 && e.args[0]?.k === 'subq') return `in(1, ${sub(e.args[0])})`
-      let name = e.distinct ? (/^count$/i.test(e.name) ? 'countDistinct' : `${e.name}Distinct`) : e.name
+      let name = e.name
+      if (e.distinct) {
+        // The analyzer keeps countDistinct; the old planner names it uniqExact and puts Distinct
+        // before the -If combinator (sumIf(DISTINCT ...) is sumDistinctIf).
+        if (aliasNames) name = /^count$/i.test(e.name) ? 'countDistinct' : `${e.name}Distinct`
+        else {
+          const m = /^count(.*)$/i.exec(e.name)
+          name = m && !/State$/.test(e.name) ? `uniqExact${m[1]}` : /If$/.test(e.name) ? `${e.name.slice(0, -2)}DistinctIf` : `${e.name}Distinct`
+        }
+      }
       // The old planner shows globalIn as in(), but keeps the name of the *IgnoreSet variants.
       if (!aliasNames && /^global(In|NotIn|NullIn|NotNullIn)$/i.test(name)) name = name.slice(6, 7).toLowerCase() + name.slice(7)
       const params = e.params ? `(${e.params.map(sub).join(', ')})` : ''
@@ -190,6 +201,11 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
       if (!aliasNames && !params && /^count$/i.test(e.name) && e.args.length === 1) {
         const only = e.args[0]
         if (only?.k === 'lit' && typeof only.v === 'number' && !only.alias) return 'count()'
+      }
+      // sum of the literal 1 is count() times 1, which the old planner names count().
+      if (!aliasNames && !params && /^sum$/i.test(e.name) && e.args.length === 1) {
+        const only = e.args[0]
+        if (only?.k === 'lit' && only.v === 1 && !only.alias) return 'count()'
       }
       // array()/tuple() like their literals; the old planner folds literal arguments only.
       if (!params && /^array$/i.test(name) && (aliasNames || e.args.every(litEl))) return `[${args}]`
