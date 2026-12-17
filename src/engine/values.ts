@@ -190,6 +190,8 @@ export const timezoneOf = (t: CHType, fallback: string) => typeTimezone(t) ?? fa
 export function toEpochSeconds(v: unknown, t: CHType, tz = 'UTC'): number {
   const b = bare(t).base
   if (b === 'Date' || b === 'Date32') return (v as number) * DAY - tzOffset((v as number) * DAY, tz)
+  // An IPv4 address is a UInt32 everywhere a number is expected.
+  if (b === 'IPv4') return typeof v === 'string' ? v.split('.').reduce((s, p) => s * 256 + Number(p), 0) : Number(v)
   if (typeof v === 'string') return parseDateTime(v, tz) ?? 0
   return Number(v)
 }

@@ -7,7 +7,7 @@ import { CHError } from '../errors'
 import type { Expr, Query, Select, Statement, TableRef } from '../sql/ast'
 import { SyntaxFailure } from '../sql/lexer'
 import { parse } from '../sql/parser'
-import { parseType } from '../types'
+import { parseType, setTypeFieldQuoting } from '../types'
 import { type ClickHouseVersion, compareVersions, meetsMinVersion, parseVersion } from '../versions'
 import { type Catalog, type Col, type Relation, ROW_ENV, type Session, type TaggedRow } from './compile'
 import { executeQuery } from './executor'
@@ -312,6 +312,7 @@ export function runSql(sql: string, opts: RunOptions): RunResult {
   setAliasNames(analyzer)
   setArrayCommonNames(compareVersions(version, parseVersion('24.8')) >= 0)
   setWideCastQuoted(compareVersions(version, parseVersion('26')) >= 0)
+  setTypeFieldQuoting(compareVersions(version, parseVersion('26')) >= 0)
   setDateTime64Clamped(compareVersions(version, parseVersion('26')) < 0)
   canonicalNames(statement.query, !analyzer)
   numberSubqueries(statement.query)

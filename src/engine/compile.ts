@@ -17,6 +17,7 @@ import {
   canBeNullable,
   decimalScale,
   defaultValue,
+  hasInt128,
   hasNullable,
   hasWideInt,
   INT_BITS,
@@ -199,7 +200,17 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
   }
   const t = bare(to)
   const f = bare(from)
-  if (isStringType(t)) return typeof v === 'string' ? v : valueText(v, from, env.tz)
+  if (isStringType(t)) {
+    if (typeof v === 'string') {
+      // Merging branches (if/case) reinterprets a FixedString as String, keeping its zero padding; an explicit CAST trims.
+      if (t.base === 'String' && f.base === 'FixedString') {
+        const width = Number((f.args[0] as { lit: string } | undefined)?.lit ?? 0)
+        return v.padEnd(width, '\0')
+      }
+      return v
+    }
+    return valueText(v, from, env.tz)
+  }
   if (t.base === 'Array') {
     const el = inner(t)
     const src = typeof v === 'string' ? parseLiteralText(v, to) : v instanceof Map ? [...v] : (v as unknown[])
@@ -517,6 +528,9 @@ const SUPPORT_DISABLED = new Set([
   'SYNONYMS',
 ])
 
+/** Functions whose zero-argument call reports NOT_IMPLEMENTED (48) rather than an argument-count error. */
+const ZERO_ARG_NOT_IMPLEMENTED = new Set(['TRANSACTIONLATESTSNAPSHOT', 'TRANSACTIONOLDESTSNAPSHOT'])
+
 const zones = new Map<string, boolean>()
 function validZone(tz: string): boolean {
   let ok = zones.get(tz)
@@ -544,6 +558,11 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     // The JSON path functions report UNSUPPORTED_METHOD rather than an argument count.
     if (args.length === 0 && SUPPORT_DISABLED.has(name.toUpperCase())) throw new CHError(344, `Support for function ${name} is disabled`)
     if (args.length === 0 && ZERO_ARG_UNSUPPORTED.has(name.toUpperCase())) throw new CHError(35, `Unsupported method for function ${name}`)
+    if (args.length === 0 && ZERO_ARG_NOT_IMPLEMENTED.has(name.toUpperCase())) throw new CHError(48, `Function ${name} is not implemented`)
+    // nested answers UNSUPPORTED_METHOD only in 24.x and 25.x; stem is disabled before 26.
+    if (args.length === 0 && /^nested$/i.test(name) && sc.s.version.major >= 24 && sc.s.version.major < 26)
+      throw new CHError(35, `Unsupported method for function ${name}`)
+    if (args.length === 0 && /^stem$/i.test(name) && sc.s.version.major < 26) throw new CHError(344, `Support for function ${name} is disabled`)
     if (args.length === 0) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
     throw new CHError(48, `fakehouse does not implement function ${name}`)
   }
@@ -581,7 +600,10 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     value: a.konst ? evalConst(a) : undefined,
   }))
   // A NULL argument answers Nullable(Nothing); a genuinely non-nullable Nothing answers Nothing.
-  if (!skip && onlyNull) return konst(args.some((a) => a.type.base === 'Nothing') ? T('Nothing') : T('Nullable(Nothing)'), null)
+  if (!skip && onlyNull) {
+    if (def.nothing) return konst(args.some((a) => a.type.base === 'Nothing') ? def.nothing : makeNullable(def.nothing), null)
+    return konst(args.some((a) => a.type.base === 'Nothing') ? T('Nothing') : T('Nullable(Nothing)'), null)
+  }
   if (args.length === 0 && rejectsZeroArgs(name, sc.s.env.version)) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
   if (args.length && def.args && (args.length < def.args[0] || args.length > def.args[1]))
     throw new CHError(
@@ -955,12 +977,7 @@ function ifSupertype(ts: CHType[], version: string): CHType | null {
   return supertype(ts)
 }
 
-function compileIf(conds: Compiled[], branches: Compiled[], sc: Scope, foldConst = false): Compiled {
-  // The old planner folds a literal condition before typing the branches.
-  if (foldConst && conds.length === 1 && Number.parseInt(sc.s.env.version, 10) < 24) {
-    const chosen = branches[truthy(evalConst(conds[0] as Compiled)) ? 0 : 1]
-    if (chosen) return chosen
-  }
+function compileIf(conds: Compiled[], branches: Compiled[], sc: Scope): Compiled {
   const st = ifSupertype(
     branches.map((b) => b.type),
     sc.s.env.version
@@ -988,7 +1005,7 @@ function compileIf(conds: Compiled[], branches: Compiled[], sc: Scope, foldConst
 function sameKind(a: CHType, b: CHType): boolean {
   const x = bare(a)
   const y = bare(b)
-  if (isStringType(y)) return isStringType(x)
+  if (isStringType(y)) return isStringType(x) && !(x.base !== y.base && (x.base === 'FixedString' || y.base === 'FixedString'))
   if (isInt(y) || isFloat(y)) return isInt(x) || isFloat(x)
   if (isDate(y)) return isDate(x)
   if (isDateTime(y) || isDateTime64(y)) return isDateTime(x) || isDateTime64(x)
@@ -1132,6 +1149,8 @@ function compileNode(e: Expr, sc: Scope): Compiled {
           )
         : T('Nothing')
       if (!el) throw new CHError(386, 'There is no supertype for array elements')
+      // 23.x has no 128-bit supertype for a signed/unsigned 64-bit mix of literal types.
+      if (sc.s.version.major < 24 && hasInt128(el) && !items.some((x) => hasWideInt(x.type))) throw new CHError(386, 'There is no supertype for array elements')
       // A literal array narrows a 128/256-bit element type when every value fits 64 bits.
       if (items.every((x) => x.konst) && !items.some((x) => hasWideInt(x.type)))
         el = narrowWide(
@@ -1222,6 +1241,24 @@ function compileNode(e: Expr, sc: Scope): Compiled {
   }
 }
 
+/** getMergeTreeSetting('name'): a server MergeTree setting, or UNKNOWN_SETTING. */
+function compileGetMergeTreeSetting(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
+  if (e.params?.length) throw new CHError(309, 'Function getMergeTreeSetting is not parametric.')
+  if (e.args.length !== 1) throw new CHError(42, `Number of arguments for function getMergeTreeSetting doesn't match: passed ${e.args.length}, should be 1`)
+  const arg = e.args[0]
+  if (arg?.k === 'lit' && arg.v === null) return konst(T('Nullable(Nothing)'), null)
+  if (arg?.k !== 'lit' || typeof arg.v !== 'string')
+    throw new CHError(43, 'The argument of function getMergeTreeSetting should be a constant string with the name of a setting')
+  const row = profileFor(sc.s.env.version).mergeTreeSettings.find(([name]) => name === arg.v)
+  if (!row) throw new CHError(115, `Unknown setting '${arg.v}'`)
+  const [, value, type] = row
+  if (/^Bool/.test(type)) return konst(T('Bool'), value === '1' || value === 'true')
+  if (/^(Float|Seconds)/.test(type)) return konst(T('Float64'), Number(value))
+  const t = /^'/.test(type) ? T('String') : (parseType(type.replace(/^auto\((.*)\)$/, '$1')) ?? T('String'))
+  const text = value.replace(/^'(.*)'$/, '$1')
+  return konst(t, isInt(t) ? Number(text) : isFloat(t) ? Number(text) : text)
+}
+
 /** getSetting('name'): the value with the type ClickHouse gives its Field (smallest integer, Float64 for seconds). */
 function compileGetSetting(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   const arg = e.args[0]
@@ -1264,8 +1301,25 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     return { type, ev: (c) => c.row[idx] }
   }
   if (lower === 'if' && e.args.length === 3) {
-    const cond = e.args[0] as Expr
-    return compileIf([compile(cond, sc)], [compile(e.args[1] as Expr, sc), compile(e.args[2] as Expr, sc)], sc, cond.k === 'lit' && cond.v !== null)
+    const [cond, then, els] = e.args as [Expr, Expr, Expr]
+    const cc = compile(cond, sc)
+    const cv = cc.konst ? evalConst(cc) : null
+    // A constant condition analyzes only the chosen branch: the other one may not even exist.
+    // A NULL condition is not constant here: the result is the branches' common type.
+    if (cc.konst && cv !== null) {
+      const chosen = truthy(cv) ? 1 : 2
+      const picked = compile(chosen === 1 ? then : els, sc)
+      // Before 24 the old planner folds the whole call, name included.
+      if (Number.parseInt(sc.s.env.version, 10) < 24) return picked
+      let other: Compiled | null = null
+      try {
+        other = compile(chosen === 1 ? els : then, sc)
+      } catch {}
+      if (!other) return picked
+      const branches = chosen === 1 ? [picked, other] : [other, picked]
+      return compileIf([cc], branches, sc)
+    }
+    return compileIf([cc], [compile(then, sc), compile(els, sc)], sc)
   }
   if (lower === 'multiif') {
     if (e.args.length < 3 || e.args.length % 2 === 0) throw new CHError(42, `Invalid number of arguments for function ${name}`)
@@ -1275,10 +1329,13 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     return compileIf(conds, branches, sc)
   }
   if (name === 'getSetting') return compileGetSetting(e, sc)
+  if (name === 'getMergeTreeSetting' && serverHasFunction(sc.s.env.version, name)) return compileGetMergeTreeSetting(e, sc)
   if (name === 'finalizeAggregation' && serverHasFunction(sc.s.env.version, name)) {
     const [a, extra] = e.args.map((x) => compile(x, sc))
     const st = a && !extra ? stateOf(a.type) : null
     if (!a || extra) throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${e.args.length}, should be 1`)
+    // finalizeAggregation(NULL) is NULL, not a type error.
+    if (isNothing(a.type)) return konst(T('Nullable(Nothing)'), null)
     if (!st) throw new CHError(43, `Argument for function ${name} must have type AggregateFunction - state of aggregate function.`)
     const env = sc.s.env
     // An AggregateFunction type naming a function the server does not have fails at CAST.
@@ -1300,12 +1357,12 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     if (!agg) throw unknownFunction(sc.s, name, exprName(e))
     return compileAggregate(e, sc, agg)
   }
-  return compileScalar(
-    name,
-    e.args.map((a) => compile(a, sc)),
-    sc,
-    exprName(e)
-  )
+  const scalarArgs = e.args.map((a) => compile(a, sc))
+  // From 24.x locate follows MySQL's (needle, haystack) order; position stays (haystack, needle).
+  // The column name keeps the written call, so swap the compiled arguments, not the AST.
+  if (lower === 'locate' && scalarArgs.length >= 2 && meetsMinVersion(sc.s.version, 24))
+    scalarArgs.splice(0, 2, scalarArgs[1] as Compiled, scalarArgs[0] as Compiled)
+  return compileScalar(name, scalarArgs, sc, exprName(e))
 }
 
 /** Does this expression (through aliases) contain a non-window aggregate? */

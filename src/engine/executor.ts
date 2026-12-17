@@ -888,13 +888,31 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     const sc = scopeFor(s, [...rel.cols, ...starCols], aliases, ctes, sel)
     sc.arrayJoins = ajMap
     const ajArgs = (node as Expr & { k: 'fn' }).args
-    if (ajArgs.length !== 1) throw new CHError(42, `Number of arguments for function arrayJoin doesn't match: passed ${ajArgs.length}, should be 1`)
+    // 23.x reports an empty argument list as TYPE_MISMATCH; later versions as a count error.
+    if (ajArgs.length !== 1)
+      throw new CHError(s.version.major < 24 ? 53 : 42, `Number of arguments for function arrayJoin doesn't match: passed ${ajArgs.length}, should be 1`)
     const arg = compile(ajArgs[0] as Expr, sc)
     const t = bare(arg.type)
-    const elType = isArray(t) ? inner(t) : arg.type
+    // A Map joins as its entries, each one a named (keys, values) tuple.
+    const mapJoin = t.base === 'Map'
+    const elType = isArray(t)
+      ? inner(t)
+      : mapJoin
+        ? {
+            base: 'Tuple',
+            args: [
+              { field: 'keys', type: inner(t, 0) },
+              { field: 'values', type: inner(t, 1) },
+            ],
+          }
+        : arg.type
     const idx = rel.cols.length
     const rows: unknown[][] = []
-    for (const r of rel.rows) for (const v of (arg.ev({ row: [...r, ...r] }) as unknown[]) ?? []) rows.push([...r, v])
+    for (const r of rel.rows) {
+      const joined = arg.ev({ row: [...r, ...r] })
+      const vs = mapJoin ? [...((joined as Map<unknown, unknown>) ?? new Map())] : ((joined as unknown[]) ?? [])
+      for (const v of vs) rows.push([...r, v])
+    }
     rel = { cols: [...rel.cols, { name: `__arrayJoin${idx}`, type: elType, quals: [] }], rows }
     ajMap.set(node, idx)
     // The alias-expanded copy of this expression (a shallow clone) compiles through the same column.

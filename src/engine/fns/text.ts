@@ -455,8 +455,8 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
       const last = stripNullable(elems[elems.length - 1] as CHType)
       return { base: 'Array', args: [elems.every(hasNullable) ? makeNullable(last) : last] }
     },
-    // The server walks its hash set backwards for a single array.
-    run: (v) => {
+    // Before 24 the server walked its hash set backwards for a single array.
+    run: (v, _a, _r, env) => {
       const others = v.slice(1).map((a) => new Set((a as unknown[]).map(valueKey)))
       const seen = new Set<string>()
       const out = (v[0] as unknown[]).filter((x) => {
@@ -465,7 +465,7 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
         seen.add(k)
         return true
       })
-      return v.length === 1 ? out.reverse() : out
+      return v.length === 1 && Number.parseInt(env.version, 10) < 24 ? out.reverse() : out
     },
   },
   arrayCompact: {
@@ -849,13 +849,17 @@ function tldText(s: string): string {
   const i = (host ?? '').lastIndexOf('.')
   return i >= 0 ? (host as string).slice(i + 1) : ''
 }
-function hasToken(ci: boolean): ScalarDef['run'] {
+function hasToken(ci: boolean, orNull = false): ScalarDef['run'] {
   return (v, _a, _r, env) => {
     const n = lower(str(v[1]), ci)
     // The empty needle matches every row before 24, is an error in 24 and 25, and matches none since.
+    // The OrNull variants answer NULL instead of the error.
     if (!n) {
       if (major(env) < 24) return 1
-      if (major(env) < 26) throw new CHError(36, 'Needle must not be empty')
+      if (major(env) < 26) {
+        if (orNull) return null
+        throw new CHError(36, 'Needle must not be empty')
+      }
       return 0
     }
     if (TOKEN_SEP.test(n)) throw new CHError(36, 'Needle must not contain whitespace or separator characters')
@@ -895,8 +899,8 @@ define({
   },
   hasToken: { args: [2, 2], ret: strs('hasToken', U8, 0, 1), run: hasToken(false) },
   hasTokenCaseInsensitive: { args: [2, 2], ret: strs('hasTokenCaseInsensitive', U8, 0, 1), run: hasToken(true) },
-  hasTokenOrNull: { args: [2, 2], ret: strs('hasTokenOrNull', makeNullable(U8), 0, 1), run: hasToken(false) },
-  hasTokenCaseInsensitiveOrNull: { args: [2, 2], ret: strs('hasTokenCaseInsensitiveOrNull', makeNullable(U8), 0, 1), run: hasToken(true) },
+  hasTokenOrNull: { args: [2, 2], ret: strs('hasTokenOrNull', makeNullable(U8), 0, 1), run: hasToken(false, true) },
+  hasTokenCaseInsensitiveOrNull: { args: [2, 2], ret: strs('hasTokenCaseInsensitiveOrNull', makeNullable(U8), 0, 1), run: hasToken(true, true) },
   alphaTokens: {
     args: [1, 2],
     ret: (a) => typed('alphaTokens', T('Array(String)'), isInt, 1)(a),

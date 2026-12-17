@@ -145,8 +145,9 @@ function fromCompact(name: string, kind: string): ScalarDef {
       const frac = time && dt64 ? raw - n : 0
       const ymdN = time ? Math.floor(n / 1e6) : n
       const year = Math.floor(ymdN / 10000)
-      // Before 26 the extended range stopped at 1900-01-01.
-      const days = n >= 0 && (year >= 1900 || major(env) >= 26 || kind === 'Date') ? dayOf(year, Math.floor(ymdN / 100) % 100, ymdN % 100) : null
+      // Before 26 the date tables cover 1900..2299; outside that the result is the epoch.
+      const inRange = major(env) >= 26 || (year >= 1900 && year <= 2299)
+      const days = n >= 0 && (inRange || kind === 'Date') ? dayOf(year, Math.floor(ymdN / 100) % 100, ymdN % 100) : null
       const hms = n % 1e6
       const h = Math.floor(hms / 1e4)
       const mi = Math.floor(hms / 100) % 100
@@ -1245,9 +1246,10 @@ for (const joda of [false, true]) {
     }
   }
 }
-// The 32-bit best-effort parsers answer like parseDateTimeBestEffort.
+// The 32-bit best-effort parsers answer like parseDateTimeBestEffort, under their own name
+// (the old planner prints the name the factory registered, so they must not share the def).
 for (const k of Object.keys(DATES_FUNCTIONS).filter((n) => n.startsWith('parseDateTimeBestEffort')))
-  DATES_FUNCTIONS[k.replace('parseDateTime', 'parseDateTime32')] = DATES_FUNCTIONS[k] as ScalarDef
+  DATES_FUNCTIONS[k.replace('parseDateTime', 'parseDateTime32')] = { ...(DATES_FUNCTIONS[k] as ScalarDef) }
 
 // An alias from 24 on.
 DATES_FUNCTIONS.MAKEDATE = {

@@ -682,17 +682,19 @@ const colour = (name: string, toLch: boolean): ScalarDef =>
   )
 
 /** getTypeSerializationStreams: the stream names of a type; a constant String argument names the type. */
-function streams(t: CHType, path: string[] = []): string[] {
+function streams(t: CHType, path: string[] = [], major = 999): string[] {
   const b = stripLC(t)
   const at = (...p: string[]) => `{${[...path, ...p].join(', ')}}`
-  const deeper = (x: CHType, ...p: string[]) => streams(x, [...path, ...p])
-  if (t.base === 'LowCardinality') return [at('DictionaryKeys'), at('DictionaryIndexes')]
+  const deeper = (x: CHType, ...p: string[]) => streams(x, [...path, ...p], major)
+  // 23.x still prints the tuple delimiter setting in the stream name.
+  const el = (name: string) => (major < 24 ? `TupleElement(${name}, escape_tuple_delimiter = true)` : `TupleElement(${name})`)
+  if (t.base === 'LowCardinality') return [at(major < 25 ? 'DictionaryKeys, Regular' : 'DictionaryKeys'), at('DictionaryIndexes')]
   if (b.base === 'Nullable') return [at('NullMap'), ...deeper(inner(b), 'NullableElements')]
   if (isArray(b)) return [at('ArraySizes'), ...deeper(inner(b), 'ArrayElements')]
-  if (b.base === 'Map')
-    return [at('ArraySizes'), ...deeper(inner(b, 0), 'ArrayElements', 'TupleElement(keys)'), ...deeper(inner(b, 1), 'ArrayElements', 'TupleElement(values)')]
-  if (isTuple(b)) return tupleElements(b).flatMap((e, i) => deeper(e.type, `TupleElement(${e.name ?? i + 1})`))
-  return [...(b.base === 'String' ? [at('InlinedStringSizes()')] : []), at('Regular')]
+  if (b.base === 'Map') return [at('ArraySizes'), ...deeper(inner(b, 0), 'ArrayElements', el('keys')), ...deeper(inner(b, 1), 'ArrayElements', el('values'))]
+  if (isTuple(b)) return tupleElements(b).flatMap((e, i) => deeper(e.type, el(e.name ?? String(i + 1))))
+  // 26.x added the InlinedStringSizes stream for String.
+  return [...(b.base === 'String' && major >= 26 ? [at('InlinedStringSizes()')] : []), at('Regular')]
 }
 
 const M64 = (1n << 64n) - 1n
@@ -1389,6 +1391,26 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
       return narrow(interleave(v.map((x) => BigInt(x as number))))
     },
   },
+  // mortonDecode(n, code) is the inverse of mortonEncode: n coordinates, each taking every n-th bit.
+  mortonDecode: {
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function mortonDecode doesn't match: passed ${a.length}`)
+      if (!isInt((a[0] as Arg).type) || !isUnsigned((a[0] as Arg).type)) throw illegal('mortonDecode', 1, (a[0] as Arg).type)
+      if (!isInt((a[1] as Arg).type) || !isUnsigned((a[1] as Arg).type)) throw illegal('mortonDecode', 2, (a[1] as Arg).type)
+      const n = Number((a[0] as Arg).value ?? 0)
+      return { base: 'Tuple', args: Array.from({ length: Math.min(Math.max(n, 0), 64) }, () => U64) }
+    },
+    run: (v) => {
+      const n = toNumber(v[0])
+      if (n < 1) return []
+      const code = BigInt(v[1] as number)
+      return Array.from({ length: n }, (_, i) => {
+        let x = 0n
+        for (let bit = i, j = 0; bit < 64; bit += n, j++) if ((code >> BigInt(bit)) & 1n) x |= 1n << BigInt(j)
+        return narrow(x)
+      })
+    },
+  },
   hilbertEncode: curve('hilbertEncode', 24, 2, (v) => (v.length === 1 ? (v[0] as bigint) : hilbert(v))),
   h3GetResolution: h3Bits('h3GetResolution', h3Res),
   h3GetBaseCell: h3Bits('h3GetBaseCell', (i) => Number((i >> 45n) & 127n)),
@@ -1598,7 +1620,18 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
       if (a.length !== 1) throw new CHError(42, `Number of arguments for function getTypeSerializationStreams doesn't match: passed ${a.length}`)
       return AS
     },
-    run: (v, a) => streams(isStringType((a[0] as Arg).type) ? T(String(v[0])) : (a[0] as Arg).type),
+    // A constant String argument names the type; 23.x falls back to String when it is not a type.
+    run: (v, a, _r, env) => {
+      const major = Number.parseInt(env.version, 10)
+      const t = (a[0] as Arg).type
+      if (!isStringType(t)) return streams(t, [], major)
+      try {
+        return streams(T(String(v[0])), [], major)
+      } catch {
+        if (major < 24) return streams(t, [], major)
+        throw new CHError(50, `Unknown data type family: ${String(v[0])}`)
+      }
+    },
   },
   compareSubstrings: def(
     'compareSubstrings',

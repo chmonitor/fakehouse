@@ -12,9 +12,24 @@ export interface CHType {
 
 const isType = (a: TypeArg): a is CHType => 'base' in a
 
+/** Tuple element names that are SQL keywords (or not identifiers) print backticked. */
+const RESERVED_FIELD = new Set(
+  (
+    'values skip select from where insert into table create drop alter join on using as and or not null is in like between case when then else end ' +
+    'union all distinct with group order by limit having offset prewhere sample partition ttl settings format default materialized alias ' +
+    'asc desc ascending descending interval engine index primary granularity'
+  ).split(' ')
+)
+let quoteReservedFields = false
+/** 26.x backticks a keyword tuple element name (Tuple(keys String, `values` UInt8)); older versions do not. */
+export const setTypeFieldQuoting = (on: boolean): void => {
+  quoteReservedFields = on
+}
+const fieldText = (n: string) => (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(n) || (quoteReservedFields && RESERVED_FIELD.has(n.toLowerCase())) ? `\`${n}\`` : n)
+
 export function typeToString(t: CHType): string {
   if (!t.args.length) return t.base === 'Tuple' ? 'Tuple()' : t.base
-  const args = t.args.map((a) => (isType(a) ? typeToString(a) : 'lit' in a ? a.lit : `${a.field} ${typeToString(a.type)}`))
+  const args = t.args.map((a) => (isType(a) ? typeToString(a) : 'lit' in a ? a.lit : `${fieldText(a.field)} ${typeToString(a.type)}`))
   return `${t.base}(${args.join(', ')})`
 }
 
@@ -269,6 +284,13 @@ export function hasWideInt(t: CHType): boolean {
   const b = bare(t)
   if (isInt(b) && (INT_BITS[b.base] ?? 64) > 64) return true
   return b.args.some((a) => 'base' in a && hasWideInt(a))
+}
+
+/** Does the type contain a 128-bit integer component? */
+export function hasInt128(t: CHType): boolean {
+  const b = bare(t)
+  if (isInt(b) && INT_BITS[b.base] === 128) return true
+  return b.args.some((a) => 'base' in a && hasInt128(a))
 }
 
 /** A literal container narrows a 128/256-bit integer type when every value fits in 64 bits. */

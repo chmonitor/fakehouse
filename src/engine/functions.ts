@@ -11,8 +11,10 @@ import {
   type CHType,
   canBeInsideLowCardinality,
   decimalScale,
+  defaultValue,
   dt64Precision,
   enumValues,
+  hasInt128,
   hasNullable,
   hasWideInt,
   INT_BITS,
@@ -106,6 +108,8 @@ export interface ScalarDef {
   nulls?: 'skip'
   /** ret and run see Nullable wrappers instead of the stripped argument types. */
   seesNullable?: boolean
+  /** Result type for a NULL argument, for functions that do not propagate Nothing (toBool(NULL) is Nullable(Bool)). */
+  nothing?: CHType
   /** Result is LowCardinality when every non-constant argument is. */
   lc?: boolean
   args?: [number, number]
@@ -121,6 +125,79 @@ const F64 = T('Float64')
 const illegal = (fn: string, t: CHType, n = 1) => new CHError(43, `Illegal type ${typeToString(t)} of argument #${n} of function ${fn}`)
 const cannotParseDate = (v: string, t: string): never => {
   throw new CHError(6, `Cannot parse string '${v}' as ${t}`)
+}
+
+/** Jaro similarity over sequences (code points for strings). */
+function jaro(a: unknown[], b: unknown[]): number {
+  if (!a.length && !b.length) return 1
+  if (!a.length || !b.length) return 0
+  const range = Math.max(0, Math.floor(Math.max(a.length, b.length) / 2) - 1)
+  const bm = new Array(b.length).fill(false)
+  const am = new Array(a.length).fill(false)
+  let m = 0
+  for (let i = 0; i < a.length; i++) {
+    const lo = Math.max(0, i - range)
+    const hi = Math.min(i + range, b.length - 1)
+    for (let j = lo; j <= hi; j++)
+      if (!bm[j] && a[i] === b[j]) {
+        am[i] = bm[j] = true
+        m++
+        break
+      }
+  }
+  if (!m) return 0
+  let t = 0
+  let k = 0
+  for (let i = 0; i < a.length; i++)
+    if (am[i]) {
+      while (!bm[k]) k++
+      if (a[i] !== b[k]) t++
+      k++
+    }
+  return (m / a.length + m / b.length + (m - t / 2) / m) / 3
+}
+
+function jaroWinkler(a: unknown[], b: unknown[]): number {
+  const j = jaro(a, b)
+  let prefix = 0
+  while (prefix < 4 && prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++
+  return j + prefix * 0.1 * (1 - j)
+}
+
+/** Unrestricted Damerau-Levenshtein distance (adjacent transposition counts as one edit). */
+function damerau(a: unknown[], b: unknown[]): number {
+  const maxdist = a.length + b.length
+  const d: number[][] = Array.from({ length: a.length + 2 }, () => new Array<number>(b.length + 2).fill(0))
+  d[0]![0] = maxdist
+  for (let i = 0; i <= a.length; i++) {
+    d[i + 1]![0] = maxdist
+    d[i + 1]![1] = i
+  }
+  for (let j = 0; j <= b.length; j++) {
+    d[0]![j + 1] = maxdist
+    d[1]![j + 1] = j
+  }
+  const last = new Map<unknown, number>()
+  for (let i = 1; i <= a.length; i++) {
+    let db = 0
+    for (let j = 1; j <= b.length; j++) {
+      const k = last.get(b[j - 1]) ?? 0
+      const l = db
+      let cost = 1
+      if (a[i - 1] === b[j - 1]) {
+        cost = 0
+        db = j
+      }
+      d[i + 1]![j + 1] = Math.min(
+        (d[i]![j] as number) + cost,
+        (d[i + 1]![j] as number) + 1,
+        (d[i]![j + 1] as number) + 1,
+        (d[k]![l] as number) + (i - k - 1) + 1 + (j - l - 1)
+      )
+    }
+    last.set(a[i - 1], i)
+  }
+  return d[a.length + 1]![b.length + 1] as number
 }
 
 /** splitByChar/splitByString: max_substrings keeps the first pieces; 0 or less keeps all. */
@@ -166,6 +243,8 @@ function negateType(t: CHType): CHType {
   if (b.base === 'Nothing') return T('Nullable(Nothing)')
   if (isFloat(b) || isDecimal(b)) return b
   if (b.base.startsWith('Interval')) return b
+  // Bool is stored as UInt8, so negating it widens to Int16 like any other unsigned byte.
+  if (b.base === 'Bool') return T('Int16')
   return intType(true, isUnsigned(b) ? Math.min(bits(b) * 2, 64) : bits(b))
 }
 
@@ -199,7 +278,16 @@ export function arithmeticType(op: string, a: CHType, b: CHType, major = 99): CH
       return x
     }
     if (op === 'plus' && isTimeLike(y) && (isIv(x) || isInt(x))) return y
-    if (op === 'minus' && isTimeLike(x) && isTimeLike(y)) return isDate(x) && isDate(y) ? T('Int32') : T('Int32')
+    if (op === 'minus' && isTimeLike(x) && isTimeLike(y)) {
+      // Subtracting a DateTime64 is only allowed from 25.8; before that it is an illegal type.
+      if (!(isDate(x) && isDate(y)) && (isDateTime64(x) || isDateTime64(y))) {
+        if (major < 25) throw illegal(op, b, 2)
+        // A DateTime64 difference keeps its sub-second digits as a Decimal(18, scale).
+        const scale = Math.max(isDateTime64(x) ? dt64Precision(x) : 0, isDateTime64(y) ? dt64Precision(y) : 0)
+        return T(`Decimal(18, ${scale})`)
+      }
+      return T('Int32')
+    }
     if (isIv(x) && isIv(y) && x.base === y.base) return x
     if (isIv(x) && isIv(y)) return { base: 'Tuple', args: [x, y] }
   }
@@ -353,7 +441,15 @@ function arithOne(op: string, x: unknown, xt: CHType, y: unknown, yt: CHType, re
         return addInterval(parseDateTime(String(y), env.tz) ?? 0, strT, toNumber(x), xt, 1, ret, env.tz)
     }
     if (isTimeLike(xt) && isInt(yt)) return Number(x) + (op === 'plus' ? 1 : -1) * toNumber(y)
-    if (op === 'minus' && isTimeLike(xt) && isTimeLike(yt)) return toNumber(x) - toNumber(y)
+    if (op === 'minus' && isTimeLike(xt) && isTimeLike(yt)) {
+      const d = toNumber(x) - toNumber(y)
+      if (!isDecimal(ret)) return d
+      // Decimal(18, scale) holds at most 18 digits: a difference of two far-apart DateTimes overflows.
+      const scale = decimalScale(ret)
+      const ticks = Math.round(d * 10 ** scale)
+      if (Math.abs(ticks) > 10 ** 18 - 1) throw new CHError(407, 'Decimal value is out of range')
+      return ticks / 10 ** scale
+    }
   }
   // Exact 64-bit integer arithmetic when doubles would round.
   if (isInt(ret) && isIntegral(x) && isIntegral(y) && (op === 'plus' || op === 'minus' || op === 'multiply')) {
@@ -978,6 +1074,8 @@ function toInt(name: string, mode: 'throw' | 'zero' | 'null'): ScalarDef {
     run: (v, a, ret) => {
       const x = v[0]
       const at = bare((a[0] as Arg).type)
+      // An IPv4 address converts as the UInt32 it is stored as.
+      if (at.base === 'IPv4') return wrapInt(typeof x === 'string' ? x.split('.').reduce((s, p) => s * 256 + Number(p), 0) : toNumber(x), t)
       // A Nullable argument turns a failed conversion into NULL instead of an error.
       const nullable = hasNullable(ret)
       const fail = (): unknown => {
@@ -1223,21 +1321,43 @@ function positiveModulo(name: string): ScalarDef {
 }
 
 /** Common type of least/greatest: Nothing arguments do not drag it down, but a NULL makes it Nullable. */
-const leastGreatestType = (a: Arg[], env?: Env): CHType => {
+const leastGreatestType = (a: Arg[], env?: Env, least = true): CHType => {
   // Before 25.x a NULL argument made the whole call Nullable(Nothing).
   if (Number.parseInt(env?.version ?? '', 10) < 25 && a.some((x) => bare(x.type).base === 'Nothing')) return T('Nullable(Nothing)')
   const types = a.map((x) => x.type)
   const real = types.filter((t) => bare(t).base !== 'Nothing' && !(isArray(t) && inner(t).base === 'Nothing'))
-  const st = supertype(real.length ? real : types) ?? (a[0] as Arg).type
+  // A Float cannot represent a 64-bit integer exactly, so the pair is rejected.
+  for (let i = 0; i < real.length; i++)
+    for (let j = i + 1; j < real.length; j++) {
+      const [x, y] = [bare(real[i] as CHType), bare(real[j] as CHType)]
+      const bad = (isFloat(x) && isInt(y) && (INT_BITS[y.base] ?? 0) === 64) || (isFloat(y) && isInt(x) && (INT_BITS[x.base] ?? 0) === 64)
+      if (bad)
+        throw new CHError(
+          43,
+          `Illegal types ${typeToString(real[i] as CHType)} and ${typeToString(real[j] as CHType)} of arguments of function ${least ? 'least' : 'greatest'}`
+        )
+    }
+  let st = supertype(real.length ? real : types) ?? (a[0] as Arg).type
+  // A signed/unsigned 64-bit mix would promote to Int128, but the server returns the type of the
+  // argument that actually wins: least(1::UInt64, -1::Int64) is Int64, greatest is UInt64. An
+  // Int8 mixed with UInt64 stays Int128, so only an all-64-bit argument list narrows.
+  if (bare(st).base === 'Int128' && real.length > 1 && real.every((t) => /^U?Int64$/.test(bare(t).base)) && a.every((x) => x.konst)) {
+    let win = 0
+    for (let i = 1; i < a.length; i++) {
+      const c = compareValues((a[win] as Arg).value, (a[i] as Arg).value)
+      if (!(least ? c < 0 : c > 0)) win = i
+    }
+    st = (a[win] as Arg).type
+  }
   return types.some((t) => hasNullable(t) || bare(t).base === 'Nothing') && !hasNullable(st) ? makeNullable(st) : st
 }
 /** A least/greatest fold; a false comparison (NULL, NaN) keeps the later argument, as the server does. */
 const leastGreatest = (least: boolean): ScalarDef => ({
-  ret: (a, env) => leastGreatestType(a, env),
+  ret: (a, env) => leastGreatestType(a, env, least),
   run: (v, a, _r, env) =>
     Number.parseInt(env.version, 10) < 25 && a.some((x) => bare(x.type).base === 'Nothing')
       ? null
-      : v.reduce((m, x) => ((least ? compareValues(m, x) < 0 : compareValues(m, x) > 0) ? m : x)),
+      : v.reduce((m, x) => (m === null ? x : x === null ? m : (least ? compareValues(m, x) < 0 : compareValues(m, x) > 0) ? m : x)),
   nulls: 'skip',
 })
 
@@ -1803,7 +1923,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v) => v.find((x) => x !== null) ?? null,
     nulls: 'skip',
   },
-  assumeNotNull: { ret: (a) => stripNullable((a[0] as Arg).type), run: (v, _a) => v[0] ?? null, nulls: 'skip' },
+  // The value keeps the type's default when the argument is NULL: assumeNotNull is a promise, not a cast.
+  assumeNotNull: { ret: (a) => stripNullable((a[0] as Arg).type), run: (v, a) => v[0] ?? defaultValue(stripNullable((a[0] as Arg).type)), nulls: 'skip' },
   toNullable: { ret: (a) => makeNullable((a[0] as Arg).type), run: (v) => v[0], nulls: 'skip' },
   clamp: {
     ret: (a) => {
@@ -1904,6 +2025,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   toBool: {
     ret: fixed(T('Bool')),
+    nothing: T('Bool'),
     run: (v) => {
       if (typeof v[0] !== 'string') return truthy(v[0])
       const s = v[0].trim().toLowerCase()
@@ -2185,7 +2307,12 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   },
   length: {
     ret: fixed(U64),
-    run: (v) => (Array.isArray(v[0]) ? v[0].length : v[0] instanceof Map ? v[0].size : new TextEncoder().encode(str(v[0])).length),
+    // A FixedString always has its declared width, padding included.
+    run: (v, a) => {
+      const t = bare((a[0] as Arg).type)
+      if (t.base === 'FixedString') return Number((t.args[0] as { lit: string }).lit)
+      return Array.isArray(v[0]) ? v[0].length : v[0] instanceof Map ? v[0].size : new TextEncoder().encode(str(v[0])).length
+    },
   },
   lengthUTF8: { ret: fixed(U64), run: (v) => [...str(v[0])].length },
   empty: { ret: fixed(U8), run: (v, a) => (isEmptyValue(v[0], (a[0] as Arg).type) ? 1 : 0) },
@@ -2816,8 +2943,17 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v) => (v[0] as unknown[]).map((x) => (x === null ? null : -toNumber(x))),
   },
   array: {
-    ret: (a) => {
-      const el = supertype(a.map((x) => x.type)) ?? S
+    ret: (a, env) => {
+      const major = env ? Number.parseInt(env.version, 10) : 999
+      const st = supertype(
+        a.map((x) => x.type),
+        major
+      )
+      // 23.x has no 128-bit supertype for a signed/unsigned 64-bit mix of literal types.
+      if (major < 24 && st && hasInt128(st) && !a.some((x) => hasWideInt(x.type))) throw new CHError(386, 'There is no supertype for array elements')
+      // Before Variant (26.x) a mix with no common type is an error, not a String fallback.
+      if (!st && major < 26) throw new CHError(386, 'There is no supertype for array elements')
+      const el = st ?? S
       const narrow = a.every((x) => x.konst) && !a.some((x) => hasWideInt(x.type))
       return {
         base: 'Array',
@@ -2837,10 +2973,24 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   map: {
     // A NULL value is a NULL map element, not a NULL map.
     nulls: 'skip',
-    ret: (a) => {
+    ret: (a, env) => {
+      const major = env ? Number.parseInt(env.version, 10) : 999
       const all = a.every((x) => x.konst) && !a.some((x) => hasWideInt(x.type))
-      const k = supertype(a.filter((_, i) => i % 2 === 0).map((x) => x.type)) ?? S
-      const val = supertype(a.filter((_, i) => i % 2 === 1).map((x) => x.type)) ?? S
+      const kt = supertype(
+        a.filter((_, i) => i % 2 === 0).map((x) => x.type),
+        major
+      )
+      const vt = supertype(
+        a.filter((_, i) => i % 2 === 1).map((x) => x.type),
+        major
+      )
+      // 23.x has no 128-bit supertype for a signed/unsigned 64-bit mix of literal types.
+      if (major < 24 && (!kt || !vt)) throw new CHError(386, 'There is no supertype for map elements')
+      if (major < 24) {
+        for (const x of [kt, vt]) if (x && hasInt128(x) && !a.some((y) => hasWideInt(y.type))) throw new CHError(386, 'There is no supertype for map elements')
+      }
+      const k = kt ?? S
+      const val = vt ?? S
       return {
         base: 'Map',
         args: [
@@ -3399,6 +3549,32 @@ const MORE_FUNCTIONS: Record<string, ScalarDef> = {
     ret: oneNum(T('DateTime64(3)')),
     run: (v) => Number(toBig(v[0]) >> 22n) / 1000,
   },
+  // Two-bit masks used by the analyzer's boolean short-circuit: bit 0 combines with the
+  // function's operation and bit 1 with the opposite one (AND: 0=and, 1=or; OR: 0=or, 1=and).
+  ...(() => {
+    const mask = (and: boolean, name: string): ScalarDef => ({
+      args: [2, 2],
+      ret: () => U8,
+      run: (v, a) => {
+        const ts = a.map((x) => bare(x.type))
+        if (!ts.every(isNumber))
+          throw new CHError(43, `Illegal types ${typeToString(ts[0] as CHType)} and ${typeToString(ts[1] as CHType)} of arguments of function ${name}`)
+        if (!ts.every((t) => t.base === 'UInt8')) throw new CHError(36, `It's a bug! Only UInt8 type is supported by ${name}`)
+        const [x, y] = v.map((n) => toNumber(n) & 0xff) as [number, number]
+        return and ? ((x | y) & 2) | (x & y & 1) : ((x | y) & 1) | (x & y & 2)
+      },
+    })
+    return { __bitBoolMaskAnd: mask(true, '__bitBoolMaskAnd'), __bitBoolMaskOr: mask(false, '__bitBoolMaskOr') }
+  })(),
+  // Internal filter helper: (filter id, value) always accepts, as long as the id is a String.
+  __applyFilter: {
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function __applyFilter doesn't match: passed ${a.length}, should be 2`)
+      if (!isStringType((a[0] as Arg).type)) throw new CHError(43, "First argument of function '__applyFilter' must be a String filter id")
+      return U8
+    },
+    run: () => 1,
+  },
   bitNot: {
     ret: (a, env) => {
       if (a.length !== 1) throw new CHError(42, `Number of arguments for function bitNot doesn't match: passed ${a.length}`)
@@ -3472,6 +3648,107 @@ const MORE_FUNCTIONS: Record<string, ScalarDef> = {
         }
       }
       return new TextDecoder().decode(new Uint8Array(out))
+    },
+  },
+  // RFC 4648 base32, the strict variant of tryBase32Decode: a bad character is an error.
+  base32Decode: {
+    ret: (a) => {
+      if (!a.length) throw new CHError(42, "Number of arguments for function base32Decode doesn't match: passed 0")
+      return S
+    },
+    run: (v) => {
+      const s = str(v[0]).replace(/=+$/, '')
+      let bits = 0
+      let val = 0
+      const out: number[] = []
+      for (const c of s) {
+        const i = BASE32.indexOf(c.toUpperCase())
+        if (i < 0) throw new CHError(6, `Cannot decode base32 string '${str(v[0])}'`)
+        val = ((val << 5) | i) >>> 0
+        bits += 5
+        if (bits >= 8) {
+          bits -= 8
+          out.push(Math.floor(val / 2 ** bits) % 256)
+        }
+      }
+      return new TextDecoder().decode(new Uint8Array(out))
+    },
+  },
+  // Field names of a tuple, or the 1-based position when an element is unnamed.
+  tupleNames: {
+    ret: (a) => {
+      if (a.length !== 1) throw new CHError(42, `Number of arguments for function tupleNames doesn't match: passed ${a.length}`)
+      if (!isTuple((a[0] as Arg).type)) throw illegal('tupleNames', (a[0] as Arg).type)
+      return T('Array(String)')
+    },
+    run: (_v, a) => tupleElements(bare((a[0] as Arg).type)).map((e, i) => e.name ?? String(i + 1)),
+  },
+  jaroSimilarity: {
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function jaroSimilarity doesn't match: passed ${a.length}`)
+      return F64
+    },
+    run: (v) => jaro([...str(v[0])], [...str(v[1])]),
+  },
+  jaroWinklerSimilarity: {
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function jaroWinklerSimilarity doesn't match: passed ${a.length}`)
+      return F64
+    },
+    run: (v) => jaroWinkler([...str(v[0])], [...str(v[1])]),
+  },
+  damerauLevenshteinDistance: {
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function damerauLevenshteinDistance doesn't match: passed ${a.length}`)
+      return U64
+    },
+    run: (v) => damerau([...str(v[0])], [...str(v[1])]),
+  },
+  // A sort key that orders digit runs by value: each run is stripped of leading zeros and
+  // prefixed with a character for its length ('1' is '01', '123' is '2123').
+  naturalSortKey: {
+    ret: (a) => {
+      if (a.length !== 1) throw new CHError(42, `Number of arguments for function naturalSortKey doesn't match: passed ${a.length}`)
+      return S
+    },
+    run: (v) =>
+      str(v[0]).replace(/\d+/g, (m) => {
+        const t = m.replace(/^0+/, '') || '0'
+        return String.fromCharCode(48 + t.length - 1) + t
+      }),
+  },
+  // The literal parts of a LIKE pattern; a pattern with a wildcard yields nothing.
+  tokensForLikePattern: {
+    ret: (a) => {
+      if (a.length !== 1) throw new CHError(42, `Number of arguments for function tokensForLikePattern doesn't match: passed ${a.length}`)
+      return T('Array(String)')
+    },
+    run: (v) => {
+      const s = str(v[0])
+      return /[%_]/.test(s) ? [] : s.split(/[^0-9A-Za-z]+/).filter(Boolean)
+    },
+  },
+  currentSchemas: {
+    ret: (a) => {
+      if (a.length !== 1) throw new CHError(42, `Number of arguments for function currentSchemas doesn't match: passed ${a.length}`)
+      return T('Array(String)')
+    },
+    run: () => ['default'],
+  },
+  // The table-name budget left by the database's data path: the path escapes every byte
+  // outside [A-Za-z0-9_] as a three-character escape (a backslash as two).
+  getMaxTableNameLengthForDatabase: {
+    ret: (a) => {
+      if (a.length !== 1) throw new CHError(42, `Number of arguments for function getMaxTableNameLengthForDatabase doesn't match: passed ${a.length}`)
+      if (!isStringType((a[0] as Arg).type)) throw illegal('getMaxTableNameLengthForDatabase', (a[0] as Arg).type)
+      return U64
+    },
+    run: (v) => {
+      const name = str(v[0])
+      if (!name) throw new CHError(117, "Incorrect name for a database. It shouldn't be empty")
+      let escaped = 0
+      for (const b of stringBytes(name)) escaped += b === 0x5c ? 2 : /[0-9A-Za-z_]/.test(String.fromCharCode(b)) ? 1 : 3
+      return 213 - escaped
     },
   },
   bech32Encode: {
@@ -3733,6 +4010,8 @@ const LOWER = new Map(Object.keys(FUNCTIONS).map((k) => [k.toLowerCase(), k]))
  * definition. Functions that legitimately take no arguments are left out.
  */
 const ONE_OR_MORE = [
+  '__bitBoolMaskAnd',
+  '__bitBoolMaskOr',
   'bar',
   'decodeURLComponent',
   'empty',

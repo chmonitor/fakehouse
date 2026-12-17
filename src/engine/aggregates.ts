@@ -193,13 +193,50 @@ const ignoredByMinMax = (v: unknown): boolean => {
   return false
 }
 
+/**
+ * Before 24, min/max only dropped a NULL or NaN at the top level; inside a tuple or map a
+ * NULL was the smallest value and a NaN compared unordered (equal), so the first one stuck.
+ */
+const oldMinMaxCompare = (a: unknown, b: unknown): number => {
+  const nullish = (v: unknown) => v === null || v === undefined
+  if (nullish(a)) return nullish(b) ? 0 : -1
+  if (nullish(b)) return 1
+  if (typeof a === 'number' && typeof b === 'number') {
+    if (Number.isNaN(a) || Number.isNaN(b)) return 0
+    return a < b ? -1 : a > b ? 1 : 0
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      const c = oldMinMaxCompare(a[i], b[i])
+      if (c) return c
+    }
+    return a.length - b.length
+  }
+  if (a instanceof Map && b instanceof Map) {
+    const ea = [...a]
+    const eb = [...b]
+    for (let i = 0; i < Math.min(ea.length, eb.length); i++) {
+      const c =
+        oldMinMaxCompare((ea[i] as [unknown, unknown])[0], (eb[i] as [unknown, unknown])[0]) ||
+        oldMinMaxCompare((ea[i] as [unknown, unknown])[1], (eb[i] as [unknown, unknown])[1])
+      if (c) return c
+    }
+    return ea.length - eb.length
+  }
+  return compareValues(a, b)
+}
+
 const minmax = (dir: 1 | -1): AggDef => ({
   ret: (args) => args[0] as CHType,
-  run: (rows, _p, args) => {
+  run: (rows, _p, args, env) => {
+    const old = Number.parseInt(env.version, 10) < 24
     let best: unknown
     for (const r of rows) {
-      if (ignoredByMinMax(r[0])) continue
-      if (best === undefined || compareValues(r[0], best) * dir > 0) best = r[0]
+      const x = r[0]
+      // A NULL or NaN at the top level is always dropped; from 24 a tuple or map holding one is too.
+      if (x === null || x === undefined || (typeof x === 'number' && Number.isNaN(x))) continue
+      if (!old && ignoredByMinMax(x)) continue
+      if (best === undefined || (old ? oldMinMaxCompare(x, best) : compareValues(x, best)) * dir > 0) best = x
     }
     if (best === undefined) return defaultOf(args[0] as CHType)
     return best
@@ -493,6 +530,24 @@ export const AGGREGATES: Record<string, AggDef> = {
     a: 'n',
     ret: (args) => bare(args[0] as CHType),
     run: (rows) => rows.reduce((s, r, i) => s + Math.max(0, i ? toNumber(r[0]) - toNumber((rows[i - 1] as unknown[])[0]) : 0), 0),
+  },
+  // deltaSumTimestamp(value, timestamp): the rows are taken in timestamp order.
+  deltaSumTimestamp: {
+    a: 'nx',
+    ret: (args, _p, env) => {
+      // From 25.x an 8-bit timestamp (or Bool) is rejected.
+      if (env && Number.parseInt(env.version, 10) >= 25) {
+        const ts = bare(args[1] as CHType)
+        if (ts.base === 'UInt8' || ts.base === 'Bool')
+          throw new CHError(43, `Illegal type ${typeToString(ts)} of argument for aggregate function deltaSumTimestamp, this type is not supported.`)
+      }
+      return bare(args[0] as CHType)
+    },
+    run: (rows) =>
+      rows
+        .map((r, i) => [r, i] as const)
+        .sort((p, q) => compareValues(p[0][1], q[0][1]) || p[1] - q[1])
+        .reduce((s, [r], i, all) => s + Math.max(0, i ? toNumber(r[0]) - toNumber((all[i - 1] as readonly [unknown[], number])[0][0]) : 0), 0),
   },
   groupArrayMovingSum: moving(false),
   groupArrayMovingAvg: moving(true),
@@ -899,7 +954,7 @@ for (const s of (
       'distinctDynamicTypes/d distinctJSONPaths/d ' +
       'distinctJSONPathsAndTypes/d groupArrayIntersect/a sumMapFiltered/mm* sumMapFilteredWithOverflow/mm* sumMapWithOverflow/mm* sumMappedArrays/mm* ' +
       'minMappedArrays/mm* maxMappedArrays/mm* lagInFrame/x*# leadInFrame/x*# row_number/x*# lag/x*# lead/x*# cume_dist/x*# percentRank/x*# ntile/x# nth_value/xx# ' +
-      'nonNegativeDerivative/xx# rank/# denseRank/# stochasticLinearRegression/xx* stochasticLogisticRegression/xx* deltaSumTimestamp/ns gini/n ' +
+      'nonNegativeDerivative/xx# rank/# denseRank/# stochasticLinearRegression/xx* stochasticLogisticRegression/xx* deltaSumTimestamp/nx gini/n ' +
       'estimateCompressionRatio approx_top_k  ' +
       '' +
       '' +

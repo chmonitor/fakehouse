@@ -233,6 +233,8 @@ export class Parser {
       else if (this.acceptKw('WITH', 'CUBE')) s.groupMod = 'CUBE'
       if (this.acceptKw('WITH', 'TOTALS')) s.totals = true
     }
+    // WITH TOTALS also follows a query without GROUP BY (one implicit group).
+    if (this.acceptKw('WITH', 'TOTALS')) s.totals = true
     if (this.acceptKw('HAVING')) s.having = this.expr()
     if (this.acceptKw('WINDOW')) {
       do {

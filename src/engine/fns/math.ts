@@ -192,8 +192,8 @@ MATH_FUNCTIONS.bitNot = {
 }
 // Shifts and rotations: the first argument gives the type, a count past its width shifts everything out.
 const SHIFT: Record<string, (x: bigint, n: bigint, bits: number) => bigint> = {
-  bitShiftLeft: (x, n, bits) => (n < bits ? x << n : 0n),
-  bitShiftRight: (x, n, bits) => (n < bits ? x >> n : 0n),
+  bitShiftLeft: (x, n, bits) => (n >= 0n && n < bits ? x << n : 0n),
+  bitShiftRight: (x, n, bits) => (n >= 0n && n < bits ? x >> n : 0n),
   bitRotateLeft: (x, n, bits) => {
     const u = BigInt.asUintN(bits, x)
     const k = n % BigInt(bits)
@@ -229,6 +229,17 @@ for (const [name, f] of Object.entries(SHIFT)) {
         const width = bytes.length
         const zero = ret.base === 'FixedString' ? '\0'.repeat(width) : ''
         if (n < 0n || n >= BigInt(width * 8)) return zero
+        // A String shifted left grows: the high bits of each byte move to the byte before it.
+        if (ret.base === 'String' && name === 'bitShiftLeft') {
+          if (!width) return ''
+          const whole = Number(n / 8n)
+          const k = Number(n % 8n)
+          const out: number[] = []
+          if (k) out.push((bytes[0] as number) >> (8 - k))
+          for (let i = 0; i < width; i++) out.push((((bytes[i] as number) << k) & 0xff) | (i + 1 < width ? (bytes[i + 1] as number) >> (8 - k) : 0))
+          for (let i = 0; i < whole; i++) out.push(0)
+          return bytesString(Uint8Array.from(out))
+        }
         let x = 0n
         for (const b of bytes) x = (x << 8n) | BigInt(b)
         const bits = BigInt(width * 8)
@@ -238,7 +249,9 @@ for (const [name, f] of Object.entries(SHIFT)) {
         const y = BigInt.asUintN(width * 8, rotate ? (right ? (x >> k) | (x << (bits - k)) : (x << k) | (x >> (bits - k))) : right ? x >> k : x << k)
         return bytesString(Uint8Array.from(Array.from({ length: width }, (_, i) => Number((y >> BigInt((width - 1 - i) * 8)) & 255n))))
       }
-      return wrap(ret, bitsOf(ret), f(big(v[0]), n, bitsOf(ret)))
+      // From 24 the shift count is bounded by the first argument's width, not the widened result's.
+      const bound = major >= 24 ? bitsOf((_a[0] as Arg).type) : bitsOf(ret)
+      return wrap(ret, bitsOf(ret), f(big(v[0]), n, bound))
     },
   }
 }
