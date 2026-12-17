@@ -443,7 +443,8 @@ function wktOf(v: unknown, t: CHType): string {
         throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
       a.slice(0, 2).forEach((x, i) => {
         const e = elem(x)
-        if (!isNumber(e) && !e.base.startsWith('Enum')) throw illegal(name, i, x.type)
+        // The server wants native numbers: a Nullable element is rejected.
+        if (hasNullable(e) || (!isNumber(e) && !e.base.startsWith('Enum'))) throw illegal(name, i, x.type)
       })
       if (roc && a[2] && (!a[2].konst || bare(a[2].type).base !== 'Bool')) throw illegal(name, 2, a[2].type)
       if (a[at] && (!isArray(a[at].type) || !/^U?Int/.test(elem(a[at]).base))) throw illegal(name, at, a[at].type)
@@ -1828,6 +1829,7 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   arrayROCAUC: auc('arrayROCAUC', true),
   arrayAUC: auc('arrayAUC', true, 3),
   arrayAUCPR: auc('arrayAUCPR', false),
+  arrayPRAUC: auc('arrayPRAUC', false),
   ...Object.fromEntries(
     [false, true].flatMap((us) => ['', 'OrNull', 'OrZero'].map((s) => [`parseDateTime64BestEffort${us ? 'US' : ''}${s}`, bestEffort64(us, s)]))
   ),

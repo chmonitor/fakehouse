@@ -48,7 +48,8 @@ export class Parser {
     private readonly sql: string,
     private readonly version?: ClickHouseVersion
   ) {
-    this.t = tokenize(sql)
+    // Before 25.8 a one-digit \x escape was read as a byte; since then it is a syntax error.
+    this.t = tokenize(sql, this.version !== undefined && compareVersions(this.version, parseVersion('25.8')) < 0)
     // U+2212 MINUS SIGN reads as a minus from 24.8; before that it stays an unknown token.
     if (this.atLeast(24, 8)) for (const tok of this.t) if (tok.kind === 'op' && tok.value === '−') tok.value = '-'
   }
@@ -303,6 +304,7 @@ export class Parser {
         s.limit = a
         s.offset = off
       }
+      s.withTies = this.acceptKw('WITH', 'TIES') || s.withTies
     }
     if (this.acceptKw('OFFSET')) {
       s.offset = this.expr()
@@ -899,7 +901,13 @@ export class Parser {
       (next.kind !== 'op' ? !/^(AS|FROM|WHERE|GROUP|ORDER|LIMIT|HAVING|AND|OR|IS|IN)$/i.test(next.value) || next.kind !== 'ident' : next.value === '-')
     ) {
       this.i++
-      const v = this.additive()
+      let v = this.additive()
+      // INTERVAL '2' AS n minute: the alias belongs to the value, the unit follows it.
+      // Only take the AS when a unit comes after the name; otherwise it aliases the whole expression.
+      if (this.isKw('AS') && this.peek(2).kind === 'ident' && INTERVAL_UNITS[this.peek(2).value.toUpperCase()] !== undefined) {
+        this.i++
+        v = { ...v, alias: this.ident() }
+      }
       if (v.k === 'lit' && typeof v.v === 'string') {
         // A string interval may hold several signed value/unit pairs.
         const matches = [...v.v.matchAll(/(-?\d+)\s+([A-Za-z]+)/g)]
@@ -913,7 +921,7 @@ export class Parser {
               args: [{ k: 'lit', v: Number(m[1]), raw: m[1] }],
             }) as Expr
         )
-        if (parts.length === 1) return parts[0] as Expr
+        if (parts.length === 1) return { ...(parts[0] as Expr), alias: v.alias } as Expr
         if (parts.length > 1) return { k: 'tuple', items: parts }
       }
       const unitTok = this.ident().toUpperCase()
@@ -1154,8 +1162,8 @@ export class Parser {
     }
     if (/^(DATE|TIMESTAMP)_?(ADD|SUB|DIFF)$/.test(upper)) return this.dateCall(upper)
     const fn: Expr & { k: 'fn' } = { k: 'fn', name, args: [] }
-    // f(DISTINCT) alone reads a column named DISTINCT.
-    if (this.isKw('DISTINCT') && !this.isOp(')', this.peek())) {
+    // f(DISTINCT) alone reads a column named DISTINCT, and so does f(DISTINCT, ...).
+    if (this.isKw('DISTINCT') && !this.isOp(')', this.peek()) && !this.isOp(',', this.peek())) {
       this.i++
       fn.distinct = true
     } else if (this.isKw('ALL') && !this.isOp(')', this.peek()) && !this.isOp(',', this.peek())) this.i++

@@ -55,6 +55,15 @@ export const setAliasNames = (on: boolean): void => {
 
 const sub = (e: Expr): string => (aliasNames ? e.alias : undefined) ?? exprName(e)
 
+/**
+ * if() calls the compiler folded to one branch because the other one cannot be analyzed.
+ * The name follows the fold, so a nested if() folds too.
+ */
+const foldedIf = new WeakMap<Expr, Expr>()
+export const noteFoldedIf = (e: Expr, chosen: Expr): void => {
+  foldedIf.set(e, chosen)
+}
+
 const isLit = (x: Expr): boolean => x.k === 'lit' || ((x.k === 'array' || x.k === 'tuple') && x.items.every(isLit))
 /** An array literal with a NULL is parsed as the array() function, so `::` does not quote it. */
 const hasNull = (x: Expr): boolean => (x.k === 'lit' ? x.v === null : (x.k === 'array' || x.k === 'tuple') && x.items.some(hasNull))
@@ -150,7 +159,8 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
       // A CASE with a base is named caseWithExpression; a searched CASE stays multiIf.
       if (e.base) {
         const parts = [sub(e.base), ...e.whens.flatMap(([w, t]) => [sub(w), sub(t)])]
-        if (e.else) parts.push(sub(e.else))
+        // The implicit default is the NULL the planner passes as the last argument.
+        parts.push(e.else ? sub(e.else) : 'NULL')
         return `caseWithExpression(${parts.join(', ')})`
       }
       return `multiIf(${e.whens
@@ -159,6 +169,8 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
         .join(', ')})`
     }
     case 'fn': {
+      const folded = foldedIf.get(e)
+      if (folded) return sub(folded)
       // A negated literal cast is named with the sign inside the CAST argument.
       if (/^negate$/i.test(e.name) && e.args.length === 1) {
         const a = e.args[0]

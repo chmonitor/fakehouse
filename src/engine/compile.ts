@@ -32,6 +32,7 @@ import {
   isInt,
   isLowCardinality,
   isNothing,
+  isNumber,
   isStringType,
   isTuple,
   isUnsigned,
@@ -54,7 +55,7 @@ import { ip6Bytes, ip6Text } from './fns/convert'
 import { narrow } from './fns/util'
 import { type Arg, CASE_INSENSITIVE, defaultFor, type Env, lookupFunction, rejectsZeroArgs } from './functions'
 import { missingParam, unknownFunction, unknownIdentifier as unknownIdentifierError, unknownSetting } from './messages'
-import { exprName } from './naming'
+import { exprName, noteFoldedIf } from './naming'
 import { valueText } from './text'
 import {
   checkDecimalOperand,
@@ -227,11 +228,13 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
   // Nested is an array of named tuples in expression context.
   if (t.base === 'Nested') return castValue(v, from, { base: 'Array', args: [{ base: 'Tuple', args: t.args }] }, env)
   if (t.base === 'Tuple') {
-    // A tuple target casts element-wise; a non-array source keeps the server's pass-through.
-    if (!Array.isArray(v)) return v
+    // A tuple target casts element-wise; text is parsed as the tuple literal it prints as.
+    const tv = typeof v === 'string' ? parseLiteralText(v, to) : v
+    // A non-array source keeps the server's pass-through.
+    if (!Array.isArray(tv)) return v
     const src = isTuple(f) ? tupleElements(f) : null
     const el = isArray(f) ? inner(f) : T('String')
-    return tupleElements(t).map((x, i) => castValue(v[i], src ? (src[i]?.type ?? el) : el, x.type, env))
+    return tupleElements(t).map((x, i) => castValue(tv[i], src ? (src[i]?.type ?? el) : el, x.type, env))
   }
   if (t.base === 'Map' && !(v instanceof Map)) {
     if (isArray(f)) return new Map(v as [unknown, unknown][])
@@ -306,16 +309,15 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
       }
       return n
     }
-    // A wide integer stays exact, wrapped to the target width like the server's cast.
     if (isInt(t)) {
       const bits = INT_BITS[t.base] ?? 64
-      if (typeof v === 'bigint' || bits > 64) {
-        const b = typeof v === 'bigint' ? v : Number.isFinite(toNumber(v)) ? BigInt(Math.trunc(toNumber(v))) : 0n
-        return narrow(isUnsigned(t) ? BigInt.asUintN(bits, b) : BigInt.asIntN(bits, b))
-      }
+      // A wide integer stays exact; every integer target wraps to its width like the server's cast.
+      const n = toNumber(v)
+      const b = typeof v === 'bigint' ? v : Number.isFinite(n) ? BigInt(Math.trunc(n)) : null
+      if (b !== null) return narrow(isUnsigned(t) ? BigInt.asUintN(bits, b) : BigInt.asIntN(bits, b))
+      return Math.trunc(n)
     }
-    const n = toNumber(v)
-    return isInt(t) ? Math.trunc(n) : n
+    return toNumber(v)
   }
   if (t.base === 'IPv4' || t.base === 'IPv6') {
     const major = Number.parseInt(env.version, 10)
@@ -382,36 +384,47 @@ function cannotParse(v: string, t: CHType): never {
   throw new CHError(6, `Cannot parse string '${v}' as ${typeToString(bare(t))}`)
 }
 
-/** Parse a text literal such as `['a','b']` or `[1,2]` (query parameter values). */
+/** Split the inside of a literal collection on top-level commas, keeping quotes and nesting. */
+function splitLiteralItems(body: string): string[] {
+  const items: string[] = []
+  let depth = 0
+  let q: string | null = null
+  let cur = ''
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i] as string
+    if (q) {
+      cur += c
+      if (c === '\\') cur += body[++i] ?? ''
+      else if (c === q) q = null
+      continue
+    }
+    if (c === "'" || c === '"') q = c
+    if (c === '[' || c === '(') depth++
+    if (c === ']' || c === ')') depth--
+    if (c === ',' && depth === 0) {
+      items.push(cur)
+      cur = ''
+      continue
+    }
+    cur += c
+  }
+  if (cur.trim()) items.push(cur)
+  return items
+}
+
+/** Parse a text literal such as `['a','b']`, `[1,2]` or `(1,'x')` (query parameter and CAST values). */
 export function parseLiteralText(text: string, type: CHType): unknown {
   const t = bare(type)
   const s = text.trim()
   if (t.base === 'Array') {
     if (!s.startsWith('[')) throw new CHError(130, `Array does not start with '[' character: value ${text} cannot be parsed as ${typeToString(type)}`)
-    const items: string[] = []
-    let depth = 0
-    let q: string | null = null
-    let cur = ''
-    for (let i = 1; i < s.length - 1; i++) {
-      const c = s[i] as string
-      if (q) {
-        cur += c
-        if (c === '\\') cur += s[++i] ?? ''
-        else if (c === q) q = null
-        continue
-      }
-      if (c === "'" || c === '"') q = c
-      if (c === '[' || c === '(') depth++
-      if (c === ']' || c === ')') depth--
-      if (c === ',' && depth === 0) {
-        items.push(cur)
-        cur = ''
-        continue
-      }
-      cur += c
-    }
-    if (cur.trim()) items.push(cur)
-    return items.map((x) => parseLiteralText(x, inner(t)))
+    return splitLiteralItems(s.slice(1, -1)).map((x) => parseLiteralText(x, inner(t)))
+  }
+  if (t.base === 'Tuple') {
+    if (!s.startsWith('(') || !s.endsWith(')'))
+      throw new CHError(130, `Tuple does not start with '(' character: value ${text} cannot be parsed as ${typeToString(type)}`)
+    const els = tupleElements(t)
+    return splitLiteralItems(s.slice(1, -1)).map((x, i) => parseLiteralText(x, els[i]?.type ?? T('String')))
   }
   const unq = /^'(.*)'$/s.exec(s)
   const raw = unq ? (unq[1] as string).replace(/\\(.)/g, '$1') : s
@@ -975,6 +988,10 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
     if (r.konst) {
       const v = evalConst(r)
       const t = bare(r.type)
+      // A numeric set cannot take a String value: TYPE_MISMATCH.
+      const rhsEl = isArray(t) ? inner(t) : t
+      const leftEl = isArray(bare(left.type)) ? inner(bare(left.type)) : bare(left.type)
+      if (isStringType(rhsEl) && isNumber(leftEl)) throw new CHError(53, `Cannot convert field to key type: ${typeToString(rhsEl)} to ${typeToString(leftEl)}`)
       const rows = isArray(t) || isTuple(t) ? (v as unknown[]) : [v]
       if (isDecimal(left.type)) for (const x of rows) checkDecimalOperand(left.type, x)
       keys = new Set(rows.map(toKey))
@@ -1317,7 +1334,23 @@ function compileNode(e: Expr, sc: Scope): Compiled {
         if ([...whenArgs, ...thens].some((c) => !c.konst && !(old && isNothing(c.type))))
           throw new CHError(44, 'Argument of function caseWithExpression must be constant')
       }
-      return compileIf(whens, [...thens, els], sc)
+      // 23.x folds the implicit NULL default: the whole call is NULL, even when a branch matches.
+      if (base && !e.else && sc.s.version.major < 24) return els
+      // 23.x also folds an explicit NULL in any branch to NULL.
+      if (base && sc.s.version.major < 24 && [...whenArgs, ...thens, els].some((c) => isNothing(c.type))) return konst(T('Nullable(Nothing)'), null)
+      const result = compileIf(whens, [...thens, els], sc)
+      // 23.x keeps a nullable base in the result type, and a NULL base gives NULL.
+      if (base && sc.s.version.major < 24 && hasNullable(base.type)) {
+        const b = base
+        return {
+          type: makeNullable(result.type),
+          ev: (c) => {
+            const v = b.ev(c)
+            return v === null ? null : result.ev(c)
+          },
+        }
+      }
+      return result
     }
     case 'lambda':
       throw new CHError(1, 'Lambda function is allowed only as an argument of higher-order functions')
@@ -1360,6 +1393,30 @@ function compileGetSetting(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   return konst(T('String'), value)
 }
 
+/** Does an expression read any of these lambda parameters? Subqueries have their own scope. */
+export function usesLambdaParam(e: Expr | undefined, names: Set<string>): boolean {
+  if (!e) return false
+  switch (e.k) {
+    case 'id':
+      return e.parts.length === 1 && names.has(e.parts[0] as string)
+    case 'fn':
+      return e.args.some((a) => usesLambdaParam(a, names))
+    case 'lambda':
+      return usesLambdaParam(e.body, names)
+    case 'array':
+    case 'tuple':
+      return e.items.some((a) => usesLambdaParam(a, names))
+    case 'cast':
+      return usesLambdaParam(e.e, names) || usesLambdaParam(e.typeExpr, names)
+    case 'case':
+      return (
+        usesLambdaParam(e.base, names) || e.whens.some(([a, b]) => usesLambdaParam(a, names) || usesLambdaParam(b, names)) || usesLambdaParam(e.else, names)
+      )
+    default:
+      return false
+  }
+}
+
 function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   if (e.respectNulls) {
     // RESPECT NULLS (24.1+) picks the *_respect_nulls variant of any, anyLast, first_value and last_value;
@@ -1381,9 +1438,30 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     throw new CHError(721, `Function ${name} is deprecated`)
   if (lower === 'arrayjoin') {
     const idx = sc.arrayJoins.get(e)
-    if (idx === undefined) throw new CHError(48, 'arrayJoin is only supported in SELECT, WHERE and GROUP BY of a query')
-    const type = (sc.cols[idx] as Col).type
-    return { type, ev: (c) => c.row[idx] }
+    if (idx !== undefined) {
+      const type = (sc.cols[idx] as Col).type
+      return { type, ev: (c) => c.row[idx] }
+    }
+    // Inside a lambda the server folds a constant arrayJoin before analysis (one element in
+    // practice); an argument that depends on a lambda parameter is rejected with BAD_ARGUMENTS.
+    if (sc.lambda) {
+      const arg = e.args[0]
+      if (!arg || e.args.length !== 1) throw new CHError(42, `Number of arguments for function arrayJoin doesn't match: passed ${e.args.length}`)
+      if (usesLambdaParam(arg, new Set(sc.lambda.keys())))
+        throw new CHError(36, 'Cannot use arrayJoin inside a higher-order function over an argument of the lambda')
+      const a = compile(arg, sc)
+      const el = isArray(a.type) ? inner(bare(a.type)) : a.type
+      return {
+        type: el,
+        ev: (c) => {
+          const v = a.ev(c)
+          if (Array.isArray(v) && v.length === 1) return v[0]
+          if (Array.isArray(v) && v.length === 0) return null
+          throw new CHError(36, 'Cannot use arrayJoin inside a higher-order function: the array has more than one element')
+        },
+      }
+    }
+    throw new CHError(48, 'arrayJoin is only supported in SELECT, WHERE and GROUP BY of a query')
   }
   if (lower === 'if' && e.args.length === 3) {
     const [cond, then, els] = e.args as [Expr, Expr, Expr]
@@ -1400,7 +1478,10 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
       try {
         other = compile(chosen === 1 ? els : then, sc)
       } catch {}
-      if (!other) return picked
+      if (!other) {
+        noteFoldedIf(e, chosen === 1 ? then : els)
+        return picked
+      }
       const branches = chosen === 1 ? [picked, other] : [other, picked]
       return compileIf([cc], branches, sc)
     }

@@ -177,7 +177,7 @@ export const CONVERT_FUNCTIONS: Record<string, ScalarDef> = {
         if (d === null) throw new CHError(6, `Cannot parse string '${v[0]}' as Date32`)
         return d
       }
-      const tz = typeof v[1] === 'string' ? v[1] : undefined
+      const tz = typeof v[1] === 'string' ? v[1] : typeTimezone(t)
       const n = toNumber(v[0])
       if (isDateTime(t) || isDateTime64(t)) return Math.floor((n + tzOffset(n, tz ?? env.tz)) / DAY)
       // Like toDate: a small number is a day count, a large one epoch seconds (local to a given zone).

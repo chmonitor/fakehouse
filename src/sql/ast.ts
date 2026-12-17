@@ -83,6 +83,8 @@ export interface Select {
   limitBy?: { n: Expr; offset: Expr; by: Expr[] }
   limit?: Expr
   offset?: Expr
+  /** LIMIT ... WITH TIES: keep rows tied with the last one on ORDER BY. */
+  withTies?: boolean
   settings: Record<string, unknown>
 }
 

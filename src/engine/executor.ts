@@ -37,6 +37,7 @@ import {
   type Scope,
   type Session,
   type TaggedRow,
+  usesLambdaParam,
   type WindowSlot,
 } from './compile'
 import { lookupFunction } from './functions'
@@ -141,26 +142,39 @@ function collectAliases(exprs: (Expr | undefined)[], out: Map<string, Expr>): vo
   for (const e of exprs) walk(e, true)
 }
 
-/** Find arrayJoin() calls outside subqueries, lambdas and aggregates. */
-function findArrayJoins(e: Expr | undefined, out: Expr[], aliases: Map<string, Expr>, seen = new Set<string>(), canonical?: Map<string, Expr>): void {
+/**
+ * Find arrayJoin() calls outside subqueries and aggregates. A lambda body is walked too:
+ * the server lifts an arrayJoin that does not depend on the lambda's parameters out of it,
+ * which is why one over an empty array drops the whole row.
+ */
+function findArrayJoins(
+  e: Expr | undefined,
+  out: Expr[],
+  aliases: Map<string, Expr>,
+  seen = new Set<string>(),
+  canonical?: Map<string, Expr>,
+  bound = new Set<string>()
+): void {
   if (!e) return
   if (e.k === 'fn') {
-    if (e.name.toLowerCase() === 'arrayjoin' && !out.includes(e)) out.push(e)
-    for (const a of e.args) findArrayJoins(a, out, aliases, seen, canonical)
+    if (e.name.toLowerCase() === 'arrayjoin' && !out.includes(e) && !usesLambdaParam(e.args[0], bound)) out.push(e)
+    for (const a of e.args) findArrayJoins(a, out, aliases, seen, canonical, bound)
+  } else if (e.k === 'lambda') {
+    findArrayJoins(e.body, out, aliases, seen, canonical, new Set([...bound, ...e.params]))
   } else if (e.k === 'id' && e.parts.length === 1 && aliases.has(e.parts[0] as string) && !seen.has(e.parts[0] as string)) {
     seen.add(e.parts[0] as string)
     // Follow the SELECT-list expression itself, so an alias and its expansion share one node.
-    findArrayJoins(canonical?.get(e.parts[0] as string) ?? aliases.get(e.parts[0] as string), out, aliases, seen, canonical)
+    findArrayJoins(canonical?.get(e.parts[0] as string) ?? aliases.get(e.parts[0] as string), out, aliases, seen, canonical, bound)
   } else if (e.k === 'array' || e.k === 'tuple') {
-    for (const a of e.items) findArrayJoins(a, out, aliases, seen, canonical)
-  } else if (e.k === 'cast') findArrayJoins(e.e, out, aliases, seen, canonical)
+    for (const a of e.items) findArrayJoins(a, out, aliases, seen, canonical, bound)
+  } else if (e.k === 'cast') findArrayJoins(e.e, out, aliases, seen, canonical, bound)
   else if (e.k === 'case') {
-    findArrayJoins(e.base, out, aliases, seen, canonical)
+    findArrayJoins(e.base, out, aliases, seen, canonical, bound)
     e.whens.forEach(([a, b]) => {
-      findArrayJoins(a, out, aliases, seen, canonical)
-      findArrayJoins(b, out, aliases, seen, canonical)
+      findArrayJoins(a, out, aliases, seen, canonical, bound)
+      findArrayJoins(b, out, aliases, seen, canonical, bound)
     })
-    findArrayJoins(e.else, out, aliases, seen, canonical)
+    findArrayJoins(e.else, out, aliases, seen, canonical, bound)
   }
 }
 
@@ -1162,7 +1176,11 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     }
     return s.analyzer ? exprName(e) : exprNameInlined(e, selectAliases)
   }
-  const outputs = selectItems.map((e) => ({ name: outputName(e), c: compile(e, final) }))
+  // Compile before naming: a constant if() that folds to one branch is named after it.
+  const outputs = selectItems.map((e) => {
+    const c = compile(e, final)
+    return { name: outputName(e), c }
+  })
   // 25.8 folds EXISTS to its constant and names the column after the value.
   if (meetsMinVersion(s.version, 25, 8))
     outputs.forEach((o, j) => {
@@ -1285,7 +1303,20 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     const lim = sel.limit ? count(sel.limit) : Number.POSITIVE_INFINITY
     // A negative count is an error before 26.10, and returns the last rows from then on.
     if (lim < 0 && Number.parseInt(s.env.version, 10) < 26) throw new CHError(440, 'Argument of LIMIT must not be negative')
-    resultRows = lim < 0 ? resultRows.slice(Math.max(0, resultRows.length + lim)) : resultRows.slice(off, off + lim)
+    if (lim < 0) resultRows = resultRows.slice(Math.max(0, resultRows.length + lim))
+    else {
+      let end = off + lim
+      // WITH TIES keeps the rows whose ORDER BY keys equal the last kept row's.
+      if (sel.withTies && orderSpec.length && end > off && end < resultRows.length) {
+        const keyAt = (i: number): unknown[] => {
+          const r = resultRows[i]
+          return orderSpec.map((x) => (x.oi >= 0 ? r?.[x.oi] : out[i]?.keys[orderSpec.indexOf(x)]))
+        }
+        const last = keyAt(end - 1)
+        while (end < resultRows.length && orderSpec.every((x, k) => cmpOrder(last[k], keyAt(end)[k], x.o.desc, x.o.nullsFirst, x.coll) === 0)) end++
+      }
+      resultRows = resultRows.slice(off, end)
+    }
   }
   return { cols, rows: resultRows }
 }

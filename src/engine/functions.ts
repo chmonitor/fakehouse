@@ -2288,11 +2288,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   toDateTime64: {
-    ret: (a) => T(a[2]?.value ? `DateTime64(${a[1]?.value}, '${a[2].value}')` : `DateTime64(${a[1]?.value ?? 3})`),
+    ret: (a) => {
+      // A time zone argument wins; otherwise a DateTime source keeps its own zone.
+      const tz = (a[2]?.value as string) ?? typeTimezone((a[0] as Arg).type)
+      return T(tz ? `DateTime64(${a[1]?.value ?? 3}, '${tz}')` : `DateTime64(${a[1]?.value ?? 3})`)
+    },
     run: (v, a, _r, env) => {
       const precision = Number(v[1] ?? 3)
       if (precision > 9) throw new CHError(69, `DateTime64 precision is too big: ${precision}`)
-      if (typeof v[0] !== 'string') return toEpochSeconds(v[0], (a[0] as Arg).type, env.tz)
+      if (typeof v[0] !== 'string') return toEpochSeconds(v[0], (a[0] as Arg).type, v[2] ? str(v[2]) : (typeTimezone((a[0] as Arg).type) ?? env.tz))
       const major = Number.parseInt(env.version, 10)
       const zeroish = v[0].trim() === '' || /^\s*0{4}-0{1,2}-0{1,2}(?:[ T]|$)/.test(v[0])
       // 26.x stopped accepting the zero date and the empty string here.
@@ -2717,8 +2721,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     nulls: 'skip',
     ret: (a, env) => {
       if (!a.length) throw new CHError(35, "Number of arguments for function caseWithExpression doesn't match: passed 0")
-      // 23.x folds a NULL condition to NULL; 24.x treats the last argument as the ELSE.
-      if (env && Number.parseInt(env.version, 10) < 24 && isNothing(bare((a[0] as Arg).type))) return T('Nullable(Nothing)')
+      // 23.x folds a NULL anywhere to NULL; 24.x treats the last argument as the ELSE.
+      if (env && Number.parseInt(env.version, 10) < 24 && a.some((x) => isNothing(bare(x.type)))) return T('Nullable(Nothing)')
       // 23.x and 24.x required constant arguments, except the ELSE. 23.x also folds a NULL.
       if (env && Number.parseInt(env.version, 10) <= 24) {
         const old = Number.parseInt(env.version, 10) < 24
@@ -2737,8 +2741,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v, a, _r, env) => {
       if (v.length === 1) return v[0]
       const isNothing = (t: CHType) => t.base === 'Nothing'
-      // 23.x folds a NULL condition to NULL; a non-nullable Nothing still goes through equals().
-      if (env && Number.parseInt(env.version, 10) < 24 && a[0]?.type.base === 'Nullable' && isNothing(inner(a[0].type))) return null
+      // 23.x folds any NULL argument to NULL, but the equals() type check of every branch runs first.
+      if (env && Number.parseInt(env.version, 10) < 24) {
+        for (let i = 1; i + 1 < v.length; i += 2) {
+          const ct = a[0]?.type ?? T('Nothing')
+          const wt = a[i]?.type ?? T('Nothing')
+          if (isNothing(ct) !== isNothing(wt)) throw new CHError(43, `Illegal type ${typeToString(isNothing(wt) ? wt : ct)} of argument of function equals`)
+        }
+        if (v.some((x) => x === null)) return null
+      }
       for (let i = 1; i + 1 < v.length; i += 2) {
         // equals() rejects a non-nullable Nothing against any other type.
         const cond = (a[0] as Arg).type
@@ -2887,6 +2898,23 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (Number.parseInt(env?.version ?? '', 10) < 24 && a.some((x) => bare(x.type).base === 'Nothing')) return T('Nullable(Nothing)')
       if (a.length < 3 || a.length > 4) throw new CHError(42, `Number of arguments for function transform doesn't match: passed ${a.length}, should be 3 or 4`)
       for (const i of [1, 2]) if (!isArray((a[i] as Arg).type)) throw illegal('transform', (a[i] as Arg).type, i + 1)
+      // Before 24 a tuple source is not supported.
+      if (Number.parseInt(env?.version ?? '', 10) < 24 && isTuple(bare((a[0] as Arg).type)))
+        throw new CHError(43, 'Illegal type Tuple of argument of function transform')
+      // Nor are 128/256-bit integers.
+      if (Number.parseInt(env?.version ?? '', 10) < 24 && /^U?Int(128|256)$/.test(bare((a[0] as Arg).type).base))
+        throw new CHError(36, 'There is no supertype for the transform arguments')
+      // Before 24 the server rejects a DateTime64 branch next to another source type, and a
+      // nullable list when the default is not NULL.
+      if (Number.parseInt(env?.version ?? '', 10) < 24 && a.length === 4) {
+        const src = bare((a[0] as Arg).type)
+        const tto = bare(inner(bare((a[2] as Arg).type)))
+        const dt = (a[3] as Arg).type
+        if (tto.base === 'DateTime64' && src.base !== 'Nothing' && src.base !== 'DateTime64')
+          throw new CHError(44, 'Illegal type of argument of function transform')
+        const nullableList = [1, 2].some((i) => hasNullable(inner(bare((a[i] as Arg).type))))
+        if (!hasNullable(dt) && bare(dt).base !== 'Nothing' && nullableList) throw new CHError(43, 'Illegal type of argument of function transform')
+      }
       if (a.length === 4) {
         const tt = inner(bare((a[2] as Arg).type))
         const dt = (a[3] as Arg).type
@@ -2915,6 +2943,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       return common
     },
     run: (v, a, _r, env) => {
+      const major = Number.parseInt(env.version, 10)
       // A Decimal result needs a Decimal (23.3) or an integer narrower than 64 bits to replace; the code depends on the version.
       const x = bare((a[0] as Arg).type)
       if (v.length === 3 && bare(inner(bare((a[2] as Arg).type))).base.startsWith('Decimal') && !x.base.startsWith('Decimal')) {
@@ -2923,7 +2952,6 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         if (/^U?Int(64|128|256)$/.test(x.base)) throw new CHError(major < 26 ? 36 : 48, 'There is no supertype for the transform arguments')
       }
       // Before 24.8 a NULL argument makes the whole result NULL, even when a branch matches.
-      const major = Number.parseInt(env.version, 10)
       if (major < 24 && v.some((x) => x === null)) return null
       const from = v[1] as unknown[]
       const to = v[2] as unknown[]
@@ -2935,7 +2963,9 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       // Before 24 an enum source with a string list is an illegal argument combination.
       if (x.base.startsWith('Enum') && Number.parseInt(env.version, 10) < 24 && bare(inner(bare((a[1] as Arg).type))).base === 'String')
         throw new CHError(43, 'Illegal type of argument of function transform')
-      let i = from.findIndex((x) => compareValues(x, v[0]) === 0)
+      // Before 24 the lookup keeps the last duplicate in the list; later versions keep the first.
+      const hits = from.map((x) => compareValues(x, v[0]) === 0)
+      let i = major < 24 ? hits.lastIndexOf(true) : hits.indexOf(true)
       if (i < 0 && x.base.startsWith('Enum')) {
         // The source list converts to the enum's type: a name that is not a member is an error,
         // and a member matches by its number.

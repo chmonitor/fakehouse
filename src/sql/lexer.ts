@@ -112,7 +112,7 @@ function utf8Escapes(out: string, at: Set<number>): string {
   return text
 }
 
-function decodeString(sql: string, start: number, quote: string): { value: string; end: number } {
+function decodeString(sql: string, start: number, quote: string, legacyHexEscape: boolean): { value: string; end: number } {
   let out = ''
   let esc: Set<number> | undefined
   let i = start + 1
@@ -126,6 +126,19 @@ function decodeString(sql: string, start: number, quote: string): { value: strin
         esc.add(out.length)
         out += String.fromCharCode(Number.parseInt(sql.slice(i + 2, i + 4), 16))
         i += 4
+        continue
+      }
+      // A single hex digit read as '?' before 25.8, and the old reader dropped the rest of the
+      // literal; since 25.8 it is a syntax error.
+      if (n === 'x' && /^[0-9a-fA-F]/.test(sql[i + 2] ?? '')) {
+        if (!legacyHexEscape) throw syntaxError(sql, i)
+        out += '?'
+        i += 3
+        while (i < sql.length) {
+          if (sql[i] === '\\') i += 2
+          else if (sql[i] === quote) break
+          else i++
+        }
         continue
       }
       // Like ClickHouse: known escapes decode, \\ \' " ` / = drop the backslash,
@@ -148,7 +161,7 @@ function decodeString(sql: string, start: number, quote: string): { value: strin
   throw syntaxError(sql, start)
 }
 
-export function tokenize(sql: string): Token[] {
+export function tokenize(sql: string, legacyHexEscape = false): Token[] {
   const tokens: Token[] = []
   let i = 0
   while (i < sql.length) {
@@ -200,13 +213,13 @@ export function tokenize(sql: string): Token[] {
       continue
     }
     if (c === "'") {
-      const { value, end } = decodeString(sql, i, "'")
+      const { value, end } = decodeString(sql, i, "'", legacyHexEscape)
       tokens.push({ kind: 'string', value, pos: i, end })
       i = end
       continue
     }
     if (c === '`' || c === '"') {
-      const { value, end } = decodeString(sql, i, c)
+      const { value, end } = decodeString(sql, i, c, legacyHexEscape)
       tokens.push({ kind: 'qident', value, pos: i, end })
       i = end
       continue

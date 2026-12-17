@@ -1781,7 +1781,13 @@ export function resolveAggregate(name: string): ResolvedAgg | null {
   for (let guard = 0; guard < 6; guard++) {
     const alias = ALIASES[rest] ?? ALIASES[rest.toLowerCase()] ?? (rest.toLowerCase() === 'countdistinct' ? 'uniqExact' : undefined)
     const def = baseAgg(alias ?? rest)
-    if (def) return { base: alias ?? rest, def, combinators: combos.reverse() }
+    if (def) {
+      const ordered = combos.reverse()
+      // A combinator applied twice in a row (-IfIf, -ArrayArray) is an illegal aggregation.
+      for (let i = 1; i < ordered.length; i++)
+        if (ordered[i] === ordered[i - 1]) throw new CHError(184, `Illegal aggregate function combinator ${ordered[i]} for function ${alias ?? rest}`)
+      return { base: alias ?? rest, def, combinators: ordered }
+    }
     const m = /(If|Distinct|OrNull|OrDefault|Array|ForEach|State|Merge|SimpleState|Resample|ArgMin|ArgMax)$/.exec(rest)
     if (!m || m.index === 0) return null
     combos.push(m[1] as string)
