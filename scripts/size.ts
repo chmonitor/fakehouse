@@ -40,7 +40,9 @@ import { join } from 'node:path'
 // untuple, map helpers, array arithmetic and the transform/bar/intDiv/least-greatest argument rules.
 // Raised to 325 KiB for post-aggregation arrayJoin, byte-exact string codecs, UUID/IP conversions,
 // Nullable CASTs, version-aware aggregate argument checks and tuple-element slices.
-const SCRIPT_GZIP_KIB = 325
+// Raised to 326 KiB for hilbertDecode, kostikConsistentHash, simpleJSONHas and generateSerialID,
+// the 25.8 arrayAUC scale argument, Enum sums, Unicode minus and overlay position/length edges.
+const SCRIPT_GZIP_KIB = 326
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -79,7 +81,9 @@ const SCRIPT_GZIP_KIB = 325
 // then to 1090 KiB for the GROUPING SETS / APPLY / REGEXP / untuple batch listed at the Worker-script budget.
 // then to 1100 KiB for post-aggregation arrayJoin, byte-exact string codecs, UUID/IP conversions,
 // Nullable CASTs, version-aware aggregate argument checks and tuple-element slices.
-const SOURCE_KIB = 1100
+// then to 1110 KiB for hilbertDecode, kostikConsistentHash, simpleJSONHas and generateSerialID,
+// the 25.8 arrayAUC scale argument, Enum sums, Unicode minus and overlay position/length edges.
+const SOURCE_KIB = 1110
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

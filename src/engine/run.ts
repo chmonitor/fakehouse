@@ -42,8 +42,8 @@ export interface RunResult {
 }
 
 const NUMBERS_CAP = 100_000
-/** An explicit LIMIT may read more than the default cap, up to this many rows. */
-const NUMBERS_LIMIT_CAP = 1_000_000
+/** An explicit LIMIT may read more than the default cap, up to this many rows (offset included). */
+const NUMBERS_LIMIT_CAP = 1_100_000
 
 /** The analyzer is on by default from 24.3 and can be switched off per query. */
 function analyzerOn(v: ClickHouseVersion, settings: Record<string, string>): boolean {

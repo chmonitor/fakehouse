@@ -42,6 +42,8 @@ const OPS = [
   ';',
   '{',
   '}',
+  // U+2212 MINUS SIGN is accepted as a minus from 24.8 on (the parser decides by version).
+  '−',
 ]
 
 /** A parse failure; the engine rewrites the message in the dialect of the target version. */

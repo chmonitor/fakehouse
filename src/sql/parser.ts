@@ -49,6 +49,8 @@ export class Parser {
     private readonly version?: ClickHouseVersion
   ) {
     this.t = tokenize(sql)
+    // U+2212 MINUS SIGN reads as a minus from 24.8; before that it stays an unknown token.
+    if (this.atLeast(24, 8)) for (const tok of this.t) if (tok.kind === 'op' && tok.value === '−') tok.value = '-'
   }
 
   private get cur(): Token {
@@ -631,7 +633,13 @@ export class Parser {
             continue
           }
         }
-        e = { k: 'fn', name: op, args: [e, this.concat()], op: true }
+        // `1 != NOT 1` parses as notEquals(1, not(1)).
+        let rhs: Expr
+        if (this.isKw('NOT') && !this.isOp('(', this.peek())) {
+          this.i++
+          rhs = { k: 'fn', name: 'not', args: [this.not()], op: true }
+        } else rhs = this.concat()
+        e = { k: 'fn', name: op, args: [e, rhs], op: true }
         continue
       }
       let neg = false

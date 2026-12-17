@@ -250,6 +250,7 @@ const minmax = (dir: 1 | -1): AggDef => ({
 
 const KINDS: Record<string, (t: CHType, first: CHType) => boolean> = {
   n: isNumber,
+  e: (t) => isNumber(t) || t.base.startsWith('Enum'),
   q: (t) => isNumber(t) || isTimeLike(t),
   i: (t) => isInt(t) || t.base === 'Bool',
   u: (t) => /^(UInt8|Bool)$/.test(t.base),
@@ -374,7 +375,7 @@ function uniqCombinedCount(rows: unknown[][], params: unknown[], args: CHType[])
 export const AGGREGATES: Record<string, AggDef> = {
   count: { a: '?x', ret: () => U64, run: (rows) => rows.length, notNullable: true },
   sum: {
-    a: 'n',
+    a: 'e',
     ret: (args) => sumType(args[0] as CHType),
     run: (rows, _p, args) => {
       let s = 0

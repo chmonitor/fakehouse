@@ -4697,6 +4697,7 @@ export function sumType(t: CHType): CHType {
   const b = bare(t)
   if (isDecimal(b)) return T(`Decimal(${decimalStorageBits(b) === 256 ? 76 : 38}, ${decimalScale(b)})`)
   if (isFloat(b)) return F64
+  if (b.base.startsWith('Enum')) return I64
   if (isUnsigned(b) || b.base === 'Bool') return (INT_BITS[b.base] ?? 0) > 64 ? b : U64
   if (isInt(b)) return (INT_BITS[b.base] ?? 0) > 64 ? b : I64
   if (b.base.startsWith('Interval')) return b

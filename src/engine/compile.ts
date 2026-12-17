@@ -569,6 +569,12 @@ const ZERO_ARG_UNSUPPORTED = new Set([
   'ARRAYFOLD',
 ])
 
+/** Zero-argument calls that answered UNSUPPORTED_METHOD (35) only before this major version. */
+const ZERO_ARG_UNSUPPORTED_BEFORE: Record<string, number> = {
+  SVG: 24,
+  JSONMERGEPATCH: 26,
+}
+
 /** Functions whose optional support the recorded server lacks: they answer SUPPORT_IS_DISABLED (344). */
 const SUPPORT_DISABLED = new Set([
   'DETECTCHARSET',
@@ -617,7 +623,8 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     // The real server has it: a call without arguments fails its argument check, anything else is a gap in fakehouse.
     // The JSON path functions report UNSUPPORTED_METHOD rather than an argument count.
     if (args.length === 0 && SUPPORT_DISABLED.has(name.toUpperCase())) throw new CHError(344, `Support for function ${name} is disabled`)
-    if (args.length === 0 && ZERO_ARG_UNSUPPORTED.has(name.toUpperCase())) throw new CHError(35, `Unsupported method for function ${name}`)
+    if (args.length === 0 && (ZERO_ARG_UNSUPPORTED.has(name.toUpperCase()) || sc.s.version.major < (ZERO_ARG_UNSUPPORTED_BEFORE[name.toUpperCase()] ?? 0)))
+      throw new CHError(35, `Unsupported method for function ${name}`)
     if (args.length === 0 && ZERO_ARG_NOT_IMPLEMENTED.has(name.toUpperCase())) throw new CHError(48, `Function ${name} is not implemented`)
     if (args.length === 0 && ZERO_ARG_ILLEGAL_TYPE.has(name.toUpperCase())) throw new CHError(43, `Illegal type of argument of function ${name}`)
     // nested answers UNSUPPORTED_METHOD only in 24.x and 25.x; stem is disabled before 26.

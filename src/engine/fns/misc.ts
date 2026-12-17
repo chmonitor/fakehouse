@@ -131,8 +131,11 @@ const overlay = (name: string, utf8: boolean) =>
       const c = utf8 ? [...(v[0] as string)] : (v[0] as string).split('')
       const r = utf8 ? [...(v[1] as string)] : (v[1] as string).split('')
       const off = toNumber(v[2])
-      const at = off > 0 ? off - 1 : off < 0 ? c.length + off : 0
-      c.splice(Math.max(0, at), v[3] === undefined ? r.length : toNumber(v[3]), ...r)
+      // Position 0 wraps the 0-based offset to SIZE_MAX, so the server clamps it to the end.
+      const at = off > 0 ? off - 1 : off < 0 ? c.length + off : c.length
+      const len = v[3] === undefined ? r.length : toNumber(v[3])
+      // A negative length wraps to SIZE_MAX too, so it removes the rest of the string.
+      c.splice(Math.max(0, at), len < 0 ? c.length : len, ...r)
       return c.join('')
     },
     0,
@@ -434,7 +437,10 @@ function wktOf(v: unknown, t: CHType): string {
   return def(
     name,
     'aa',
-    (a) => {
+    (a, env) => {
+      // The scale argument of arrayAUC arrived in 25.8.
+      if (name === 'arrayAUC' && a.length > 2 && env && Number.parseInt(env.version, 10) < 25)
+        throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed ${a.length}`)
       a.slice(0, 2).forEach((x, i) => {
         const e = elem(x)
         if (!isNumber(e) && !e.base.startsWith('Enum')) throw illegal(name, i, x.type)
@@ -1094,6 +1100,54 @@ function jump(key: bigint, n: number): number {
   return b
 }
 
+const popcnt = (x: number) => {
+  let n = 0
+  for (; x; x >>>= 1) n += x & 1
+  return n
+}
+const bsr = (x: number) => 31 - Math.clz32(x >>> 0)
+
+/**
+ * kostikConsistentHash: Kostik Oblakov's consistent hash. A 16-bit point derived
+ * from the key is resolved against the bucket count, so growing the bucket count
+ * only moves the keys that fall in the new bucket.
+ */
+function kostik(key: bigint, n: number): number {
+  key &= 0xffffffffffffffffn
+  if (n === 1) return 0
+  const keyHi = Number((key >> 32n) & 0xffffffffn)
+  const keyMid = Number((key >> 16n) & 0xffffffffn)
+  const keyLow = Number(key & 0xffffffffn)
+  /** Significant bits of n - 1: the power-of-two block the bucket lives in. */
+  const bits = 32 - Math.clz32(n - 1)
+  const mask = (1 << bits) - 1
+  // The high half of the key picks a point in the block, snapped to its highest bit.
+  let probe = keyHi & mask & 0xffff
+  if (probe >= 2) {
+    const p = 2 ** bsr(probe)
+    probe = ((popcnt(probe) & 1 ? keyMid : keyLow) & (p - 1) & 0xffff) + p
+  }
+  if (probe < n) return probe & 0xffff
+  // Otherwise the low bits of the key, scaled into the block, give the offset inside it.
+  const k = bits - 1
+  let block = 2 ** k
+  const shl = (x: bigint, c: number) => (x << BigInt(c & 63)) & 0xffffffffffffffffn
+  let merged = shl(BigInt(((keyHi & 0xffff) >>> bits) | (((Number(key >> 48n) & 0xffffffff) << ((16 - bits) & 31)) >>> 0)), 17 - bits)
+  merged |= BigInt((keyMid & 0xffff) >>> k)
+  merged = shl(merged, 17 - bits)
+  const rdx = BigInt(((keyLow & 0xffff) >>> k) >>> 0) | merged
+  const divisor = BigInt(probe) * (BigInt(probe) + 1n)
+  const rem = (merged | divisor) >> 32n ? rdx % divisor : BigInt((Number(rdx & 0xffffffffn) >>> 0) % (Number(divisor & 0xffffffffn) >>> 0))
+  const candidate = (block & 0xffff) + ((Number(rem & 0xffffffffn) >>> bits) >>> 0)
+  if (candidate < n) return candidate
+  block = (block - 1) >>> 0
+  const hi = keyHi & block & 0xffff
+  if (hi < 2) return hi
+  const p = 2 ** bsr(hi)
+  const src = (popcnt(hi) & 1 ? keyMid : keyLow) & (p - 1)
+  return ((src & 0xffff) + p) >>> 0
+}
+
 /** Vector arguments are arrays or tuples of numbers; a norm and a distance exist for each of the norms above. */
 const vecEls = (t: CHType): CHType[] => {
   const b = bare(t)
@@ -1278,6 +1332,23 @@ function hilbert(v: bigint[]): bigint {
   }
   return d
 }
+/** The inverse of hilbert(): the standard d2xy, then the coordinates swapped back. */
+function hilbertDecode(d: bigint): bigint[] {
+  let x = 0n
+  let y = 0n
+  for (let s = 1n; s < 1n << 32n; s <<= 1n) {
+    const rx = 1n & (d >> 1n)
+    const ry = 1n & (d ^ rx)
+    if (!ry) {
+      if (rx) [x, y] = [s - 1n - x, s - 1n - y]
+      ;[x, y] = [y, x]
+    }
+    x += s * rx
+    y += s * ry
+    d >>= 2n
+  }
+  return [y, x]
+}
 
 /** An H3 index is 64 bits: mode and resolution and base cell, then 15 three-bit digits. */
 const h3v4 = (env: Env) => Number.parseInt(env.version, 10) >= 26
@@ -1396,6 +1467,7 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   ),
   isValidJSON: def('isValidJSON', 's', U8, (v) => (jsonAt(v[0] as string, []) === undefined ? 0 : 1)),
   simpleJSONExtractString: simpleJsonDef('String', S, (r) => (r?.startsWith('"') ? (JSON.parse(r) as string) : '')),
+  simpleJSONHas: def('simpleJSONHas', 'ss', U8, (v) => (simpleJson(v[0] as string, v[1] as string) === undefined ? 0 : 1)),
   simpleJSONExtractRaw: simpleJsonDef('Raw', S, (r) => r ?? ''),
   visitParamExtractRaw: def('visitParamExtractRaw', 'ss', S, (v) => rawJsonValue(v[0] as string, v[1] as string)),
   visitParamExtractString: visitParamDef('String', S, (r) => (r?.startsWith('"') ? (JSON.parse(r) as string) : '')),
@@ -1425,6 +1497,36 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   isIPv6String: def('isIPv6String', 's', U8, (v) => (ipv6(v[0] as string) ? 1 : 0)),
   logTrace: def('logTrace', 's', U8, () => 0),
   jumpConsistentHash: def('jumpConsistentHash', 'nn', T('Int32'), (v) => jump(BigInt(v[0] as number), toNumber(v[1]))),
+  kostikConsistentHash: {
+    ret: (a) => {
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function kostikConsistentHash doesn't match: passed ${a.length}, should be 2`)
+      for (const [i, x] of a.entries())
+        if (!isNothing(x.type) && !isNumber(x.type))
+          throw new CHError(44, `Illegal column type ${typeToString(x.type)} for function kostikConsistentHash, should be a native UInt`)
+      const buckets = a[1] as Arg
+      if (!buckets.konst) throw new CHError(44, 'Argument at index 1 for function kostikConsistentHash must be constant')
+      const n = toNumber(buckets.value)
+      if (n <= 0) throw new CHError(36, 'The second argument of function kostikConsistentHash (number of buckets) must be positive number')
+      if (n > 32768)
+        throw new CHError(36, 'The value of the second argument of function kostikConsistentHash (number of buckets) must not be greater than 32768')
+      return T('UInt16')
+    },
+    run: (v) => kostik(BigInt(v[0] as number | bigint), toNumber(v[1])),
+  },
+  // generateSerialID(series, [start]): a counter kept by the server; the demo keeps none, so it answers 0.
+  generateSerialID: {
+    args: [1, 2],
+    ret: (a) => {
+      const t = (a[0] as Arg).type
+      if (!isStringType(t) || hasNullable(t))
+        throw new CHError(
+          43,
+          `A value of illegal type was provided as 1st argument 'series_identifier' to function 'generateSerialID'. Expected: String, got: ${typeToString(t)}`
+        )
+      return U64
+    },
+    run: () => narrow(0n),
+  },
   replicate: {
     ret: (a, env) => {
       if (a.length !== 2)
@@ -1491,6 +1593,25 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   hilbertEncode: curve('hilbertEncode', 24, 2, (v) => (v.length === 1 ? (v[0] as bigint) : hilbert(v))),
+  // hilbertDecode(dimensions, code): the coordinates of `code` on the curve, as a Tuple.
+  hilbertDecode: {
+    ret: (a, env) => {
+      if (env && Number.parseInt(env.version, 10) < 24) throw new CHError(46, 'Function with name `hilbertDecode` does not exist')
+      if (a.length !== 2) throw new CHError(42, `Number of arguments for function hilbertDecode doesn't match: passed ${a.length}, should be 2`)
+      for (const [i, x] of a.entries()) {
+        if (!isNothing(x.type) && !(x.type.base === 'Bool' || (isInt(x.type) && isUnsigned(x.type))))
+          throw new CHError(44, `Illegal column type ${typeToString(x.type)} for function hilbertDecode, should be a native UInt`)
+      }
+      const n = Number((a[0] as Arg).value ?? 0)
+      if (n < 1 || n > 2) throw new CHError(69, 'Illegal first argument for function hilbertDecode, should be a number in range 1-2 or a Tuple of such size')
+      return { base: 'Tuple', args: Array.from({ length: n }, () => U64) }
+    },
+    run: (v) => {
+      const n = toNumber(v[0])
+      const code = BigInt(v[1] as number)
+      return (n === 1 ? [code] : hilbertDecode(code)).map(narrow)
+    },
+  },
   h3GetResolution: h3Bits('h3GetResolution', h3Res),
   h3GetBaseCell: h3Bits('h3GetBaseCell', (i) => Number((i >> 45n) & 127n)),
   h3IsResClassIII: h3Bits('h3IsResClassIII', (i) => h3Res(i) & 1),
@@ -1705,7 +1826,7 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   arrayROCAUC: auc('arrayROCAUC', true),
-  arrayAUC: auc('arrayAUC', true, 2),
+  arrayAUC: auc('arrayAUC', true, 3),
   arrayAUCPR: auc('arrayAUCPR', false),
   ...Object.fromEntries(
     [false, true].flatMap((us) => ['', 'OrNull', 'OrZero'].map((s) => [`parseDateTime64BestEffort${us ? 'US' : ''}${s}`, bestEffort64(us, s)]))
