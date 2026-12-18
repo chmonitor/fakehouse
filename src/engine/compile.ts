@@ -1763,7 +1763,7 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     if (isNothing((args[0] as Compiled).type)) return konst(T('Nullable(Nothing)'), null)
     const t = bare((args[0] as Compiled).type)
     const el = isArray(t) ? inner(t) : null
-    if (!el || (!isInt(bare(el)) && bare(el).base !== 'Bool'))
+    if (!el || hasNullable(el) || !/^(U?Int(8|16|32|64))$/.test(bare(el).base))
       throw new CHError(43, `Unexpected type ${typeToString((args[0] as Compiled).type)} of argument of function bitmapBuild`)
     const type: CHType = { base: 'AggregateFunction', args: [{ lit: 'groupBitmap' }, el] }
     return { type, ev: (c) => bitmapBuildState((args[0] as Compiled).ev(c) as unknown[], el) }

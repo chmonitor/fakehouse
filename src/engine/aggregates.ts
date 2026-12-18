@@ -33,6 +33,7 @@ import {
   tupleElements,
   typeToString,
 } from '../types'
+import { bitmapBuildText, bitmapStateText } from './fns/bitmap'
 import { cityHash64Bytes, hash128to64, scalarBytesOf } from './fns/hash'
 import { crc32c } from './fns/shingle'
 import { narrow } from './fns/util'
@@ -1186,7 +1187,25 @@ export const AGGREGATES: Record<string, AggDef> = {
   groupBitOr: bits((a, b) => a | b),
   groupBitAnd: bits((a, b) => a & b),
   groupBitXor: bits((a, b) => a ^ b),
-  groupBitmap: { a: 'i', ret: (args) => bare(args[0] as CHType), run: (rows) => new Set(rows.map((r) => valueKey(r[0]))).size },
+  groupBitmap: {
+    a: 'i',
+    // The element type is the bitmap's: a 128-bit or wider integer is not one.
+    ret: (args) => {
+      const t = bare(args[0] as CHType)
+      if (!/^(U?Int(8|16|32|64)|Bool)$/.test(t.base)) throw new CHError(43, `Illegal type ${typeToString(t)} of argument #1 for aggregate function groupBitmap`)
+      return t
+    },
+    run: (rows) => new Set(rows.map((r) => valueKey(r[0]))).size,
+    // -State keeps the serialized bitmap, with the Nullable wrapper's marker byte.
+    state: (rows, _params, args) =>
+      new AggState(
+        rows,
+        bitmapStateText(
+          rows.map((r) => r[0]),
+          args[0] as CHType
+        )
+      ),
+  },
   uniqUpTo: {
     a: 'xx*',
     ret: (_a, [n = 5]) => {
@@ -4726,8 +4745,8 @@ export function stateRows(v: unknown): unknown[][] {
 }
 
 /**
- * bitmapBuild(array): the groupBitmap state, a version byte, a count and the
- * distinct values in first-seen order, each in the element type's little-endian width.
+ * bitmapBuild(array): the groupBitmap state, the values as a bitmap (a small
+ * insertion-ordered set up to 32 values, then the roaring serialization).
  */
 export function bitmapBuildState(values: unknown[], el: CHType): AggState {
   const seen = new Set<string>()
@@ -4738,15 +4757,9 @@ export function bitmapBuildState(values: unknown[], el: CHType): AggState {
     seen.add(k)
     uniq.push(v)
   }
-  const width = ((INT_BITS[bare(el).base] ?? 8) / 8) | 0
-  const out = [0, ...varUInt(uniq.length)]
-  for (const v of uniq) {
-    const n = BigInt.asUintN(width * 8, BigInt(Math.trunc(toNumber(v))))
-    for (let i = 0; i < width; i++) out.push(Number((n >> BigInt(8 * i)) & 255n))
-  }
   return new AggState(
     uniq.map((v) => [v]),
-    byteText(out)
+    bitmapBuildText(uniq, el)
   )
 }
 

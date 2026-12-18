@@ -69,8 +69,9 @@ import { join } from 'node:path'
 // then to 396 KiB for LLVM libc's tan in 26.10,
 // then to 404 KiB for the ZSTD block compressor (match finder, FSE and Huffman sizes),
 // then to 409 KiB for the statistics aggregates (Kolmogorov-Smirnov, Mann-Whitney, stochastic
-// regression and the long-double-accurate one-sample t-test).
-const SCRIPT_GZIP_KIB = 409
+// regression and the long-double-accurate one-sample t-test),
+// then to 414 KiB for the bitmap functions (roaring containers and their portable serialization).
+const SCRIPT_GZIP_KIB = 414
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -139,8 +140,10 @@ const SCRIPT_GZIP_KIB = 409
 // then to 1422 KiB for LLVM libc's tan (26.10): its range-reduction and sin tables and polynomial,
 // then to 1470 KiB for the ZSTD block compressor, the long-double gini and the cross-tab theilsU,
 // then to 1495 KiB for the statistics aggregates (Kolmogorov-Smirnov, Mann-Whitney, stochastic
-// regression and the 192-bit incomplete beta behind the one-sample t-test).
-const SOURCE_KIB = 1495
+// regression and the 192-bit incomplete beta behind the one-sample t-test),
+// then to 1530 KiB for the bitmap functions (the small-set/roaring bitmap type, its containers
+// and portable (64-bit) serialization, and the groupBitmap aggregate's state).
+const SOURCE_KIB = 1530
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

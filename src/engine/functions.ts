@@ -50,6 +50,7 @@ import {
   variantMatch,
   variantOf,
 } from '../types'
+import { BITMAP_FUNCTIONS } from './fns/bitmap'
 import { CONSTANTS_FUNCTIONS } from './fns/constants'
 import { CONVERT_FUNCTIONS, ip6Bytes, ip6Text } from './fns/convert'
 import { DATES_FUNCTIONS } from './fns/dates'
@@ -2270,6 +2271,7 @@ class UnionMap {
 
 export const FUNCTIONS: Record<string, ScalarDef> = {
   // Families in their own modules; definitions below take precedence.
+  ...BITMAP_FUNCTIONS,
   ...CONSTANTS_FUNCTIONS,
   ...CONVERT_FUNCTIONS,
   ...HASH_FUNCTIONS,

@@ -177,7 +177,19 @@ export const stripNullable = (t: CHType): CHType => {
 }
 export const hasNullable = (t: CHType): boolean => t.base === 'Nullable' || (t.base === 'LowCardinality' && isNullable(inner(t)))
 
-const CANNOT_BE_NULLABLE = new Set(['Array', 'Tuple', 'Map', 'Nullable', 'LowCardinality', 'Nothing', 'Variant', 'Dynamic', 'JSON', 'Object'])
+const CANNOT_BE_NULLABLE = new Set([
+  'Array',
+  'Tuple',
+  'Map',
+  'Nullable',
+  'LowCardinality',
+  'Nothing',
+  'Variant',
+  'Dynamic',
+  'JSON',
+  'Object',
+  'AggregateFunction',
+])
 
 export function canBeNullable(t: CHType): boolean {
   return !CANNOT_BE_NULLABLE.has(t.base)
