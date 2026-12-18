@@ -127,8 +127,9 @@ const SCRIPT_GZIP_KIB = 385
 // groupArraySample's PCG reservoir and estimateCompressionRatio's LZ4 size,
 // then to 1300 KiB for the quantile reservoir state (faithful self-merges), recursive untuple,
 // Variant array elements and bitmapBuild,
-// then to 1370 KiB for the topK state reader and obfuscateQuery's noun dictionary.
-const SOURCE_KIB = 1370
+// then to 1370 KiB for the topK state reader and obfuscateQuery's noun dictionary,
+// then to 1372 KiB for the H3 reference algorithms (CI counts a little more than a local tree).
+const SOURCE_KIB = 1372
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))
