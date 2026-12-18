@@ -1999,7 +1999,13 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   h3GetRes0Indexes: { args: [0, 0], ret: () => T('Array(UInt64)'), run: () => h3uArray(H3_CORE.res0Indexes()) },
   h3GetPentagonIndexes: { args: [1, 1], ret: () => T('Array(UInt64)'), run: (v) => h3uArray(H3_CORE.pentagonIndexes(toNumber(v[0]))) },
   h3IndexesAreNeighbors: def('h3IndexesAreNeighbors', 'nn', U8, (v) => H3_CORE.areNeighbors(BigInt(v[0] as number), BigInt(v[1] as number))),
-  geoToH3: def('geoToH3', 'nnn', U64, (v) => h3u(H3_CORE.geoToH3((toNumber(v[0]) * Math.PI) / 180, (toNumber(v[1]) * Math.PI) / 180, toNumber(v[2])))),
+  geoToH3: def('geoToH3', 'nnn', U64, (v, _a, _r, env) => {
+    // Before 25.5 the arguments are (longitude, latitude).
+    const [major, minor] = env.version.split('.').map((x) => Number.parseInt(x, 10)) as [number, number]
+    const old = major < 25 || (major === 25 && minor < 5)
+    const [lat, lon] = old ? [toNumber(v[1]), toNumber(v[0])] : [toNumber(v[0]), toNumber(v[1])]
+    return h3u(H3_CORE.geoToH3((lat * Math.PI) / 180, (lon * Math.PI) / 180, toNumber(v[2])))
+  }),
   h3ToGeo: {
     ret: (_a, env) => (latFirst(env?.version ?? '0') ? T('Tuple(latitude Float64, longitude Float64)') : T('Tuple(longitude Float64, latitude Float64)')),
     run: (v, _a, _r, env) => {

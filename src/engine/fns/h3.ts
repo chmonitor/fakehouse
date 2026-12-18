@@ -205,13 +205,15 @@ const rotatePent60ccw = (h: bigint) => {
 }
 const rotatePent60cw = (h: bigint) => {
   let out = rotateIndex60cw(h)
-  if (leadingNonZeroDigit(out) === 5) out = rotateIndex60cw(out)
+  if (leadingNonZeroDigit(out) === 1) out = rotateIndex60cw(out)
   return out
 }
 
 // ---- Hex2d ------------------------------------------------------------------
 
 const M_SIN60 = Math.sqrt(3) / 2
+// H3's literal reciprocal of M_SIN60; 2 / Math.sqrt(3) rounds one ulp away.
+const M_RSIN60 = 1.1547005383792515
 
 type Vec2d = { x: number; y: number }
 
@@ -226,8 +228,8 @@ const ijkToHex2d = (c: IJK): Vec2d => {
 const hex2dToIjk = (v: Vec2d): IJK => {
   const a1 = Math.abs(v.x)
   const a2 = Math.abs(v.y)
-  const x2 = a2 / M_SIN60
-  const x1 = a1 + x2 * 0.5
+  const x2 = a2 * M_RSIN60
+  const x1 = a1 + x2 / 2
   const m1 = Math.trunc(x1)
   const m2 = Math.trunc(x2)
   const r1 = x1 - m1
@@ -240,30 +242,23 @@ const hex2dToIjk = (v: Vec2d): IJK => {
       j = m2 + (r2 >= (1 + r1) / 2 ? 1 : 0)
     } else {
       j = m2 + (1 - r1 <= r2 ? 1 : 0)
-      if (2 * r1 <= r2 || r2 < 1 - r1) i = m1
-      else i = m1 + 1
+      i = 1 - r1 <= r2 && r2 < 2 * r1 ? m1 + 1 : m1
     }
   } else if (r1 < 2 / 3) {
-    if (1 - r1 > r2) {
-      j = m2
-      i = m1 + (r2 > 2 * r1 - 1 ? 1 : 0)
-    } else {
-      j = m2 + 1
-      i = m1 + 1
-    }
+    j = m2 + (1 - r1 <= r2 ? 1 : 0)
+    i = 2 * r1 - 1 < r2 && r2 < 1 - r1 ? m1 : m1 + 1
   } else {
     i = m1 + 1
-    j = m2 + (2 * r2 >= r1 ? 1 : 0)
+    j = m2 + (r2 >= r1 / 2 ? 1 : 0)
   }
+  // Fold across the axes back into the positive quadrant.
   if (v.x < 0) {
-    if (j % 2 === 0) i = j - i
-    else {
-      const x = j + 1 - i
-      i = x > 0 ? x - 1 : x
-    }
+    const axisi = j % 2 === 0 ? j / 2 : (j + 1) / 2
+    const diff = i - axisi
+    i = j % 2 === 0 ? i - 2 * diff : i - (2 * diff + 1)
   }
   if (v.y < 0) {
-    i -= j >= 0 ? j : j + 1
+    i -= Math.trunc((2 * j + 1) / 2)
     j = -j
   }
   return ijkNormalize([i, j, 0])
@@ -275,6 +270,7 @@ type FaceIJK = { face: number; coord: IJK }
 
 const faceIjkBaseCell = (f: number, ijk: IJK, second = false) =>
   H3_FACE_IJK_BASE_CELLS[(f * 27 + ijk[0] * 9 + ijk[1] * 3 + ijk[2]) * 2 + (second ? 1 : 0)] as number
+const faceIjkBaseCellRot = (f: number, ijk: IJK) => faceIjkBaseCell(f, ijk, true)
 
 /**
  * Move a face coordinate that crossed a face edge onto the neighboring face.
@@ -311,63 +307,49 @@ const adjustOverageClassII = (fijk: FaceIJK, res: number, pentLeading4: boolean,
   return overage
 }
 
-// The 2D (i-k, j-k) quotient: here the down transforms are exact integer
-// matrices of determinant 7 and the up transforms are their inverses.
-const down2d = (r: number, p: number, q: number): [number, number] => (r % 2 === 1 ? [2 * p + q, -p + 3 * q] : [3 * p - q, p + 2 * q])
-const upNum2d = (r: number, p: number, q: number): [number, number] => (r % 2 === 1 ? [3 * p - q, p + 2 * q] : [2 * p + q, -p + 3 * q])
-const UNIT_PQ = [
-  [0, 0],
-  [-1, -1],
-  [0, 1],
-  [-1, 0],
-  [1, 0],
-  [0, -1],
-  [1, 1],
-]
+const MAX_FACE_COORD = 2
 
 const faceIjkToH3 = (fijk: FaceIJK, res: number): bigint => {
-  let [p, q] = [fijk.coord[0] - fijk.coord[2], fijk.coord[1] - fijk.coord[2]]
-  for (let r = res; r >= 1; r--) {
-    const [n0, n1] = upNum2d(r, p, q)
-    p = Math.round(n0 / 7)
-    q = Math.round(n1 / 7)
+  let h = (CELL_MODE << 59n) | (BigInt(res) << 52n) | H3_INIT
+  if (res === 0) {
+    if (fijk.coord.some((c) => c > MAX_FACE_COORD)) return 0n
+    return setBaseCell(h, faceIjkBaseCell(fijk.face, fijk.coord))
   }
-  const baseCell = faceIjkBaseCell(fijk.face, ijkNormalize([p, q, 0])) as number
-  if (res === 0) return makeCell(baseCell, 0, [])
-  // Center of the base cell at the target resolution.
-  let [cp, cq] = [p, q]
-  for (let r = 1; r <= res; r++) [cp, cq] = down2d(r, cp, cq)
-  let [rp, rq] = [fijk.coord[0] - fijk.coord[2] - cp, fijk.coord[1] - fijk.coord[2] - cq]
-  const digits: number[] = []
-  for (let r = res; r >= 1; r--) {
-    let found = 0
-    for (let d = 0; d <= 6; d++) {
-      const [x0, x1] = upNum2d(r, rp - (UNIT_PQ[d] as number[])[0]!, rq - (UNIT_PQ[d] as number[])[1]!)
-      if (x0 % 7 === 0 && x1 % 7 === 0) {
-        found = d
-        rp = x0 / 7
-        rq = x1 / 7
-        break
-      }
+  // Walk from the finest resolution up, peeling one digit at a time: the
+  // difference between the coordinate and the center of its parent is the digit.
+  let ijk: IJK = [...fijk.coord]
+  for (let r = res - 1; r >= 0; r--) {
+    const last: IJK = [...ijk]
+    let lastCenter: IJK
+    if ((r + 1) % 2 === 1) {
+      ijk = upAp7(ijk)
+      lastCenter = downAp7([...ijk])
+    } else {
+      ijk = upAp7r(ijk)
+      lastCenter = downAp7r([...ijk])
     }
-    digits[r] = found
+    h = setDigit(h, r + 1, unitIjkToDigit(ijkNormalize(ijkSub(last, lastCenter))))
   }
-  let h = makeCell(baseCell, res, digits.slice(1))
-  if (isBaseCellPentagon(baseCell) && leadingNonZeroDigit(h) === 1) h = rotatePent60ccw(h)
+  if (ijk.some((c) => c > MAX_FACE_COORD)) return 0n
+  const baseCell = faceIjkBaseCell(fijk.face, ijk)
+  h = setBaseCell(h, baseCell)
+  const numRots = faceIjkBaseCellRot(fijk.face, ijk)
+  if (isBaseCellPentagon(baseCell)) {
+    // Rotate out of the missing k subsequence before applying the base cell's
+    // canonical orientation.
+    if (leadingNonZeroDigit(h) === 1) {
+      const cwOffset = H3_BASE_CELL_DATA[baseCell * 7 + 5] === fijk.face || H3_BASE_CELL_DATA[baseCell * 7 + 6] === fijk.face
+      h = cwOffset ? rotateIndex60cw(h) : rotateIndex60ccw(h)
+    }
+    for (let i = 0; i < numRots; i++) h = rotatePent60ccw(h)
+  } else {
+    for (let i = 0; i < numRots; i++) h = rotateIndex60ccw(h)
+  }
   return h
 }
 
 const h3ToFaceIjkWithInitializedFijk = (h: bigint, fijk: FaceIJK): FaceIJK => {
-  const baseCell = getBaseCell(h)
   const ijk: IJK = [...fijk.coord]
-  // The pentagon's deleted k subsequence: a leading K means the index is
-  // really in the IK direction, so unwarp before walking the digits.
-  if (isBaseCellPentagon(baseCell)) {
-    const lead = leadingNonZeroDigit(h)
-    if (lead === 1) {
-      // rotate clockwise around the pentagon to fill the missing wedge
-    }
-  }
   for (let r = 1; r <= getRes(h); r++) {
     const d = getDigit(h, r)
     const rotated = r % 2 === 1 ? downAp7(ijk.slice() as IJK) : downAp7r(ijk.slice() as IJK)
@@ -384,19 +366,24 @@ const h3ToFaceIjkWithInitializedFijk = (h: bigint, fijk: FaceIJK): FaceIJK => {
 
 const h3ToFaceIjk = (h: bigint): FaceIJK => {
   const baseCell = getBaseCell(h)
+  // A pentagon index with a leading IK digit lives in the deleted k wedge;
+  // rotate it back to the side H3 uses before walking the digits.
+  const hh = isBaseCellPentagon(baseCell) && leadingNonZeroDigit(h) === 5 ? rotateIndex60cw(h) : h
   const fijk: FaceIJK = { face: baseCellFace(baseCell), coord: baseCellHomeIjk(baseCell) }
-  const out = h3ToFaceIjkWithInitializedFijk(h, fijk)
+  const out = h3ToFaceIjkWithInitializedFijk(hh, fijk)
   const res = getRes(h)
   // Class III resolutions are handled at res+1 (an even resolution) and scaled back after.
   const odd = res & 1
   const saved: IJK = [...out.coord]
   if (odd) out.coord = downAp7(out.coord)
-  const pentLeading4 = isBaseCellPentagon(baseCell) && leadingNonZeroDigit(h) === 4
+  const pentLeading4 = isBaseCellPentagon(baseCell) && leadingNonZeroDigit(hh) === 4
   const overage = adjustOverageClassII(out, res + odd, pentLeading4)
   if (overage) {
-    while (adjustOverageClassII(out, res + odd, false)) {}
+    if (isBaseCellPentagon(baseCell)) {
+      while (adjustOverageClassII(out, res + odd, false)) {}
+    }
     if (odd) out.coord = upAp7r(out.coord)
-  } else {
+  } else if (odd) {
     out.coord = saved
   }
   return out
@@ -565,19 +552,23 @@ const INVALID_BASE_CELL = 127
 const h3NeighborRotations = (origin: bigint, dir0: number, rotations0: number): { out: bigint; rotations: number } => {
   let out = origin
   let dir = dir0
-  let rotations = rotations0
-  for (let i = 0; i < rotations0; i++) dir = digitRotate60ccw(dir)
+  let rotations = ((rotations0 % 6) + 6) % 6
+  for (let i = 0; i < rotations; i++) dir = digitRotate60ccw(dir)
   let newRotations = 0
   const oldBaseCell = getBaseCell(out)
+  const oldLeadingDigit = leadingNonZeroDigit(out)
   let r = getRes(out) - 1
   for (;;) {
     if (r === -1) {
       out = setBaseCell(out, H3_BASE_CELL_NEIGHBORS[oldBaseCell * 7 + dir] as number)
       newRotations = H3_BASE_CELL_NEIGHBOR_ROTS[oldBaseCell * 7 + dir] as number
       if (getBaseCell(out) === INVALID_BASE_CELL) {
-        // The pentagon's deleted k vertex: take the IK neighbor and rotate.
+        // The pentagon's deleted k vertex: this edge really borders the IK
+        // neighbor, and skipping the k subsequence costs one rotation.
         out = setBaseCell(out, H3_BASE_CELL_NEIGHBORS[oldBaseCell * 7 + 5] as number)
-        out = rotateIndex60cw(out)
+        newRotations = H3_BASE_CELL_NEIGHBOR_ROTS[oldBaseCell * 7 + 5] as number
+        out = rotateIndex60ccw(out)
+        rotations = rotations + 1
       }
       break
     }
@@ -595,13 +586,46 @@ const h3NeighborRotations = (origin: bigint, dir0: number, rotations0: number): 
       r--
     } else break
   }
-  if (oldBaseCell !== getBaseCell(out)) {
+  const newBaseCell = getBaseCell(out)
+  if (isBaseCellPentagon(newBaseCell)) {
+    let alreadyAdjustedKSubsequence = 0
+    // Force the rotation out of the pentagon's missing k subsequence.
+    if (leadingNonZeroDigit(out) === 1) {
+      if (oldBaseCell !== newBaseCell) {
+        // We crossed into the deleted subsequence from another base cell.
+        // Which way to rotate depends on which side of the pentagon we hit.
+        const oldFace = baseCellFace(oldBaseCell)
+        const cwOffset = H3_BASE_CELL_DATA[newBaseCell * 7 + 5] === oldFace || H3_BASE_CELL_DATA[newBaseCell * 7 + 6] === oldFace
+        out = cwOffset ? rotateIndex60cw(out) : rotateIndex60ccw(out)
+        alreadyAdjustedKSubsequence = 1
+      } else if (oldLeadingDigit === 0) {
+        // The k direction is deleted from the pentagon center.
+        return { out: 0n, rotations }
+      } else if (oldLeadingDigit === 3) {
+        out = rotateIndex60ccw(out)
+        rotations = rotations + 1
+      } else if (oldLeadingDigit === 5) {
+        out = rotateIndex60cw(out)
+        rotations = rotations + 5
+      } else {
+        return { out: 0n, rotations }
+      }
+    }
+    for (let i = 0; i < newRotations; i++) out = rotatePent60ccw(out)
+    if (oldBaseCell !== newBaseCell) {
+      if (isPolarPentagon(newBaseCell)) {
+        // Polar pentagons have all i neighbors, so their orientation differs.
+        if (oldBaseCell !== 118 && oldBaseCell !== 8 && leadingNonZeroDigit(out) !== 3) rotations = rotations + 1
+      } else if (leadingNonZeroDigit(out) === 5 && !alreadyAdjustedKSubsequence) {
+        // The deleted k subsequence distorts the 5 neighbor.
+        rotations = rotations + 1
+      }
+    }
+  } else {
     // Crossing an edge rotates the digits into the neighbor's orientation.
-    // A pentagon neighbor rotates with the pentagon-aware step.
-    const pentTarget = isBaseCellPentagon(getBaseCell(out))
-    for (let i = 0; i < newRotations; i++) out = pentTarget ? rotatePent60ccw(out) : rotateIndex60ccw(out)
-    rotations = isPolarPentagon(getBaseCell(out)) ? 1 - newRotations : 2 - newRotations
+    for (let i = 0; i < newRotations; i++) out = rotateIndex60ccw(out)
   }
+  rotations = (rotations + newRotations) % 6
   return { out, rotations }
 }
 
@@ -678,21 +702,28 @@ const exactEdgeLengthRads = (edge: bigint) => {
 const exactEdgeLengthKm = (edge: bigint) => exactEdgeLengthRads(edge) * EARTH_RADIUS_KM
 const exactEdgeLengthM = (edge: bigint) => exactEdgeLengthKm(edge) * 1000
 
-/** Area of the spherical polygon in steradians. */
+/** Area of a spherical triangle from its three great-circle edge lengths (l'Huilier). */
+const triangleEdgeArea = (a: number, b: number, c: number) => {
+  let s = (a + b + c) * 0.5
+  const ta = (s - a) * 0.5
+  const tb = (s - b) * 0.5
+  const tc = (s - c) * 0.5
+  s *= 0.5
+  return 4 * Math.atan(Math.sqrt(Math.tan(s) * Math.tan(ta) * Math.tan(tb) * Math.tan(tc)))
+}
+
+/** Area of the spherical polygon in steradians, as a fan of triangles around the center. */
 const cellAreaRads2 = (h: bigint) => {
   if (!isValidCell(h)) throw new CHError(117, `Invalid H3 cell index: ${h}`)
+  const center = h3ToGeo(h)
   const verts = cellBoundary(h)
   let area = 0
   for (let i = 0; i < verts.length; i++) {
     const a = verts[i] as [number, number]
     const b = verts[(i + 1) % verts.length] as [number, number]
-    // Take the short way around, so a polygon across the antimeridian is not huge.
-    let dlng = b[1] - a[1]
-    if (dlng > M_PI) dlng -= 2 * M_PI
-    if (dlng < -M_PI) dlng += 2 * M_PI
-    area += dlng * (2 + Math.sin(a[0]) + Math.sin(b[0]))
+    area += triangleEdgeArea(geoDistRads(a, b), geoDistRads(b, center), geoDistRads(center, a))
   }
-  return Math.abs(area / 2)
+  return area
 }
 const cellAreaM2 = (h: bigint) => cellAreaRads2(h) * (EARTH_RADIUS_KM * 1000) ** 2
 
@@ -898,26 +929,23 @@ const gridRingUnsafe = (origin: bigint, k: number): { out: bigint[]; err: number
     if (index === 0n) return { out: [], err: 2 }
     if (isPentagon(index)) return { out: [], err: 1 }
   }
+  const lastIndex = index
   const out: bigint[] = [index]
-  for (const d of [2, 3, 1, 5, 4]) {
-    for (let i = 0; i < k; i++) {
-      const step = h3NeighborRotations(index, d, rot)
+  for (let direction = 0; direction < 6; direction++) {
+    for (let pos = 0; pos < k; pos++) {
+      const step = h3NeighborRotations(index, H3_DIRECTIONS[direction] as number, rot)
       rot = step.rotations
       index = step.out
       if (index === 0n) return { out, err: 2 }
-      out.push(index)
-      if (isPentagon(index)) return { out, err: 1 }
+      // The last index closes the ring and was already added first.
+      if (pos !== k - 1 || direction !== 5) {
+        out.push(index)
+        if (isPentagon(index)) return { out, err: 1 }
+      }
     }
   }
-  for (let p = k; p >= 1; p--) {
-    const step = h3NeighborRotations(index, 6, rot)
-    rot = step.rotations
-    index = step.out
-    if (index === 0n) return { out, err: 2 }
-    if (p === 1) break
-    out.push(index)
-    if (isPentagon(index)) return { out, err: 1 }
-  }
+  // Coming back to the start proves no pentagon distortion was crossed.
+  if (lastIndex !== index) return { out, err: 1 }
   return { out, err: 0 }
 }
 
