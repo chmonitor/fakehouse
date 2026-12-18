@@ -1770,6 +1770,112 @@ function incBeta(a: number, b: number, x: number): number {
 /** Two-sided p-value of Student's t. */
 const tPValue = (t: number, df: number) => (t === 0 ? 1 : incBeta(df / 2, 0.5, df / (df + t * t)))
 
+// ---------------------------------------------------------------------------
+// Boost 1.90's erf/erfc for double (the 53-bit branch). The server's normal CDF
+// is erfc(-x / sqrt(2)) / 2, so these reproduce its p-values bit for bit.
+
+function evalPoly(P: readonly number[], z: number): number {
+  let s = P[P.length - 1] as number
+  for (let i = P.length - 2; i >= 0; i--) s = s * z + (P[i] as number)
+  return s
+}
+
+function frexp(x: number): [number, number] {
+  if (x === 0 || !Number.isFinite(x)) return [x, 0]
+  let e = Math.floor(Math.log2(Math.abs(x))) + 1
+  let m = x / 2 ** e
+  while (Math.abs(m) >= 1) {
+    m /= 2
+    e++
+  }
+  while (Math.abs(m) < 0.5) {
+    m *= 2
+    e--
+  }
+  return [m, e]
+}
+
+const ldexp = (x: number, e: number) => x * 2 ** e
+
+/** The exp(-z*z) factor of the erfc branches, split so the square stays exact. */
+function erfcExp(z: number): number {
+  const [frac, expon] = frexp(z)
+  let hi = Math.floor(ldexp(frac, 26))
+  hi = ldexp(hi, expon - 26)
+  const lo = z - hi
+  const sq = z * z
+  const errSqr = hi * hi - sq + 2 * hi * lo + lo * lo
+  return Math.exp(-sq) * Math.exp(-errSqr)
+}
+
+function boostErfImp(z: number, invert: boolean): number {
+  let prefixMultiplier = 1
+  let prefixAdder = 0
+  if (z < 0) {
+    z = -z
+    if (!invert) prefixMultiplier = -1
+    else if (z > 0.5) {
+      prefixAdder = 2
+      prefixMultiplier = -1
+    } else {
+      invert = false
+      prefixAdder = 1
+    }
+  }
+  let result: number
+  if (z < 0.5) {
+    if (z < 1e-10) {
+      result = z === 0 ? 0 : z * 1.125 + z * 0.0033791670955125737
+    } else {
+      const Y = 1.0449485778808594
+      const P = [0.08343058921465318, -0.3381651344593609, -0.050999073514677744, -0.007727583458021333, -0.0003227801209646057]
+      const Q = [1, 0.455004033050794, 0.08752226001422525, 0.008585719250744061, 0.000370900071787748]
+      const zz = z * z
+      result = z * (Y + evalPoly(P, zz) / evalPoly(Q, zz))
+    }
+  } else if (invert ? z < 28 : z < 5.929999828338623) {
+    invert = !invert
+    if (z < 1.5) {
+      const Y = 0.40593576431274414
+      const P = [-0.09809059221628125, 0.17811466584112035, 0.19100369579677542, 0.08889003689678844, 0.01950490012512188, 0.0018042453829701423]
+      const Q = [1, 1.8475907098300222, 1.4262800484551132, 0.5780528048899024, 0.12385097467900864, 0.011338523357700142, 3.3751147248309467e-6]
+      result = Y + evalPoly(P, z - 0.5) / evalPoly(Q, z - 0.5)
+      result *= Math.exp(-z * z) / z
+    } else if (z < 2.5) {
+      const Y = 0.5067281723022461
+      const P = [-0.024350047620769845, 0.03865403750357072, 0.04394818964209516, 0.017567943631180208, 0.0032396240629084215, 0.00023583911559688073]
+      const Q = [1, 1.5399149494855244, 0.9824037091579202, 0.3257329247824444, 0.05639218374204782, 0.004103697239789046]
+      result = Y + evalPoly(P, z - 1.5) / evalPoly(Q, z - 1.5)
+      result *= erfcExp(z) / z
+    } else if (z < 4.5) {
+      const Y = 0.5405750274658203
+      const P = [0.0029527671653097167, 0.013738442589635533, 0.008408076155555853, 0.0021282562091461863, 0.00025026996154479465, 1.1321240664884757e-5]
+      const Q = [1, 1.0421781416693843, 0.4425976594815631, 0.09584927263010615, 0.010598290648487654, 0.00047941126952171447]
+      result = Y + evalPoly(P, z - 3.5) / evalPoly(Q, z - 3.5)
+      result *= erfcExp(z) / z
+    } else {
+      const Y = 0.5579090118408203
+      const P = [
+        0.006280571706269649, 0.01753898340524933, -0.21265225287280423, -0.68771768115365, -2.5518551727311523, -3.2272945176414374, -2.817540111451338,
+      ]
+      const Q = [1, 2.792577509805753, 11.056723792780016, 15.930646027911795, 22.93673765228806, 13.506417019180288, 5.484091822386417]
+      result = Y + evalPoly(P, 1 / z) / evalPoly(Q, 1 / z)
+      result *= erfcExp(z) / z
+    }
+  } else {
+    result = 0
+    invert = !invert
+  }
+  if (invert) {
+    prefixAdder += prefixMultiplier
+    prefixMultiplier = -prefixMultiplier
+  }
+  return prefixAdder + prefixMultiplier * result
+}
+
+const boostErfc = (z: number) => boostErfImp(z, true)
+const normalCdf = (x: number) => boostErfc(-x / Math.SQRT2) / 2
+
 function tTest(welch: boolean): AggDef {
   return {
     a: 'xx',
@@ -1789,36 +1895,514 @@ function tTest(welch: boolean): AggDef {
 AGGREGATES.studentTTest = tTest(false)
 AGGREGATES.welchTTest = tTest(true)
 
+// ---------------------------------------------------------------------------
+// The server's students_t CDF evaluates the incomplete beta in 80-bit long
+// double, so its answer is the true value rounded to double. These are a small
+// binary floating-point type (192-bit significand) used to reach that value
+// beyond double precision.
+
+const BF_PREC = 192
+interface BF {
+  /** value = m * 2^e, |m| has BF_PREC bits (or is zero) */
+  m: bigint
+  e: number
+}
+
+function bfNorm(m: bigint, e: number): BF {
+  if (m === 0n) return { m: 0n, e: 0 }
+  const neg = m < 0n
+  let a = neg ? -m : m
+  const bits = a.toString(2).length
+  if (bits > BF_PREC) {
+    const shift = BigInt(bits - BF_PREC)
+    const q = a >> shift
+    const rem = a - (q << shift)
+    const half = 1n << (shift - 1n)
+    let r = q
+    if (rem > half || (rem === half && (q & 1n) === 1n)) r++
+    a = r
+    e += bits - BF_PREC
+    if (a.toString(2).length > BF_PREC) {
+      a >>= 1n
+      e += 1
+    }
+  } else if (bits < BF_PREC) {
+    a <<= BigInt(BF_PREC - bits)
+    e -= BF_PREC - bits
+  }
+  return { m: neg ? -a : a, e }
+}
+
+const bfFromInt = (n: number | bigint): BF => bfNorm(BigInt(n), 0)
+const BF_ONE = bfFromInt(1)
+const BF_TWO = bfFromInt(2)
+const BF_EPS = bfFromInt(2n ** 60n)
+
+function bfFromNumber(x: number): BF {
+  if (x === 0 || !Number.isFinite(x)) return { m: 0n, e: 0 }
+  const dv = new DataView(new ArrayBuffer(8))
+  dv.setFloat64(0, x, false)
+  const hi = dv.getUint32(0, false)
+  const lo = dv.getUint32(4, false)
+  const sign = hi >>> 31 ? -1n : 1n
+  let exp = (hi >>> 20) & 0x7ff
+  let mant = (BigInt(hi & 0xfffff) << 32n) | BigInt(lo)
+  if (exp === 0) exp = 1 - 1023
+  else {
+    mant |= 1n << 52n
+    exp -= 1023
+  }
+  return bfNorm(sign * mant, exp - 52)
+}
+
+/** Exact decimal rendering of m * 2^e, parsed back by the engine's correctly rounded Number(). */
+function bfToNumber(a: BF): number {
+  if (a.m === 0n) return 0
+  const neg = a.m < 0n
+  const m = neg ? -a.m : a.m
+  let s: string
+  if (a.e >= 0) s = (m << BigInt(a.e)).toString()
+  else {
+    // m / 2^k = (m * 5^k) / 10^k
+    const k = -a.e
+    let digits = (m * 5n ** BigInt(k)).toString()
+    if (digits.length <= k) digits = '0'.repeat(k - digits.length + 1) + digits
+    const cut = digits.length - k
+    s = `${digits.slice(0, cut)}.${digits.slice(cut)}`
+  }
+  return Number((neg ? '-' : '') + s)
+}
+
+const bfNeg = (a: BF): BF => ({ m: -a.m, e: a.e })
+function bfAdd(a: BF, b: BF): BF {
+  if (a.m === 0n) return b
+  if (b.m === 0n) return a
+  const e = Math.min(a.e, b.e)
+  return bfNorm((a.m << BigInt(a.e - e)) + (b.m << BigInt(b.e - e)), e)
+}
+const bfSub = (a: BF, b: BF): BF => bfAdd(a, bfNeg(b))
+const bfMul = (a: BF, b: BF): BF => (a.m === 0n || b.m === 0n ? { m: 0n, e: 0 } : bfNorm(a.m * b.m, a.e + b.e))
+function bfDiv(a: BF, b: BF): BF {
+  if (a.m === 0n) return { m: 0n, e: 0 }
+  const shift = BigInt(BF_PREC + 4)
+  return bfNorm((a.m << shift) / b.m, a.e - b.e - (BF_PREC + 4))
+}
+const bfCmp = (a: BF, b: BF): number => {
+  const d = bfSub(a, b).m
+  return d > 0n ? 1 : d < 0n ? -1 : 0
+}
+
+function isqrt(n: bigint): bigint {
+  if (n < 2n) return n
+  let x = 1n << BigInt((n.toString(2).length + 1) >> 1)
+  for (;;) {
+    const y = (x + n / x) >> 1n
+    if (y >= x) return x
+    x = y
+  }
+}
+
+function bfSqrt(a: BF): BF {
+  if (a.m === 0n) return { m: 0n, e: 0 }
+  let m = a.m
+  let e = a.e
+  if (e % 2 !== 0) {
+    m <<= 1n
+    e -= 1
+  }
+  const N = m << BigInt(BF_PREC)
+  let s = isqrt(N)
+  const rem = N - s * s
+  if (rem > s || (rem === s && (s & 1n) === 1n)) s++
+  return bfNorm(s, (e - BF_PREC) / 2)
+}
+
+function bfPowInt(base: BF, k: number): BF {
+  let r = BF_ONE
+  let b = base
+  let n = k
+  while (n > 0) {
+    if (n % 2 === 1) r = bfMul(r, b)
+    b = bfMul(b, b)
+    n = Math.floor(n / 2)
+  }
+  return r
+}
+
+/** Parse a decimal literal into the binary float (rounded at BF_PREC bits). */
+function bfFromDecimal(s: string): BF {
+  const [ip, fp = ''] = s.split('.')
+  let v = bfFromInt(BigInt(ip || '0'))
+  if (fp) v = bfAdd(v, bfDiv(bfFromInt(BigInt(fp)), bfFromInt(10n ** BigInt(fp.length))))
+  return v
+}
+
+// 60 digits of pi.
+const BF_PI = bfFromDecimal('3.14159265358979323846264338327950288419716939937510582097494')
+
+/** base^p for p a non-negative multiple of 1/2. */
+function bfPowHalf(base: BF, p: number): BF {
+  const k = Math.floor(p)
+  const r = bfPowInt(base, k)
+  return p === k ? r : bfMul(r, bfSqrt(base))
+}
+
+/** Regularized incomplete beta I_x(a, b) for a = df/2, b = 1/2 (or the two swapped), as a binary float. */
+function ibetaHalfValueBF(df: number, xd: number, flip: boolean): BF {
+  const x = bfFromNumber(xd)
+  const aNum = flip ? 0.5 : df / 2
+  const bNum = flip ? df / 2 : 0.5
+  const a = bfFromNumber(aNum)
+  const b = bfFromNumber(bNum)
+
+  // B(a, b) = B(df/2, 1/2): pi * prod (j+1/2)/(j+1) for half-integer, else 2 * prod j/(j+1/2).
+  let beta: BF
+  if (df % 2 === 0) {
+    const k = df / 2
+    beta = BF_TWO
+    for (let j = 1; j < k; j++) beta = bfMul(beta, bfDiv(bfFromInt(j), bfAdd(bfFromInt(j), bfFromNumber(0.5))))
+  } else {
+    const k = (df - 1) / 2
+    beta = BF_PI
+    for (let j = 0; j < k; j++) beta = bfMul(beta, bfDiv(bfAdd(bfFromInt(j), bfFromNumber(0.5)), bfFromInt(j + 1)))
+  }
+
+  // Converge on the smaller tail: the same switch the server's ibeta makes.
+  let xx = x
+  let aa = aNum
+  let bb = bNum
+  let complement = false
+  if (bfCmp(x, bfDiv(bfAdd(a, BF_ONE), bfAdd(bfAdd(a, b), BF_TWO))) >= 0) {
+    xx = bfSub(BF_ONE, x)
+    aa = bNum
+    bb = aNum
+    complement = true
+  }
+
+  let sum = BF_ONE
+  let term = BF_ONE
+  for (let n = 0; ; n++) {
+    term = bfMul(bfDiv(bfMul(term, bfFromNumber(aa + bb + n)), bfFromNumber(aa + 1 + n)), xx)
+    sum = bfAdd(sum, term)
+    if (n > 8 && bfCmp(bfMul(term, BF_EPS), sum) < 0) break
+  }
+
+  // x^a * (1-x)^b / (a * B(a, b)) * sum, for the direction chosen above.
+  const prefix = bfDiv(bfMul(bfPowHalf(xx, aa), bfPowHalf(bfSub(BF_ONE, xx), bb)), bfMul(bfFromNumber(aa), beta))
+  let v = bfMul(prefix, sum)
+  if (complement) v = bfSub(BF_ONE, v)
+  return v
+}
+
+/** Two-sided p-value of Student's t with integer degrees of freedom, as the server computes it. */
+function studentTPValue(t: number, df: number): number {
+  if (t === 0) return 1
+  const x2 = t * t
+  // The server uses the tail with the smaller incomplete beta; its final subtraction rounds to double.
+  let v: BF
+  if (df > 2 * x2) v = bfSub(BF_ONE, ibetaHalfValueBF(df, x2 / (df + x2), true))
+  else v = ibetaHalfValueBF(df, df / (df + x2), false)
+  return Math.min(1, Math.max(0, bfToNumber(v)))
+}
+
+/** The two samples of a statistics aggregate: group 0 and every other index, NaN rows skipped. */
+function twoSamples(rows: unknown[][]): [number[], number[]] {
+  const x: number[] = []
+  const y: number[] = []
+  for (const r of rows) {
+    const v = toNumber(r[0])
+    if (Number.isNaN(v)) continue
+    if (toNumber(r[1]) === 0) x.push(v)
+    else y.push(v)
+  }
+  return [x, y]
+}
+
+// Mann-Whitney U test over the ranks of the joined samples. Before 25.8 the join
+// indexed the second sample modulo the first one's length (a server bug we keep),
+// and before 26 identical samples were an error and sd was never guarded.
+AGGREGATES.mannWhitneyUTest = {
+  a: 'xx',
+  ret: () => T('Tuple(u_statistic Float64, p_value Float64)'),
+  run: (rows, _p, _a, env) => {
+    const major = Number.parseInt(env.version, 10)
+    const [x, y] = twoSamples(rows)
+    if (!x.length || !y.length) throw new CHError(36, 'Aggregate function mannWhitneyUTest require both samples to be non empty')
+    const n = x.length + y.length
+    const oldJoin = major < 25
+    const at = (i: number): number => (i < x.length ? (x[i] as number) : oldJoin ? (y[i % x.length] as number) : (y[i - x.length] as number))
+    const indexes = Array.from({ length: n }, (_, i) => i).sort((i, j) => at(i) - at(j))
+    const ranks = new Array<number>(n)
+    let left = 0
+    let tieNumerator = 0
+    while (left < n) {
+      let right = left
+      while (right < n && at(indexes[left] as number) === at(indexes[right] as number)) right++
+      const countEqual = right - left
+      if (major < 26 && countEqual === n) throw new CHError(36, 'All numbers in both samples are identical')
+      tieNumerator += countEqual ** 3 - countEqual
+      const adjusted = (left + right + 1) / 2
+      for (let it = left; it < right; it++) ranks[indexes[it] as number] = adjusted
+      left = right
+    }
+    const tieCorrection = major < 26 ? 1 - tieNumerator / (n ** 3 - n) : n > 1 ? 1 - tieNumerator / (n ** 3 - n) : 1
+    let r1 = 0
+    for (let i = 0; i < x.length; i++) r1 += ranks[i] as number
+    const n1 = x.length
+    const n2 = y.length
+    const u1 = n1 * n2 + (n1 * (n1 + 1)) / 2 - r1
+    const u2 = n1 * n2 - u1
+    const meanrank = (n1 * n2) / 2 + 0.5
+    let sd = Math.sqrt((tieCorrection * n1 * n2 * (n1 + n2 + 1)) / 12)
+    if (major >= 26 && !(Math.abs(tieCorrection) > Number.EPSILON)) sd = 0
+    let z = sd > Number.EPSILON ? (Math.max(u1, u2) - meanrank) / sd : 0
+    if (!Number.isFinite(z)) return [Number.NaN, Number.NaN]
+    z = Math.abs(z)
+    const p = Math.min(1, Math.max(0, 2 - 2 * normalCdf(z)))
+    return [u2, p]
+  },
+}
+
+// Kolmogorov-Smirnov two-sample test. The statistic walks the sorted samples; the
+// p-value is exact (a dynamic program) for samples up to 10000, asymptotic after.
+AGGREGATES.kolmogorovSmirnovTest = {
+  a: 'xx',
+  ret: () => T('Tuple(d_statistic Float64, p_value Float64)'),
+  run: (rows) => {
+    const [x, y] = twoSamples(rows)
+    if (!x.length || !y.length) throw new CHError(36, 'Aggregate function kolmogorovSmirnovTest require both samples to be non empty')
+    x.sort((a, b) => a - b)
+    y.sort((a, b) => a - b)
+    const tol = 1e-7
+    let maxS = 2.2250738585072014e-308
+    let minS = Number.MAX_VALUE
+    let nowS = 0
+    let posX = 0
+    let posY = 0
+    const n1 = x.length
+    const n2 = y.length
+    const n1d = 1 / n1
+    const n2d = 1 / n2
+    while (posX < x.length && posY < y.length) {
+      if (Math.abs((x[posX] as number) - (y[posY] as number)) >= tol) {
+        if ((x[posX] as number) < (y[posY] as number)) {
+          nowS += n1d
+          posX++
+        } else {
+          nowS -= n2d
+          posY++
+        }
+      } else {
+        let posTmp = posX + 1
+        while (posTmp < x.length && Math.abs((x[posTmp] as number) - (x[posX] as number)) <= tol) posTmp++
+        nowS += n1d * (posTmp - posX)
+        posX = posTmp
+        posTmp = posY + 1
+        while (posTmp < y.length && Math.abs((y[posTmp] as number) - (y[posY] as number)) <= tol) posTmp++
+        nowS -= n2d * (posTmp - posY)
+        posY = posTmp
+      }
+      maxS = Math.max(maxS, nowS)
+      minS = Math.min(minS, nowS)
+    }
+    nowS += n1d * (x.length - posX) - n2d * (y.length - posY)
+    minS = Math.min(minS, nowS)
+    maxS = Math.max(maxS, nowS)
+    const d = Math.max(Math.abs(maxS), Math.abs(minS))
+
+    let pValue = Number.POSITIVE_INFINITY
+    const method = Math.max(n1, n2) <= 10000 ? 'exact' : 'asymptotic'
+    if (method === 'exact') {
+      let m = n1
+      let k = n2
+      if (k > m) [m, k] = [k, m]
+      const fm = m
+      const fk = k
+      const kd = (0.5 + Math.floor(d * fk * fm - tol)) / (fk * fm)
+      const c = new Array<number>(m + 1).fill(0)
+      const check = (q: number, r: number, s: number) => Math.abs(r - s) >= q
+      c[0] = 0
+      for (let j = 1; j <= m; j++) c[j] = check(kd, 0, j / fm) ? 1 : (c[j - 1] as number)
+      for (let i = 1; i <= k; i++) {
+        if (check(kd, i / fk, 0)) c[0] = 1
+        for (let j = 1; j <= m; j++) {
+          if (check(kd, i / fk, j / fm)) c[j] = 1
+          else {
+            const v = i / (i + j)
+            const w = j / (i + j)
+            c[j] = v * (c[j] as number) + w * (c[j - 1] as number)
+          }
+        }
+      }
+      pValue = c[m] as number
+    } else {
+      const n = Math.min(n1, n2)
+      const m = Math.max(n1, n2)
+      let p = Math.sqrt((n * m) / (n + m)) * d
+      let z = 0
+      let s = 0
+      let w = 0
+      const kMax = Math.trunc(Math.sqrt(2 - Math.log(tol)))
+      if (p < 1) {
+        z = -((Math.PI / 2) * (Math.PI / 4)) / (p * p)
+        w = Math.log(p)
+        s = 0
+        for (let q = 1; q < kMax; q += 2) s += Math.exp(q * q * z - w)
+        p = s / 0.3989422804014327
+      } else {
+        z = -2 * p * p
+        s = -1
+        let q = 1
+        let oldVal = 0
+        let newVal = 1
+        while (Math.abs(oldVal - newVal) > tol) {
+          oldVal = newVal
+          newVal += 2 * s * Math.exp(z * q * q)
+          s *= -1
+          q++
+        }
+        p = newVal
+      }
+      pValue = 1 - p
+    }
+    return [d, Math.min(1, Math.max(0, pValue))]
+  },
+}
+
 // Stochastic regression aggregates: target and at least one feature. Before 24 a short argument
 // list is a plain count mismatch (42), later it is TOO_FEW_ARGUMENTS_FOR_FUNCTION (35).
-const stochasticRegression = (name: string): AggDef => ({
-  a: 'xx*',
-  ret: (args, _params, env) => {
-    if (args.length < 2)
-      throw new CHError(
-        Number.parseInt(env?.version ?? '', 10) < 24 ? 42 : 35,
-        `Aggregate function ${name} requires at least two arguments: target and model's parameters`
-      )
-    throw new CHError(48, `fakehouse does not implement aggregate function ${name}`)
-  },
-  run: () => null,
-})
-AGGREGATES.stochasticLinearRegression = stochasticRegression('stochasticLinearRegression')
-AGGREGATES.stochasticLogisticRegression = stochasticRegression('stochasticLogisticRegression')
+// The server trains Adam on mini-batches of 15 rows (defaults: learning rate 1, L2 0.5) and
+// leaves a trailing partial batch untrained; the result is the weights followed by the bias.
+function stochasticRegression(logistic: boolean): AggDef {
+  const name = logistic ? 'stochasticLogisticRegression' : 'stochasticLinearRegression'
+  const params = (p: unknown[]): [number, number, number, string] => {
+    const num = (v: unknown): number => {
+      if (typeof v === 'string') throw new CHError(70, 'Cannot convert String to double')
+      return Number(v)
+    }
+    const lr = p.length > 0 ? num(p[0]) : 1
+    const l2 = p.length > 1 ? num(p[1]) : 0.5
+    const batch = p.length > 2 ? Number(p[2]) : 15
+    const method = p.length > 3 ? p[3] : 'Adam'
+    if (typeof method !== 'string') throw new CHError(170, `Bad get: has ${typeof method === 'number' ? 'UInt64' : 'Field'}, requested String`)
+    if (method !== 'SGD' && method !== 'Momentum' && method !== 'Nesterov' && method !== 'Adam')
+      throw new CHError(43, "Invalid parameter for weights updater. The only supported are 'SGD', 'Momentum' and 'Nesterov'.")
+    return [lr, l2, batch, method]
+  }
+  return {
+    a: 'xx*',
+    ret: (args, p, env) => {
+      const major = Number.parseInt(env?.version ?? '', 10) || 0
+      if (p.length > 4)
+        throw new CHError(
+          major >= 24 ? 34 : 42,
+          `Aggregate function ${name} requires at most four parameters: learning_rate, l2_regularization_coef, mini-batch size and weights_updater method`
+        )
+      if (args.length < 2) throw new CHError(major < 24 ? 42 : 35, `Aggregate function ${name} requires at least two arguments: target and model's parameters`)
+      params(p)
+      return T('Array(Float64)')
+    },
+    run: (rows, p, args) => {
+      const [lr, l2, capacity, method] = params(p)
+      const nf = args.length - 1
+      const weights = new Array<number>(nf).fill(0)
+      let bias = 0
+      const beta1 = 0.9
+      const beta2 = 0.999
+      let beta1Pow = beta1
+      let beta2Pow = beta2
+      // Momentum/Nesterov/SGD keep their own accumulated gradient; Adam its two moments.
+      const acc = new Array<number>(nf + 1).fill(0)
+      const avg = new Array<number>(nf + 1).fill(0)
+      const avg2 = new Array<number>(nf + 1).fill(0)
+      let gradient = new Array<number>(nf + 1).fill(0)
+      let batch = 0
+      const update = (): void => {
+        const bs = batch
+        if (bs === 0) return
+        if (method === 'Adam') {
+          for (let i = 0; i <= nf; i++) {
+            const normed = (gradient[i] as number) / bs
+            avg[i] = beta1 * (avg[i] as number) + (1 - beta1) * normed
+            avg2[i] = beta2 * (avg2[i] as number) + (1 - beta2) * normed * normed
+          }
+          for (let i = 0; i < nf; i++)
+            weights[i] = (weights[i] as number) + (lr * (avg[i] as number)) / ((1 - beta1Pow) * (Math.sqrt((avg2[i] as number) / (1 - beta2Pow)) + 1e-6))
+          bias += (lr * (avg[nf] as number)) / ((1 - beta1Pow) * (Math.sqrt((avg2[nf] as number) / (1 - beta2Pow)) + 1e-6))
+          beta1Pow *= beta1
+          beta2Pow *= beta2
+        } else {
+          const alpha = method === 'Momentum' ? 0.1 : 0.9
+          if (method === 'SGD') {
+            for (let i = 0; i <= nf; i++) acc[i] = (lr * (gradient[i] as number)) / bs
+          } else {
+            for (let i = 0; i <= nf; i++) acc[i] = (acc[i] as number) * alpha + (lr * (gradient[i] as number)) / bs
+          }
+          for (let i = 0; i < nf; i++) weights[i] = (weights[i] as number) + (acc[i] as number)
+          bias += acc[nf] as number
+        }
+        gradient = new Array<number>(nf + 1).fill(0)
+        batch = 0
+      }
+      for (const r of rows) {
+        const target = toNumber(r[0])
+        const values: number[] = []
+        for (let i = 1; i <= nf; i++) values.push(toNumber(r[i]))
+        // Nesterov looks ahead along the accumulated gradient when it computes each gradient.
+        const shift = method === 'Nesterov' ? 0.9 : 0
+        const wAt = (i: number) => (weights[i] as number) + (shift ? (acc[i] as number) * shift : 0)
+        const bAt = bias + (shift ? (acc[nf] as number) * shift : 0)
+        if (logistic) {
+          let derivative = bAt
+          for (let i = 0; i < nf; i++) derivative += wAt(i) * (values[i] as number)
+          derivative *= target
+          derivative = Math.exp(derivative)
+          gradient[nf] = (gradient[nf] as number) + target / (derivative + 1)
+          for (let i = 0; i < nf; i++) gradient[i] = (gradient[i] as number) + ((target * (values[i] as number)) / (derivative + 1) - 2 * l2 * wAt(i))
+        } else {
+          let derivative = target - bAt
+          for (let i = 0; i < nf; i++) derivative -= wAt(i) * (values[i] as number)
+          derivative *= 2
+          gradient[nf] = (gradient[nf] as number) + derivative
+          for (let i = 0; i < nf; i++) gradient[i] = (gradient[i] as number) + (derivative * (values[i] as number) - 2 * l2 * wAt(i))
+        }
+        batch++
+        if (batch === capacity) update()
+      }
+      return [...weights, bias]
+    },
+  }
+}
+AGGREGATES.stochasticLinearRegression = stochasticRegression(false)
+AGGREGATES.stochasticLogisticRegression = stochasticRegression(true)
 
 AGGREGATES.studentTTestOneSample = {
   a: 'x*',
   ret: (args) => {
+    if (args.length > 2) throw new CHError(42, 'Aggregate function studentTTestOneSample requires one or two arguments.')
     if (args.length < 2) throw new CHError(36, 'Aggregate function studentTTestOneSample requires two arguments: sample_data and population_mean')
     return T('Tuple(t_statistic Float64, p_value Float64)')
   },
   run: (rows) => {
-    const xs = rows.map((r) => toNumber(r[0]))
-    const mean = xs.reduce((s, x) => s + x, 0) / xs.length
-    const sd = Math.sqrt(xs.reduce((s, x) => s + (x - mean) ** 2, 0) / (xs.length - 1))
-    const popMean = rows.length ? toNumber((rows[0] as unknown[])[1]) : 0
-    const t = (mean - popMean) / (sd / Math.sqrt(xs.length))
-    return [t, tPValue(t, xs.length - 1)]
+    let n = 0
+    let x1 = 0
+    let x2 = 0
+    let popMean = 0
+    for (const r of rows) {
+      if (n === 0) popMean = toNumber(r[1])
+      const v = toNumber(r[0])
+      n++
+      x1 += v
+      x2 += v * v
+    }
+    if (!(n > 1)) return [Number.NaN, Number.NaN]
+    const mean = x1 / n
+    const variance = (x2 + n * mean * mean - 2 * mean * x1) / (n - 1)
+    const se = Math.sqrt(variance / n)
+    if (se < 10 * Number.EPSILON * Math.abs(mean)) return [Number.NaN, Number.NaN]
+    const t = (mean - popMean) / se
+    if (!Number.isFinite(t)) return [Number.NaN, Number.NaN]
+    return [t, studentTPValue(t, n - 1)]
   },
 }
 
