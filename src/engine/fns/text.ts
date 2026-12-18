@@ -28,6 +28,7 @@ import { aggregateType, resolveAggregate, runAggregate } from '../aggregates'
 import type { Arg, Env, ScalarDef } from '../functions'
 import { bytesString, stringBytes, validText, valueText } from '../text'
 import { compareValues, roundDecimal, scaleRound, toNumber, valueKey } from '../values'
+import { lgammaPrecise } from './precise'
 import { AS, enc, F64, narrow, S, U32, U64 } from './util'
 
 const U8 = T('UInt8')
@@ -273,21 +274,6 @@ function gcd(a: bigint, b: bigint): bigint {
   b = b < 0n ? -b : b
   while (b) [a, b] = [b, a % b]
   return a
-}
-
-/** ln|Gamma(x)|: reflection below 0.5, upward shift to 15, then the Stirling series. */
-function lgamma(x: number, strict = false): number {
-  if (strict && Number.isInteger(x) && x < 0) return Number.NaN
-  if (x === 1 || x === 2) return 0
-  if (Number.isNaN(x)) return x
-  if (x <= 0 && Number.isInteger(x)) return Number.POSITIVE_INFINITY
-  if (x < 0.5) return Math.log(Math.PI / Math.abs(Math.sin(Math.PI * x))) - lgamma(1 - x)
-  let shift = 0
-  let y = x
-  for (; y < 15; y++) shift += Math.log(y)
-  const z = 1 / (y * y)
-  const series = (1 / 12 - z * (1 / 360 - z * (1 / 1260 - z * (1 / 1680 - z * (1 / 1188 - z * (691 / 360360 - z / 156)))))) / y
-  return (y - 0.5) * Math.log(y) - y + 0.9189385332046727 + series - shift
 }
 
 function truncTo(x: unknown, digits: number, t: CHType): unknown {
@@ -684,7 +670,7 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
   lgamma: {
     args: [1, 1],
     ret: typed('lgamma', F64, (t) => numericOnly(t) || isDecimal(t), 0),
-    run: (v, _a, _r, env) => lgamma(toNumber(v[0]), major(env) >= 25),
+    run: (v, _a, _r, env) => lgammaPrecise(toNumber(v[0]), env.version),
   },
   gcd: {
     args: [2, 2],

@@ -2325,20 +2325,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     },
   },
   log10: { ret: fixed(F64), run: (v) => Math.log10(toNumber(v[0])) },
-  log: {
-    ret: (a) => (bare((a[0] as Arg).type).base === 'Float32' ? T('Float32') : F64),
-    run: (v) => Math.log(toNumber(v[0])),
-  },
   ln: { ret: fixed(F64), run: (v) => Math.log(toNumber(v[0])) },
   sqrt: { ret: fixed(F64), run: (v) => Math.sqrt(toNumber(v[0])) },
-  exp: {
-    args: [1, 1],
-    ret: (a) => {
-      if (a.length !== 1) throw new CHError(42, `Number of arguments for function exp doesn't match: passed ${a.length}, should be 1`)
-      return bare((a[0] as Arg).type).base === 'Float32' ? T('Float32') : F64
-    },
-    run: (v, _a, ret) => (ret.base === 'Float32' ? Math.fround(Math.exp(toNumber(v[0]))) : Math.exp(toNumber(v[0]))),
-  },
   pow: {
     ret: (a, env) => {
       // Before 24.8 pow rejects Decimal arguments.
@@ -3896,7 +3884,6 @@ const MORE_FUNCTIONS: Record<string, ScalarDef> = {
     },
     run: (v) => (re2(`^(?:${str(v[1])})$`).test(str(v[0])) ? 0 : 1),
   },
-  exp10: { ret: oneNum(F64), run: (v) => 10 ** toNumber(v[0]) },
   timeSeriesPrometheusValueToString: { ret: oneNum(S), run: (v) => String(toNumber(v[0])) },
   // KQL names for the arithmetic functions; a scalar argument maps over an array.
   // The same arithmetic as modulo, registered under its own name (the old planner names it as written).

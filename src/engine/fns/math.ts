@@ -21,10 +21,11 @@ import {
   tupleElements,
   typeToString,
 } from '../../types'
-import type { Arg, ScalarDef } from '../functions'
+import type { Arg, Env, ScalarDef } from '../functions'
 import { bytesString, stringBytes } from '../text'
 import { compareValues, toNumber } from '../values'
 import { ip6Bytes, ip6Text } from './convert'
+import { cbrtPrecise, erfcPrecise, erfPrecise, exp10Precise, expPrecise, logPrecise, sigmoidPrecise, tanhPrecise, tgammaPrecise } from './precise'
 import { enc, F64, narrow } from './util'
 
 /** Every argument must be numeric (Bool included), and there must be exactly `n` of them. */
@@ -48,49 +49,6 @@ const intOf = (t: CHType, keepFloat = false) => (isInt(t) || (keepFloat && isFlo
 const big = (x: unknown): bigint => (typeof x === 'bigint' ? x : Number.isFinite(Number(x)) ? BigInt(Math.trunc(Number(x))) : 0n)
 const wrap = (t: CHType, bits: number, n: bigint) => narrow(signed(t) ? BigInt.asIntN(bits, n) : BigInt.asUintN(bits, n))
 
-// Float64 in, Float64 out. tanh and sigmoid keep Float32 like exp and log.
-const rad = Math.PI * 2
-// exp(-x*x) with x*x split in an exact part and a remainder, so large x keep their last digits.
-const expSq = (x: number) => {
-  const h = Math.round(x * 1048576) / 1048576
-  const l = x - h
-  return Math.exp(-h * h) * Math.exp(-(2 * h * l + l * l))
-}
-const erf = (x: number): number => {
-  if (x < 0) return -erf(-x)
-  if (x >= 2.5) return 1 - erfc(x)
-  // Non-alternating series, stable for small x.
-  let term = x
-  let sum = x
-  for (let n = 1; n < 100 && term > sum * 1e-17; n++) sum += term *= (2 * x * x) / (2 * n + 1)
-  return (2 / Math.sqrt(Math.PI)) * expSq(x) * sum
-}
-const erfc = (x: number): number => {
-  if (x < 0) return 2 - erfc(-x)
-  if (x < 2.5) return 1 - erf(x)
-  let f = x
-  for (let k = 80; k > 0; k--) f = x + k / 2 / f
-  return expSq(x) / Math.sqrt(Math.PI) / f
-}
-const LANCZOS = [
-  0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012,
-  9.9843695780195716e-6, 1.5056327351493116e-7,
-]
-const tgamma = (x: number): number => {
-  if (Number.isInteger(x)) {
-    if (x === 0) return Number.POSITIVE_INFINITY
-    if (x < 0) return Number.NaN
-    let r = 1
-    for (let i = 2; i < x && r < Number.POSITIVE_INFINITY; i++) r *= i
-    return r
-  }
-  if (x < 0.5) return Math.PI / (Math.sin(Math.PI * x) * tgamma(1 - x))
-  x -= 1
-  const t = x + 7.5
-  let s = LANCZOS[0] as number
-  for (let i = 1; i < 9; i++) s += (LANCZOS[i] as number) / (x + i)
-  return Math.sqrt(rad) * t ** (x + 0.5) * Math.exp(-t) * s
-}
 const UNARY: Record<string, (x: number) => number> = {
   sin: Math.sin,
   cos: Math.cos,
@@ -101,6 +59,8 @@ const UNARY: Record<string, (x: number) => number> = {
   sinh: Math.sinh,
   cosh: Math.cosh,
   tanh: Math.tanh,
+  exp: Math.exp,
+  log: Math.log,
   // glibc's formula: Math.asinh's last digit differs between Bun releases.
   asinh: (x) => {
     const a = Math.abs(x)
@@ -111,14 +71,23 @@ const UNARY: Record<string, (x: number) => number> = {
   atanh: Math.atanh,
   log2: Math.log2,
   log1p: Math.log1p,
-  exp10: (x) => 10 ** x,
+  exp10: exp10Precise,
   cbrt: Math.cbrt,
-  erf,
-  erfc,
-  tgamma,
+  erf: erfPrecise,
+  erfc: erfcPrecise,
+  tgamma: tgammaPrecise,
   sigmoid: (x) => 1 / (1 + Math.exp(-x)),
 }
-const KEEP32 = /^(tanh|sigmoid)$/
+const KEEP32 = /^(tanh|sigmoid|exp|log)$/
+// These follow ClickHouse' own implementations (FastOps / bundled musl / glibc) instead of Math.
+// 23.3 took the AVX path, whose FastOps build has no fused multiply-add.
+const PRECISE: Record<string, (x: number, float32: boolean, env: Env) => number> = {
+  exp: (x, f32, env) => expPrecise(x, f32, Number.parseInt(env.version, 10) >= 24),
+  log: (x, f32, env) => logPrecise(x, f32, Number.parseInt(env.version, 10) >= 24),
+  sigmoid: (x, f32, env) => sigmoidPrecise(x, f32, Number.parseInt(env.version, 10) >= 24),
+  tanh: (x, f32, env) => tanhPrecise(x, f32, Number.parseInt(env.version, 10) >= 24),
+  cbrt: (x, _f32, env) => cbrtPrecise(x, env.version),
+}
 const BINARY: Record<string, (x: number, y: number) => number> = { atan2: Math.atan2, hypot: Math.hypot, min2: Math.min, max2: Math.max }
 
 export const MATH_FUNCTIONS: Record<string, ScalarDef> = {}
@@ -129,7 +98,12 @@ for (const [name, f] of Object.entries(UNARY)) {
       check(name, a, 1)
       return KEEP32.test(name) && bare((a[0] as Arg).type).base === 'Float32' ? T('Float32') : F64
     },
-    run: (v, _a, ret) => (ret.base === 'Float32' ? Math.fround(f(toNumber(v[0]))) : f(toNumber(v[0]))),
+    run: (v, _a, ret, env) => {
+      const x = toNumber(v[0])
+      const precise = PRECISE[name]
+      if (precise) return precise(x, ret.base === 'Float32', env)
+      return ret.base === 'Float32' ? Math.fround(f(x)) : f(x)
+    },
   }
 }
 for (const [name, f] of Object.entries(BINARY)) {

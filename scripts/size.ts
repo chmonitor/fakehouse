@@ -63,8 +63,10 @@ import { join } from 'node:path'
 // then to 353 KiB for Dynamic type semantics (runtime-typed values, per-version CAST rules and
 // Dynamic comparisons),
 // then to 385 KiB for obfuscateQuery/obfuscateQueryWithSeed (the server's noun dictionary and the
-// seeded SipHash rewrite stream).
-const SCRIPT_GZIP_KIB = 385
+// seeded SipHash rewrite stream),
+// then to 390 KiB for the bit-exact math functions (FastOps exp/log/sigmoid/tanh, preciseExp10,
+// glibc cbrt/erf/erfc/tgamma and musl lgamma).
+const SCRIPT_GZIP_KIB = 390
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -128,8 +130,9 @@ const SCRIPT_GZIP_KIB = 385
 // then to 1300 KiB for the quantile reservoir state (faithful self-merges), recursive untuple,
 // Variant array elements and bitmapBuild,
 // then to 1370 KiB for the topK state reader and obfuscateQuery's noun dictionary,
-// then to 1372 KiB for the H3 reference algorithms (CI counts a little more than a local tree).
-const SOURCE_KIB = 1372
+// then to 1372 KiB for the H3 reference algorithms (CI counts a little more than a local tree),
+// then to 1404 KiB for the bit-exact math functions in src/engine/fns/precise.ts.
+const SOURCE_KIB = 1404
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))
