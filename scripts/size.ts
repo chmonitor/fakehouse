@@ -119,8 +119,9 @@ const SCRIPT_GZIP_KIB = 353
 // then to 1240 KiB for the polygon geometry functions,
 // then to 1258 KiB for the JSON path and type functions (JSONExtract fidelity, Variant, JSONMergePatch,
 // SQL/JSON, exact 64-bit numbers and JSON type output),
-// then to 1262 KiB for Dynamic type semantics (runtime-typed values, per-version CAST rules).
-const SOURCE_KIB = 1262
+// then to 1262 KiB for Dynamic type semantics (runtime-typed values, per-version CAST rules),
+// then to 1266 KiB for groupUniqArray's hash-table iteration order and anyHeavy's candidate rule.
+const SOURCE_KIB = 1266
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

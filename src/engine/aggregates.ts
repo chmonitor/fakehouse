@@ -31,6 +31,7 @@ import {
   typeToString,
 } from '../types'
 import { cityHash64Bytes, hash128to64, scalarBytesOf } from './fns/hash'
+import { crc32c } from './fns/shingle'
 import type { Env } from './functions'
 import { sumType, sumWrap, wrapInt } from './functions'
 import { stringBytes, valueText } from './text'
@@ -317,6 +318,7 @@ const M64 = (1n << 64n) - 1n
 
 /** ClickHouse's intHash64, the 64-bit MurmurHash3 finalizer. */
 function intHash64(x: bigint): bigint {
+  x &= M64
   x ^= x >> 33n
   x = (x * 0xff51afd7ed558ccdn) & M64
   x ^= x >> 33n
@@ -324,6 +326,116 @@ function intHash64(x: bigint): bigint {
   x ^= x >> 33n
   return x
 }
+
+/** The smallest power of two that is at least n. */
+function nextPow2(n: number): number {
+  let p = 1
+  while (p < n) p *= 2
+  return p
+}
+
+/**
+ * The order a ClickHouse set iterates in: open addressing with linear probing, slots
+ * visited in index order. The table starts at initCap and grows by four (HashTableGrower)
+ * once it is half full. A zero/empty key is kept aside and comes out first.
+ * hashOf returns null for that key.
+ */
+function setIterationOrder<T>(values: T[], hashOf: (v: T) => bigint | null, initCap: number): T[] {
+  let cap = initCap
+  let slots: (T | undefined)[] = new Array(cap)
+  let slotHashes: bigint[] = new Array(cap)
+  let size = 0
+  let special: T | undefined
+  let hasSpecial = false
+  const place = (v: T, h: bigint) => {
+    let p = Number(h & BigInt(cap - 1))
+    while (slots[p] !== undefined) p = (p + 1) & (cap - 1)
+    slots[p] = v
+    slotHashes[p] = h
+    size++
+  }
+  for (const v of values) {
+    const h = hashOf(v)
+    if (h === null) {
+      if (!hasSpecial) {
+        hasSpecial = true
+        special = v
+        size++
+      }
+      continue
+    }
+    place(v, h)
+    if (size > cap / 2) {
+      const oldSlots = slots
+      const oldHashes = slotHashes
+      cap = 4 * nextPow2(size)
+      slots = new Array(cap)
+      slotHashes = new Array(cap)
+      size = 0
+      for (let i = 0; i < oldSlots.length; i++) {
+        const x = oldSlots[i]
+        if (x !== undefined) place(x, oldHashes[i] as bigint)
+      }
+    }
+  }
+  const out: T[] = []
+  if (hasSpecial) out.push(special as T)
+  for (const x of slots) if (x !== undefined) out.push(x)
+  return out
+}
+
+const u64Bytes = (x: bigint): Uint8Array => {
+  const b = new Uint8Array(8)
+  new DataView(b.buffer).setBigUint64(0, BigInt.asUintN(64, x), true)
+  return b
+}
+
+/**
+ * Hash of a numeric groupUniqArray key, or null for the zero key the set keeps aside.
+ * Up to 25.x every numeric type hashes with intHash64 (signed values sign-extended,
+ * floats by their bits). 26.x switched the integer set to HashCRC32 over the value
+ * widened to 64 bits.
+ */
+function numericSetHash(v: unknown, t: CHType, major: number): bigint | null {
+  const b = bare(t)
+  let raw: bigint
+  if (isFloat(b)) raw = leValue(scalarBytesOf(v, b))
+  else {
+    const bytes = scalarBytesOf(v, b)
+    raw = leValue(bytes)
+    if (!isUnsigned(b) && b.base !== 'Bool') raw = BigInt.asUintN(64, BigInt.asIntN(bytes.length * 8, raw))
+  }
+  raw &= M64
+  if (raw === 0n) return null
+  if (major >= 26 && !isFloat(b)) return BigInt(crc32c(0xffffffff, u64Bytes(raw)))
+  return intHash64(raw)
+}
+
+const concatBytes = (parts: Uint8Array[]): Uint8Array => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
+  let at = 0
+  for (const p of parts) {
+    out.set(p, at)
+    at += p.length
+  }
+  return out
+}
+
+/** The bytes a non-numeric groupUniqArray set hashes: the value's Native serialization. */
+function setValueBytes(v: unknown, t: CHType): Uint8Array {
+  const b = bare(t)
+  if (b.base === 'Array') return concatBytes((v as unknown[]).map((x) => setValueBytes(x, inner(b))))
+  if (b.base === 'Tuple') {
+    const els = tupleElements(b)
+    return concatBytes(els.map((e, i) => setValueBytes((v as unknown[])?.[i], e.type)))
+  }
+  if (t.base === 'Nullable') return v === null ? new Uint8Array([1]) : concatBytes([new Uint8Array([0]), setValueBytes(v, inner(t))])
+  return scalarBytesOf(v, b)
+}
+
+/** The numeric types the aggregate stores as plain numbers (the rest go through serialization). */
+const numericSetType = (t: CHType): boolean =>
+  isNumber(t) || t.base === 'IPv4' || t.base.startsWith('Date') || t.base.startsWith('Enum') || (INT_BITS[t.base] ?? 0) > 0
 
 /** The 32-bit hash a uniq sketch counts, or null for a value it hashes another way (floats, strings...). */
 function uniqHash(v: unknown): number | null {
@@ -667,18 +779,24 @@ export const AGGREGATES: Record<string, AggDef> = {
   anyHeavy: {
     ret: (args) => args[0] as CHType,
     run: (rows, _p, args) => {
-      if (!rows.length) return defaultOf(args[0] as CHType)
-      const counts = new Map<unknown, [unknown, number]>()
+      // The server keeps a candidate and a counter: a repeat of the candidate raises
+      // the counter, anything else lowers it, and a zero counter lets the next value
+      // become the candidate. NULLs are skipped.
+      let best: unknown
+      let bestKey: string | undefined
+      let count = 0
       for (const r of rows) {
         const v = r[0]
-        const k = typeof v === 'object' && v !== null ? JSON.stringify(v) : v
-        const hit = counts.get(k)
-        if (hit) hit[1]++
-        else counts.set(k, [v, 1])
+        if (v === null) continue
+        const k = valueKey(v)
+        if (count === 0) {
+          best = v
+          bestKey = k
+          count = 1
+        } else if (k === bestKey) count++
+        else count--
       }
-      let best: [unknown, number] | undefined
-      for (const c of counts.values()) if (!best || c[1] > best[1]) best = c
-      return best?.[0]
+      return count === 0 && best === undefined ? defaultOf(args[0] as CHType) : best
     },
   },
   argMax: {
@@ -735,12 +853,29 @@ export const AGGREGATES: Record<string, AggDef> = {
       zeroParam('groupUniqArray', params, paramTypes, env)
       return { base: 'Array', args: [stripNullable(args[0] as CHType)] }
     },
-    run: (rows, params) => {
+    run: (rows, params, args, env) => {
       // A zero max_elements keeps nothing.
       if (params.length && toNumber(params[0]) === 0) return []
+      const t = bare(args[0] as CHType)
+      const major = Number.parseInt(env.version, 10)
       const seen = new Map<string, unknown>()
-      for (const r of rows) seen.set(valueKey(r[0]), r[0])
-      return [...seen.values()]
+      for (const r of rows) if (!seen.has(valueKey(r[0]))) seen.set(valueKey(r[0]), r[0])
+      const values = [...seen.values()]
+      // 26.x keeps UInt8 in a bitmap, which iterates in ascending order.
+      if (major >= 26 && (t.base === 'UInt8' || t.base === 'Bool')) return values.sort((a, b) => toNumber(a) - toNumber(b))
+      if (major >= 26 && t.base === 'Int8') {
+        const u8 = (x: unknown) => Number(BigInt.asUintN(8, BigInt(toNumber(x))))
+        return values.sort((a, b) => u8(a) - u8(b))
+      }
+      if (numericSetType(t)) return setIterationOrder(values, (v) => numericSetHash(v, t, major), 16)
+      return setIterationOrder(
+        values,
+        (v) => {
+          const bytes = setValueBytes(v, t)
+          return bytes.length ? cityHash64Bytes(bytes) : null
+        },
+        8
+      )
     },
     notNullable: true,
   },
