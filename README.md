@@ -320,15 +320,17 @@ finished `ok`.
   Worker cannot do.
 - **Union-level ORDER BY and LIMIT** (`(SELECT …) UNION ALL (SELECT …) ORDER BY x`) are not applied. The corpus
   does not use them.
-- **SQL suite: about three quarters passes** (73–78% per version). A function the server has but fakehouse lacks
-  answers error 48. The largest remaining groups:
-  - Functions not yet written: most h3 and s2 functions, the Time type (toTime*), seeded arrayShuffle, ngram/minhash
-    hashes, sparseGrams, normalizedQueryHash, t-tests and other statistical aggregates, and many smaller ones.
-  - DateTime64 is held as float seconds, so nanosecond precision is lost.
-  - Strings are JS strings, not bytes: queries with invalid UTF-8 bytes (`\xC0`) lose their byte length and are
-    not printed as the server prints them.
-  - Old-planner (23.3) column names for ROLLUP and some map queries; binary aggregate states.
-  - Last-digit float differences (lgamma, erf, cbrt, exp10, tanh) and many value mismatches in rows.
+- **SQL suite: about 98.5% passes** (98.3-98.7% per version). What is left cannot be matched from the
+  available information:
+  - Random functions (`arrayShuffle`, `rand`, `uuid_v7`) were recorded from a single run.
+  - Some system log tables are absent in the SQL-suite oracle (recorded on a cold server) but required by
+    the dashboard corpus (recorded on a warm one); the two recordings disagree.
+  - A few values depend on allocator behaviour or C++ undefined behaviour, or on libm implementations
+    that differ between the recording (glibc) and the runtime (V8), including H3 values that would need a
+    different libm per ClickHouse version.
+  - NaN payloads and a few Decimal128/256 digits beyond double precision cannot be held exactly by the
+    value representation.
+  - A handful of aggregate state layouts and hash-table orders are not derivable from the recorded answers.
 
 ## Development
 
