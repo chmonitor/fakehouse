@@ -176,9 +176,20 @@ function fromCompact(name: string, kind: string): ScalarDef {
       if (!kind.startsWith('DateTime')) return ok ? days : 0
       if (!ok) {
         if (!dt64) return 0
+        const p = Math.trunc(Number(a[1]?.value ?? 3))
+        const scale = 10 ** p
+        // A value past Int64 makes llround overflow. 26.x saturates it to Int64 max; earlier
+        // versions return Int64 min, whose unsigned magnitude is what the sub-second part shows.
+        if (raw >= 2 ** 63 || raw <= -(2 ** 63)) {
+          if (complement) return ZERO64 + Number(2n ** 63n % BigInt(scale)) / scale
+          const decimal = raw - (raw >= 0 ? 2 ** 63 : -(2 ** 63))
+          const scaled = decimal * scale
+          const f = Math.abs(scaled) < 2 ** 63 ? BigInt(Math.round(scaled)) : scaled > 0 ? 2n ** 63n - 1n : -(2n ** 63n)
+          return ZERO64 + Number(BigInt.asUintN(64, f) % BigInt(scale)) / scale
+        }
         if (!complement) return ZERO64 + frac
-        const ms = ((Math.round((n - raw) * 1000) % 1000) + 1000) % 1000
-        return ZERO64 + ms / 1000
+        const ms = ((Math.round((n - raw) * scale) % scale) + scale) % scale
+        return ZERO64 + ms / scale
       }
       let r = unlocal((days as number) * DAY + h * 3600 + mi * 60 + s, (a[dt64 ? 2 : 1]?.value as string) ?? env.tz)
       if (!dt64) return Math.min(Math.max(r, 0), 4294967295)

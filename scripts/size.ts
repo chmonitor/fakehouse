@@ -61,8 +61,10 @@ import { join } from 'node:path'
 // then to 352 KiB for the JSON path and type functions (JSONExtract fidelity, Variant, JSONMergePatch,
 // SQL/JSON, exact 64-bit numbers and JSON type output),
 // then to 353 KiB for Dynamic type semantics (runtime-typed values, per-version CAST rules and
-// Dynamic comparisons).
-const SCRIPT_GZIP_KIB = 358
+// Dynamic comparisons),
+// then to 385 KiB for obfuscateQuery/obfuscateQueryWithSeed (the server's noun dictionary and the
+// seeded SipHash rewrite stream).
+const SCRIPT_GZIP_KIB = 385
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -124,8 +126,9 @@ const SCRIPT_GZIP_KIB = 358
 // then to 1285 KiB for the SpaceSaving top-K family (approx_top_k/approx_top_sum, 26.x ordering),
 // groupArraySample's PCG reservoir and estimateCompressionRatio's LZ4 size,
 // then to 1300 KiB for the quantile reservoir state (faithful self-merges), recursive untuple,
-// Variant array elements and bitmapBuild.
-const SOURCE_KIB = 1300
+// Variant array elements and bitmapBuild,
+// then to 1370 KiB for the topK state reader and obfuscateQuery's noun dictionary.
+const SOURCE_KIB = 1370
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

@@ -32,6 +32,26 @@ function lit(v: unknown, raw?: string): string {
   return String(v)
 }
 
+/** From 24.8 the analyzer hides the constant arguments of functions with secrets (keys, IVs) in the column name. */
+let secretArgNames = false
+export const setSecretArgNames = (on: boolean): void => {
+  secretArgNames = on
+}
+
+/** encrypt/decrypt and the MySQL AES pair: every argument after the mode is secret. */
+const SECRET_FUNCTIONS = new Set(['encrypt', 'decrypt', 'aes_encrypt_mysql', 'aes_decrypt_mysql', 'tryDecrypt'])
+/** The mask ids are per query: each distinct hidden constant gets the next number, starting at 1. */
+let secretMasks = new Map<string, number>()
+let secretMaskSeq = 0
+const secretMask = (key: string): number => {
+  let id = secretMasks.get(key)
+  if (id === undefined) {
+    id = ++secretMaskSeq
+    secretMasks.set(key, id)
+  }
+  return id
+}
+
 let aliasNames = true
 /** 26.x prints a literal inside a CAST to a 128/256-bit integer as a quoted field. */
 let wideCastQuoted = false
@@ -91,11 +111,15 @@ const isLit = (x: Expr): boolean => x.k === 'lit' || ((x.k === 'array' || x.k ==
 const hasNull = (x: Expr): boolean => (x.k === 'lit' ? x.v === null : (x.k === 'array' || x.k === 'tuple') && x.items.some(hasNull))
 
 export function exprName(e: Expr): string {
+  secretMasks = new Map()
+  secretMaskSeq = 0
   return nameOf(e, sub, !aliasNames)
 }
 
 /** The old planner names a column by the expression with its aliases inlined. */
 export function exprNameInlined(e: Expr, aliases: Map<string, Expr>): string {
+  secretMasks = new Map()
+  secretMaskSeq = 0
   const seen = new Set<string>()
   const shadow = new Set<string>()
   // The alias inlined at an argument, without expanding it for the caller.
@@ -275,15 +299,17 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false, resolve: (e: Exp
       const params = e.params ? `(${e.params.map(sub).join(', ')})` : ''
       // arrayElement constant-folds its first argument, so a cast array literal there
       // is named by the folded value, which the server dumps without spaces.
+      const secret = secretArgNames && SECRET_FUNCTIONS.has(e.name.toLowerCase())
       const args = e.args
-        .map((x, i) =>
-          i === 0 && /^arrayElement$/i.test(e.name) && x.k === 'cast' && x.e.k === 'array' && !hasNull(x.e) && x.e.items.every(isLit)
-            ? castName(x, sub, old, true)
-            : // The old planner prints a numeric string index of tupleElement as a number.
-              old && i === 1 && /^tupleElement$/i.test(e.name) && x.k === 'lit' && typeof x.v === 'string' && /^\d+$/.test(x.v)
-              ? x.v
-              : sub(x)
-        )
+        .map((x, i) => {
+          // A secret constant argument (a key or IV) is named by its mask id, never by its value.
+          if (secret && i >= 1 && isLit(x)) return `[HIDDEN id: ${secretMask(sub(x))}]`
+          if (i === 0 && /^arrayElement$/i.test(e.name) && x.k === 'cast' && x.e.k === 'array' && !hasNull(x.e) && x.e.items.every(isLit))
+            return castName(x, sub, old, true)
+          // The old planner prints a numeric string index of tupleElement as a number.
+          if (old && i === 1 && /^tupleElement$/i.test(e.name) && x.k === 'lit' && typeof x.v === 'string' && /^\d+$/.test(x.v)) return x.v
+          return sub(x)
+        })
         .join(', ')
       // The old planner shows a few functions under their ClickHouse name, not the alias written.
       if (!aliasNames) name = OLD_PLANNER_NAMES[name.toLowerCase()] ?? name

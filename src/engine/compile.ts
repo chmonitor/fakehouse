@@ -63,6 +63,7 @@ import {
   aggregateType,
   bitmapBuildState,
   checkStateBytes,
+  finalizeTopKState,
   mergeStates,
   multiplyState,
   type ResolvedAgg,
@@ -70,6 +71,7 @@ import {
   runAggregate,
   stateOf,
   stateRows,
+  topKStateFromBytes,
 } from './aggregates'
 import { ip6Bytes, ip6Text } from './fns/convert'
 import { narrow } from './fns/util'
@@ -409,6 +411,8 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     // The any family's state is a flag byte then the value: 0 empty, 1 has a value, 2 a NULL.
     const st = stateOf(to)
     if (st) checkStateBytes(v, st.name)
+    // The SpaceSaving state of topK/approx_top_k is read back into its counters.
+    if (st && /^(topK|approx_top)/i.test(st.name) && serverHasFunction(env.version, st.name)) return topKStateFromBytes(v, st, env)
     const def = st?.r.def
     if (
       st &&
@@ -1742,7 +1746,15 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     // An AggregateFunction type naming a function the server does not have fails at CAST.
     if (!serverAggregate(sc, st.name)) throw new CHError(63, `Aggregate function ${st.name} is not found`)
     const type = aggregateType(st.r, st.args, st.params, st.r.combinators.length, env)
-    return { type, ev: (c) => runAggregate(st.r, stateRows(a.ev(c)), st.params, st.args, type, env) }
+    return {
+      type,
+      ev: (c) => {
+        const state = (a as Compiled).ev(c)
+        // A topK state read from bytes already holds its counters: use them, don't recount.
+        if (state instanceof AggState && state.counters && /^(topK|approx_top)/i.test(st.name)) return finalizeTopKState(state.counters, st, env)
+        return runAggregate(st.r, stateRows(state), st.params, st.args, type, env)
+      },
+    }
   }
   if (name === 'bitmapBuild' && serverHasFunction(sc.s.env.version, name)) {
     const args = e.args.map((x) => compile(x, sc))

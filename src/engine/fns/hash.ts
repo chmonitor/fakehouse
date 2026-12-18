@@ -991,6 +991,8 @@ const sipImpl =
     sip(b, 0n, 0n, mode)
 /** SipHash-2-4 of a string's bytes: what normalizedQueryHash hashes its normalized text with. */
 export const sipHash64Text = (s: string): bigint => sip(stringBytes(s), 0n, 0n, 0)
+/** SipHash-2-4 over raw bytes, for callers that build the stream themselves (obfuscateQuery's seeded hash). */
+export const sipHash64Bytes = (b: Uint8Array): bigint => sip(b, 0n, 0n, 0)
 
 const M64 = (1n << 64n) - 1n
 

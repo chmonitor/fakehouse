@@ -14,6 +14,9 @@ import {
   INT_BITS,
   inner,
   isArray,
+  isDate,
+  isDateTime,
+  isDateTime64,
   isDecimal,
   isFloat,
   isInt,
@@ -32,9 +35,10 @@ import {
 } from '../types'
 import { cityHash64Bytes, hash128to64, scalarBytesOf } from './fns/hash'
 import { crc32c } from './fns/shingle'
+import { narrow } from './fns/util'
 import type { Env } from './functions'
 import { sumType, sumWrap, wrapInt } from './functions'
-import { stringBytes, valueText } from './text'
+import { bytesString, stringBytes, valueText } from './text'
 import { compareValues, DecimalValue, decimalOperand, rowKey, toNumber, truthy, valueKey } from './values'
 
 /** Incremental state of an aggregate over a sliding window frame. */
@@ -2870,7 +2874,9 @@ export class AggState {
     readonly rows: unknown[][],
     readonly text = '',
     /** The reservoir behind a quantile state, carried so merges stay faithful. */
-    readonly sampler?: ReservoirSampler
+    readonly sampler?: ReservoirSampler,
+    /** The counters of a topK state read from bytes: counts and errors are the state's, not recounted. */
+    readonly counters?: StateCounter[]
   ) {}
   toString(): string {
     return this.text
@@ -3095,6 +3101,142 @@ export function checkStateBytes(v: string, name: string): void {
     for (let i = 0; i < Math.min(8, bytes.length); i++) n |= BigInt(bytes[i] as number) << BigInt(8 * i)
     if (n > 2n ** 32n) throw new CHError(128, 'Too large array size')
   }
+}
+
+/** A counter of a SpaceSaving state: the value, its count and how much may be overcount. */
+export interface StateCounter {
+  key: unknown
+  count: number
+  error: number
+}
+
+/** Read a varint from state bytes; running out is CANNOT_READ_ALL_DATA, as the server's ReadBuffer reports it. */
+function stateVarint(bytes: Uint8Array, pos: { i: number }): number {
+  let n = 0
+  let shift = 1
+  while (true) {
+    if (pos.i >= bytes.length) throw new CHError(33, 'Cannot read all data')
+    const b = bytes[pos.i++] as number
+    n += (b & 0x7f) * shift
+    shift *= 128
+    if (!(b & 0x80)) return n
+  }
+}
+
+/** Read a little-endian UInt64 from state bytes; a short read is CANNOT_READ_ALL_DATA. */
+function stateUInt64(bytes: Uint8Array, pos: { i: number }): number {
+  if (pos.i + 8 > bytes.length) throw new CHError(33, 'Cannot read all data')
+  let n = 0n
+  for (let k = 7; k >= 0; k--) n = (n << 8n) | BigInt(bytes[pos.i + k] as number)
+  pos.i += 8
+  return Number(n)
+}
+
+/**
+ * One value of an aggregation-state key, as the arena serializes it: per level, the
+ * element sizes (UInt64) come first, then the nested data. A String ends with a NUL.
+ */
+function decodeStateValue(bytes: Uint8Array, pos: { i: number }, t: CHType): unknown {
+  const b = stripLC(stripNullable(t))
+  if (b.base === 'String' || b.base === 'FixedString') {
+    const size = stateUInt64(bytes, pos)
+    if (pos.i + size > bytes.length) throw new CHError(33, 'Cannot read all data')
+    const raw = bytes.subarray(pos.i, pos.i + size)
+    pos.i += size
+    const end = raw.length && raw[raw.length - 1] === 0 ? raw.length - 1 : raw.length
+    return bytesString(raw.subarray(0, end))
+  }
+  if (b.base === 'Array') {
+    const n = stateUInt64(bytes, pos)
+    const el = inner(b)
+    const out: unknown[] = []
+    for (let i = 0; i < n; i++) out.push(decodeStateValue(bytes, pos, el))
+    return out
+  }
+  if (b.base === 'Tuple') return tupleElements(b).map((e) => decodeStateValue(bytes, pos, e.type))
+  if (b.base === 'Bool') {
+    if (pos.i >= bytes.length) throw new CHError(33, 'Cannot read all data')
+    return bytes[pos.i++] !== 0
+  }
+  if (isInt(b) || isDate(b) || isDateTime(b) || isDateTime64(b)) {
+    const width = isInt(b) ? ((INT_BITS[b.base] as number) / 8) | 0 : b.base === 'Date' ? 2 : b.base === 'Date32' ? 4 : b.base === 'DateTime' ? 4 : 8
+    if (pos.i + width > bytes.length) throw new CHError(33, 'Cannot read all data')
+    let n = 0n
+    for (let k = width - 1; k >= 0; k--) n = (n << 8n) | BigInt(bytes[pos.i + k] as number)
+    pos.i += width
+    const v = isInt(b) && !isUnsigned(b) ? BigInt.asIntN(width * 8, n) : n
+    return width > 6 ? narrow(v) : Number(v)
+  }
+  if (isFloat(b)) {
+    const width = b.base === 'Float32' ? 4 : 8
+    if (pos.i + width > bytes.length) throw new CHError(33, 'Cannot read all data')
+    const view = new DataView(bytes.buffer, bytes.byteOffset + pos.i, width)
+    pos.i += width
+    return width === 4 ? view.getFloat32(0, true) : view.getFloat64(0, true)
+  }
+  // A type the key decoder does not know cannot be read from the state.
+  throw new CHError(33, 'Cannot read all data')
+}
+
+/**
+ * A topK/approx_top_k state cast from bytes (SpaceSaving::read): the counter list,
+ * the alpha vector, and the checks each version adds around them.
+ */
+export function topKStateFromBytes(text: string, st: { name: string; params: unknown[]; args: CHType[] }, env: Env): AggState {
+  const bytes = stringBytes(text)
+  const pos = { i: 0 }
+  const major = Number.parseInt(env.version, 10)
+  const counters: StateCounter[] = []
+  const n = stateVarint(bytes, pos)
+  const keys: string[] = []
+  for (let i = 0; i < n; i++) {
+    const len = stateVarint(bytes, pos)
+    if (pos.i + len > bytes.length) throw new CHError(33, 'Cannot read all data')
+    keys.push(bytesString(bytes.subarray(pos.i, pos.i + len)))
+    pos.i += len
+    counters.push({ key: null, count: stateVarint(bytes, pos), error: stateVarint(bytes, pos) })
+  }
+  const alphaCount = stateVarint(bytes, pos)
+  for (let i = 0; i < alphaCount; i++) stateVarint(bytes, pos)
+  // 26.x checks the alpha vector against the sketch's capacity and that the whole state was consumed.
+  const k = st.params.length ? toNumber(st.params[0]) : 10
+  const reserved = st.params.length > 1 ? toNumber(st.params[1]) : k * 3
+  // A smaller alpha vector than the capacity is corruption; a larger one is drained (states
+  // written by older versions grew it), and an empty counter list skips the map entirely.
+  if (major >= 26 && n > 0 && alphaCount < alphaSize(reserved))
+    throw new CHError(190, `Found incorrect alpha vector size (Passed: ${alphaCount}. Expected: ${alphaSize(reserved)})`)
+  if (major >= 26 && pos.i < bytes.length)
+    throw new CHError(36, `AggregateFunction state for \`${st.name}\` has ${bytes.length - pos.i} trailing byte(s) after deserialization`)
+  for (let i = 0; i < counters.length; i++) {
+    const key = stringBytes(keys[i] as string)
+    const kp = { i: 0 }
+    const value = decodeStateValue(key, kp, st.args[0] as CHType)
+    // 25.x refuses a key with bytes left over; earlier versions ignore them.
+    if (major >= 25 && kp.i < key.length) throw new CHError(117, `Extra bytes (${key.length - kp.i}) found after deserializing aggregation state`)
+    ;(counters[i] as StateCounter).key = value
+  }
+  return new AggState(
+    counters.map((c) => [c.key]),
+    text,
+    undefined,
+    counters
+  )
+}
+
+/** The topK answer for counters read from a state: the sketch's own order, counts and errors. */
+export function finalizeTopKState(counters: StateCounter[], st: { name: string; params: unknown[] }, env: Env): unknown {
+  const k = st.params.length ? toNumber(st.params[0]) : 10
+  const counts = /^approx_top/.test(st.name) || st.params.some((p) => p === 'counts')
+  const list: SSCounter[] = counters.map((c, i) => ({ key: c.key, keyId: String(i), hash: 0, count: c.count, error: c.error, slot: i }))
+  let top: SSCounter[]
+  if (Number.parseInt(env.version, 10) >= 26) {
+    const copy = list.slice()
+    const m = Math.min(copy.length, k)
+    floydRivestPartialSort(copy, m, ssGreater26)
+    copy.length = m
+    top = copy
+  } else top = list.slice(0, k)
+  return top.map((c) => (counts ? [c.key, c.count, c.error] : c.key))
 }
 
 const stateName = (r: ResolvedAgg, n: number, params: unknown[]) =>

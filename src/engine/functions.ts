@@ -56,6 +56,7 @@ import { DATES_FUNCTIONS } from './fns/dates'
 import { HASH_FUNCTIONS, normalizedQueryHashText } from './fns/hash'
 import { MATH_FUNCTIONS } from './fns/math'
 import { checkPaths, MISC_FUNCTIONS } from './fns/misc'
+import { OBFUSCATE_FUNCTIONS } from './fns/obfuscate'
 import { POLYGON_FUNCTIONS } from './fns/polygon'
 import { S2_FUNCTIONS } from './fns/s2'
 import { SHINGLE_FUNCTIONS } from './fns/shingle'
@@ -2118,6 +2119,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   ...SPARSE_GRAMS_FUNCTIONS,
   ...SIMILARITY_FUNCTIONS,
   ...MATH_FUNCTIONS,
+  ...OBFUSCATE_FUNCTIONS,
   ...MISC_FUNCTIONS,
   ...POLYGON_FUNCTIONS,
   ...S2_FUNCTIONS,
