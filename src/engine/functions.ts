@@ -54,6 +54,7 @@ import { MATH_FUNCTIONS } from './fns/math'
 import { MISC_FUNCTIONS } from './fns/misc'
 import { SHINGLE_FUNCTIONS } from './fns/shingle'
 import { SIMILARITY_FUNCTIONS } from './fns/similarity'
+import { SPARSE_GRAMS_FUNCTIONS } from './fns/sparse-grams'
 import { groupsOf, normalizeQueryText, TEXT_FUNCTIONS } from './fns/text'
 import { bytesString, floatText, stringBytes, valueText } from './text'
 import {
@@ -2024,6 +2025,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   ...DATES_FUNCTIONS,
   ...TEXT_FUNCTIONS,
   ...SHINGLE_FUNCTIONS,
+  ...SPARSE_GRAMS_FUNCTIONS,
   ...SIMILARITY_FUNCTIONS,
   ...MATH_FUNCTIONS,
   ...MISC_FUNCTIONS,

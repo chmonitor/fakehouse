@@ -51,8 +51,9 @@ import { join } from 'node:path'
 // then to 330 KiB for byte-exact aggregate state serialization and state-byte validation,
 // then to 331 KiB for getMostSubtype (arrayIntersect element types), constant-column tracking
 // through subquery columns, and the per-version if()/toRelativeWeekNum/toUnixTimestamp rules,
-// then to 336 KiB for the uniqHLL12 and uniqCombined cardinality sketches.
-const SCRIPT_GZIP_KIB = 336
+// then to 336 KiB for the uniqHLL12 and uniqCombined cardinality sketches,
+// then to 337 KiB for the sparseGrams/sparseGramsHashes winnowing over suffix hashes.
+const SCRIPT_GZIP_KIB = 337
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -101,8 +102,9 @@ const SCRIPT_GZIP_KIB = 336
 // then to 1137 KiB for byte-exact aggregate state serialization and state-byte validation,
 // then to 1148 KiB for getMostSubtype, constant-column tracking and the per-version
 // if()/toRelativeWeekNum/toUnixTimestamp/concat rules,
-// then to 1162 KiB for the uniqHLL12 and uniqCombined cardinality sketches and their bias table.
-const SOURCE_KIB = 1162
+// then to 1162 KiB for the uniqHLL12 and uniqCombined cardinality sketches and their bias table,
+// then to 1170 KiB for the sparseGrams/sparseGramsHashes winnowing over suffix hashes.
+const SOURCE_KIB = 1170
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))
