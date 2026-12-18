@@ -25,7 +25,7 @@ import type { Arg, Env, ScalarDef } from '../functions'
 import { bytesString, stringBytes } from '../text'
 import { compareValues, toNumber } from '../values'
 import { ip6Bytes, ip6Text } from './convert'
-import { cbrtPrecise, erfcPrecise, erfPrecise, exp10Precise, expPrecise, logPrecise, sigmoidPrecise, tanhPrecise, tgammaPrecise } from './precise'
+import { cbrtPrecise, erfcPrecise, erfPrecise, exp10Precise, expPrecise, logPrecise, sigmoidPrecise, tanhPrecise, tanPrecise, tgammaPrecise } from './precise'
 import { enc, F64, narrow } from './util'
 
 /** Every argument must be numeric (Bool included), and there must be exactly `n` of them. */
@@ -87,6 +87,8 @@ const PRECISE: Record<string, (x: number, float32: boolean, env: Env) => number>
   sigmoid: (x, f32, env) => sigmoidPrecise(x, f32, Number.parseInt(env.version, 10) >= 24),
   tanh: (x, f32, env) => tanhPrecise(x, f32, Number.parseInt(env.version, 10) >= 24),
   cbrt: (x, _f32, env) => cbrtPrecise(x, env.version),
+  // 26.10 links its own LLVM libc for tan; earlier versions use the system libm.
+  tan: (x, _f32, env) => (Number.parseInt(env.version, 10) >= 26 ? tanPrecise(x) : Math.tan(x)),
 }
 const BINARY: Record<string, (x: number, y: number) => number> = { atan2: Math.atan2, hypot: Math.hypot, min2: Math.min, max2: Math.max }
 
