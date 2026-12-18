@@ -13,6 +13,7 @@ export interface CHType {
 }
 
 const isType = (a: TypeArg): a is CHType => 'base' in a
+const asType = (a: TypeArg): CHType => (isType(a) ? a : 'type' in a ? a.type : T('String'))
 
 /** Tuple element names the server prints backticked (probed on 26.10: Tuple(`values` UInt8, ...)). */
 const RESERVED_FIELD = new Set('values select from table all distinct'.split(' '))
@@ -138,6 +139,12 @@ function canonType(base: string, args: TypeArg[]): CHType {
     return { base, args }
   }
   if (base.toUpperCase() === 'DECIMAL') return { base: 'Decimal', args: [args[0] ?? { lit: '10' }, args[1] ?? { lit: '0' }] }
+  // Variant alternatives are kept sorted by type name: the server prints and describes them that way.
+  if (base === 'Variant' && args.length > 1)
+    return {
+      base,
+      args: [...args].sort((x, y) => typeToString(asType(x)).localeCompare(typeToString(asType(y)))),
+    }
   return { base, args }
 }
 
@@ -216,6 +223,28 @@ export const isArray = (t: CHType) => bare(t).base === 'Array'
 export const isTuple = (t: CHType) => bare(t).base === 'Tuple'
 export const isMap = (t: CHType) => bare(t).base === 'Map'
 export const isNothing = (t: CHType) => bare(t).base === 'Nothing'
+
+/** The alternatives of a Variant type, in their stored (sorted) order. */
+export const variantAlternatives = (t: CHType): CHType[] => (bare(t).args ?? []).map(asType)
+
+/**
+ * The Variant alternative a JSON-ish value belongs to. The server picks a matching
+ * alternative family rather than the first convertible one: 42 into
+ * Variant(String, UInt32) stays UInt32, not "42".
+ */
+export function variantMatch(x: unknown, t: CHType): CHType | undefined {
+  const alts = variantAlternatives(t)
+  const find = (p: (a: CHType) => boolean) => alts.find((a) => p(bare(a)))
+  if (typeof x === 'string') return find(isStringType)
+  if (typeof x === 'boolean') return find((a) => a.base === 'Bool')
+  if (typeof x === 'number') {
+    if (Number.isInteger(x)) return find(isInt) ?? find((a) => a.base === 'Bool') ?? find(isFloat)
+    return find(isFloat) ?? find(isInt)
+  }
+  if (Array.isArray(x)) return find(isArray) ?? find(isTuple)
+  if (x && typeof x === 'object') return find(isMap) ?? find(isTuple)
+  return undefined
+}
 
 export function intType(signed: boolean, bits: number): CHType {
   return T(`${signed ? 'Int' : 'UInt'}${Math.min(Math.max(bits, 8), 256)}`)

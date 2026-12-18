@@ -1086,6 +1086,11 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
         return compile(selectItems[g.v - 1] as Expr, base)
       return compile(g, base)
     })
+    // A JSON group key is rejected before 25.
+    if (Number.parseInt(base.s.env.version, 10) < 25) {
+      const hasJson = (t: (typeof keys)[number]['type']): boolean => bare(t).base === 'JSON' || (bare(t).args ?? []).some((x) => 'base' in x && hasJson(x))
+      if (keys.some((k) => hasJson(k.type))) throw new CHError(43, 'Illegal type JSON of argument of GROUP BY')
+    }
     // Key sets as bit masks, the first key in the highest bit: ROLLUP drops keys from the right, CUBE walks every subset.
     const n = keys.length
     // The key mask is a 64-bit word on the server, and JS bitwise operators only cover 32 bits.

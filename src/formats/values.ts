@@ -1,7 +1,7 @@
 /** Per-format value serialisation. Values follow src/engine/values.ts conventions. */
 
 import { byteLength, decimalText, floatText, validText, valueText } from '../engine/text'
-import { bare, type CHType, decimalScale, inner, isDecimal, isFloat, isInt, tupleElements, typeTimezone } from '../types'
+import { bare, type CHType, decimalScale, inner, isDecimal, isFloat, isInt, tupleElements, typeTimezone, variantMatch } from '../types'
 
 export const NULL_GLYPH = 'ᴺᵁᴸᴸ'
 
@@ -60,6 +60,11 @@ export function jsonValue(v: unknown, t: CHType, o: JsonOpts): string {
     return Number.isFinite(n) ? (b.base === 'BFloat16' ? floatText(n, true) : floatText(n, b.base === 'Float32')) : 'null'
   }
   if (isDecimal(b)) return decimalText(v, decimalScale(b))
+  if (b.base === 'Variant') {
+    const alt = variantMatch(v, b)
+    return alt ? jsonValue(v, alt, o) : 'null'
+  }
+  if (b.base === 'JSON') return jsonTypeText(String(v), o.quote64, jsonSkipPaths(b))
   if (b.base === 'Array' || b.base === 'Tuple' || b.base === 'Map') return jsonComposite(v, b, o)
   return jsonString(fixedPad(b)(valueText(v, b, typeTimezone(b) ?? o.tz)))
 }
@@ -103,9 +108,153 @@ export function jsonWriter(t: CHType, o: JsonOpts): (v: unknown) => string {
   }
   if (b.base === 'Array' || b.base === 'Tuple' || b.base === 'Map' || b.base === 'Nested')
     return (v) => (v === null || v === undefined ? 'null' : jsonComposite(v, b, o))
+  if (b.base === 'Variant')
+    return (v) => {
+      if (v === null || v === undefined) return 'null'
+      const alt = variantMatch(v, b)
+      return alt ? jsonValue(v, alt, o) : 'null'
+    }
+  if (b.base === 'JSON') return (v) => (v === null || v === undefined ? 'null' : jsonTypeText(String(v), o.quote64, jsonSkipPaths(b)))
   const tz = typeTimezone(b) ?? o.tz
   const pad = fixedPad(b)
   return (v) => (v === null || v === undefined ? 'null' : jsonString(pad(valueText(v, b, tz))))
+}
+
+/** A JSON number that keeps its literal text. */
+class JsonTypeNum {
+  constructor(
+    readonly raw: string,
+    readonly value: number
+  ) {}
+}
+/** A JSON object as ordered pairs: the JSON type keeps duplicate keys and their order. */
+class JsonTypeObj {
+  constructor(readonly pairs: [string, JsonTypeValue][]) {}
+}
+type JsonTypeValue = JsonTypeNum | JsonTypeObj | JsonTypeValue[] | string | boolean | null
+
+/** Parse JSON text keeping duplicate object keys and number literals (valid JSON only). */
+function parseJsonType(text: string): JsonTypeValue {
+  let i = 0
+  const ws = () => {
+    while (i < text.length && /\s/.test(text[i] as string)) i++
+  }
+  const parseString = (): string => {
+    const start = i
+    i++
+    while (i < text.length && text[i] !== '"') i += text[i] === '\\' ? 2 : 1
+    i++
+    return JSON.parse(text.slice(start, i)) as string
+  }
+  const parse = (): JsonTypeValue => {
+    ws()
+    const c = text[i]
+    if (c === '{') {
+      i++
+      const pairs: [string, JsonTypeValue][] = []
+      ws()
+      if (text[i] === '}') {
+        i++
+        return new JsonTypeObj(pairs)
+      }
+      for (;;) {
+        ws()
+        const k = parseString()
+        ws()
+        i++ // ':'
+        pairs.push([k, parse()])
+        ws()
+        if (text[i] === ',') {
+          i++
+          continue
+        }
+        i++ // '}'
+        return new JsonTypeObj(pairs)
+      }
+    }
+    if (c === '[') {
+      i++
+      const out: JsonTypeValue[] = []
+      ws()
+      if (text[i] === ']') {
+        i++
+        return out
+      }
+      for (;;) {
+        out.push(parse())
+        ws()
+        if (text[i] === ',') {
+          i++
+          continue
+        }
+        i++ // ']'
+        return out
+      }
+    }
+    if (c === '"') return parseString()
+    for (const [lit, val] of [
+      ['true', true],
+      ['false', false],
+      ['null', null],
+    ] as const)
+      if (text.startsWith(lit, i)) {
+        i += lit.length
+        return val
+      }
+    const m = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.slice(i))
+    if (!m) throw new Error('bad JSON')
+    i += m[0].length
+    return new JsonTypeNum(m[0], Number(m[0]))
+  }
+  const x = parse()
+  if (i !== text.length) throw new Error('bad JSON')
+  return x
+}
+
+/** The JSON type's output text: null members are dropped, integers are 64-bit and quoted when asked. */
+function writeJsonType(x: JsonTypeValue, quote64: boolean, skip?: Set<string>, prefix = ''): string {
+  if (x instanceof JsonTypeNum) {
+    if (!/^-?\d+$/.test(x.raw)) return floatText(x.value)
+    const s = Number.isSafeInteger(x.value) ? String(x.value) : x.raw
+    return quote64 ? `"${s}"` : s
+  }
+  if (x instanceof JsonTypeObj) {
+    // The server stores the scalar subcolumn and nested objects separately and prints the scalar first.
+    const order: string[] = []
+    const groups = new Map<string, JsonTypeValue[]>()
+    for (const [k, v] of x.pairs) {
+      const g = groups.get(k)
+      if (g) g.push(v)
+      else {
+        groups.set(k, [v])
+        order.push(k)
+      }
+    }
+    const pairs = order.flatMap((k) => {
+      const g = groups.get(k) as JsonTypeValue[]
+      return [...g.filter((v) => !(v instanceof JsonTypeObj)), ...g.filter((v) => v instanceof JsonTypeObj)].map((v) => [k, v] as [string, JsonTypeValue])
+    })
+    return `{${pairs
+      .filter(([k, v]) => v !== null && !skip?.has(prefix + k))
+      .map(([k, v]) => `${jsonString(k)}:${writeJsonType(v, quote64, skip, `${prefix}${k}.`)}`)
+      .join(',')}}`
+  }
+  if (Array.isArray(x)) return `[${x.map((e) => writeJsonType(e, quote64)).join(',')}]`
+  if (typeof x === 'string') return jsonString(x)
+  if (typeof x === 'boolean') return String(x)
+  return 'null'
+}
+
+/** Paths dropped from a JSON type's output by `JSON(SKIP path)` hints. */
+const jsonSkipPaths = (t: CHType): Set<string> =>
+  new Set((t.args ?? []).flatMap((a) => ('lit' in a ? [...a.lit.matchAll(/\bSKIP\s+([A-Za-z_][A-Za-z0-9_.]*)/g)].map((m) => m[1] as string) : [])))
+
+const jsonTypeText = (text: string, quote64: boolean, skip?: Set<string>): string => {
+  try {
+    return writeJsonType(parseJsonType(text), quote64, skip)
+  } catch {
+    return jsonString(text)
+  }
 }
 
 function jsonComposite(v: unknown, b: CHType, o: JsonOpts): string {

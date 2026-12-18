@@ -51,7 +51,7 @@ import { CONVERT_FUNCTIONS, ip6Bytes, ip6Text } from './fns/convert'
 import { DATES_FUNCTIONS } from './fns/dates'
 import { HASH_FUNCTIONS, normalizedQueryHashText } from './fns/hash'
 import { MATH_FUNCTIONS } from './fns/math'
-import { MISC_FUNCTIONS } from './fns/misc'
+import { checkPaths, MISC_FUNCTIONS } from './fns/misc'
 import { POLYGON_FUNCTIONS } from './fns/polygon'
 import { S2_FUNCTIONS } from './fns/s2'
 import { SHINGLE_FUNCTIONS } from './fns/shingle'
@@ -125,6 +125,8 @@ export interface ScalarDef {
   nothing?: CHType
   /** A Nullable argument does not make the result Nullable (errorCodeToName(toNullable(7)) is String). */
   nonNullable?: boolean
+  /** A Nullable argument makes the result Nullable, and a result that cannot be is error 43 (the JSONExtract family). */
+  strictNullable?: boolean
   /** Result is LowCardinality when every non-constant argument is. */
   lc?: boolean
   /** The result depends only on the argument types: with fixed-size types it is a constant. */
@@ -3145,7 +3147,8 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     ret: fixed(S),
     run: (v) => {
       const x = jsonPath(v[0], v.slice(1))
-      return typeof x === 'string' ? x : ''
+      // A non-string value keeps its JSON text; null and a missing path answer ''.
+      return typeof x === 'string' ? x : x === undefined || x === null ? '' : JSON.stringify(x)
     },
   },
   JSONExtractRaw: {
@@ -3158,16 +3161,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   JSONExtractInt: { ret: fixed(I64), run: (v) => Math.trunc(Number(jsonPath(v[0], v.slice(1)) ?? 0)) || 0 },
   JSONExtractUInt: { ret: fixed(U64), run: (v) => Math.trunc(Number(jsonPath(v[0], v.slice(1)) ?? 0)) || 0 },
   JSONExtractFloat: { ret: fixed(F64), run: (v) => Number(jsonPath(v[0], v.slice(1)) ?? 0) || 0 },
-  JSONExtractBool: { ret: fixed(U8), run: (v) => (jsonPath(v[0], v.slice(1)) === true ? 1 : 0) },
-  JSONHas: { ret: fixed(U8), run: (v) => (jsonPath(v[0], v.slice(1)) === undefined ? 0 : 1) },
-  JSONExtractKeysAndValues: {
-    ret: (a) => T(`Array(Tuple(String, ${String(a[a.length - 1]?.value ?? 'String')}))`),
+  JSONExtractBool: {
+    ret: fixed(U8),
+    // Only booleans and whole numbers convert; a fraction is false.
     run: (v) => {
-      const obj = jsonPath(v[0], v.slice(1, -1))
-      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return []
-      return Object.entries(obj).map(([k, x]) => [k, typeof x === 'string' ? x : String(x)])
+      const x = jsonPath(v[0], v.slice(1))
+      return typeof x === 'boolean' ? Number(x) : typeof x === 'number' && Number.isInteger(x) && x !== 0 ? 1 : 0
     },
   },
+  JSONHas: { ret: fixed(U8), run: (v) => (jsonPath(v[0], v.slice(1)) === undefined ? 0 : 1) },
   formatRowNoNewline: {
     ret: fixed(S),
     run: (v, a, _r, env) =>
@@ -4500,6 +4502,17 @@ const MORE_FUNCTIONS: Record<string, ScalarDef> = {
 Object.assign(FUNCTIONS, MORE_FUNCTIONS)
 FUNCTIONS.arrayFlatten = FUNCTIONS.flatten as ScalarDef
 FUNCTIONS.OCTET_LENGTH = { ...(FUNCTIONS.length as ScalarDef) }
+// The plain JSONExtract* functions share the family's path and Nullable rules.
+for (const name of ['JSONExtractString', 'JSONExtractRaw', 'JSONExtractInt', 'JSONExtractUInt', 'JSONExtractFloat', 'JSONExtractBool']) {
+  const d = FUNCTIONS[name] as ScalarDef
+  const ret = d.ret
+  d.ret = (a) => {
+    checkPaths(name, a, 1, a.length)
+    return ret(a)
+  }
+  d.strictNullable = true
+  d.seesNullable = true
+}
 // The region functions need the geobase dictionary; the recorded servers have none configured.
 for (const name of [
   'regionToName',
@@ -4863,6 +4876,8 @@ for (const [name, range] of EXACT_ARGS) {
 export function lookupFunction(name: string): ScalarDef | undefined {
   if (FUNCTIONS[name]) return FUNCTIONS[name]
   const lower = name.toLowerCase()
+  // SQL-style spellings the server lists in upper case.
+  if (lower === 'json_array_length') return FUNCTIONS.JSONArrayLength
   if (CASE_INSENSITIVE.has(lower)) {
     const real = LOWER.get(lower)
     return real ? FUNCTIONS[real] : undefined

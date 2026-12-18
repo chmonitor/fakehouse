@@ -18,6 +18,7 @@ import {
   isDecimal,
   isFloat,
   isInt,
+  isLowCardinality,
   isMap,
   isNothing,
   isNumber,
@@ -33,6 +34,8 @@ import {
   tupleElements,
   typeTimezone,
   typeToString,
+  variantAlternatives,
+  variantMatch,
 } from '../../types'
 import type { Arg, Env, ScalarDef } from '../functions'
 import { bytesString } from '../text'
@@ -538,6 +541,137 @@ const addFraction = (name: string, unit: number, min: number) =>
     3
   )
 
+/** std::tolower in the C locale: only ASCII letters change. */
+const asciiLower = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase())
+
+/** A JSON number that remembers its literal text, so a 64-bit integer is not rounded through a JS double. */
+class JsonNumber {
+  constructor(
+    readonly raw: string,
+    readonly value: number
+  ) {}
+}
+
+/** JSON.parse that keeps numbers as JsonNumber (same accepted input). */
+function parseJsonExact(text: string): unknown {
+  let i = 0
+  const ws = () => {
+    while (i < text.length && /\s/.test(text[i] as string)) i++
+  }
+  const parseString = (): string => {
+    const start = i
+    i++
+    while (i < text.length && text[i] !== '"') i += text[i] === '\\' ? 2 : 1
+    if (i >= text.length) throw new Error('bad JSON')
+    i++
+    return JSON.parse(text.slice(start, i)) as string
+  }
+  const parse = (): unknown => {
+    ws()
+    const c = text[i]
+    if (c === '{') {
+      i++
+      const o: Record<string, unknown> = {}
+      ws()
+      if (text[i] === '}') {
+        i++
+        return o
+      }
+      for (;;) {
+        ws()
+        const k = parseString()
+        ws()
+        if (text[i] !== ':') throw new Error('bad JSON')
+        i++
+        o[k] = parse()
+        ws()
+        if (text[i] === ',') {
+          i++
+          continue
+        }
+        if (text[i] === '}') {
+          i++
+          return o
+        }
+        throw new Error('bad JSON')
+      }
+    }
+    if (c === '[') {
+      i++
+      const out: unknown[] = []
+      ws()
+      if (text[i] === ']') {
+        i++
+        return out
+      }
+      for (;;) {
+        out.push(parse())
+        ws()
+        if (text[i] === ',') {
+          i++
+          continue
+        }
+        if (text[i] === ']') {
+          i++
+          return out
+        }
+        throw new Error('bad JSON')
+      }
+    }
+    if (c === '"') return parseString()
+    for (const [lit, val] of [
+      ['true', true],
+      ['false', false],
+      ['null', null],
+    ] as const)
+      if (text.startsWith(lit, i)) {
+        i += lit.length
+        return val
+      }
+    const m = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.slice(i))
+    if (!m) throw new Error('bad JSON')
+    i += m[0].length
+    return new JsonNumber(m[0], Number(m[0]))
+  }
+  const x = parse()
+  ws()
+  if (i !== text.length) throw new Error('bad JSON')
+  return x
+}
+
+/** jsonAt over parseJsonExact. */
+function jsonAtExact(text: string, path: unknown[], ci = false): unknown {
+  let x: unknown
+  try {
+    x = parseJsonExact(text)
+  } catch {
+    return undefined
+  }
+  for (const p of path) {
+    if (x instanceof JsonNumber) return undefined
+    if (Array.isArray(x) && typeof p === 'number') x = x[p > 0 ? p - 1 : x.length + p]
+    else if (x && typeof x === 'object' && typeof p === 'string') {
+      const k = ci ? Object.keys(x).find((o) => asciiLower(o) === asciiLower(p)) : p
+      x = k === undefined ? undefined : (x as Record<string, unknown>)[k]
+    } else return undefined
+  }
+  return x
+}
+
+/** The JSON text of a value read by parseJsonExact: numbers are written as the server writes them. */
+function jsonExactText(x: unknown): string {
+  if (x instanceof JsonNumber) {
+    // Integers beyond the safe range keep their literal; everything else prints its double.
+    return /^-?\d+$/.test(x.raw) && !Number.isSafeInteger(x.value) ? x.raw : String(x.value)
+  }
+  if (Array.isArray(x)) return `[${x.map(jsonExactText).join(',')}]`
+  if (x && typeof x === 'object')
+    return `{${Object.entries(x)
+      .map(([k, v]) => `${JSON.stringify(k)}:${jsonExactText(v)}`)
+      .join(',')}}`
+  return JSON.stringify(x)
+}
+
 /** A JSON path: numbers index arrays from 1 (negative from the end), strings pick object keys (in any case when ci). */
 function jsonAt(text: string, path: unknown[], ci = false): unknown {
   let x: unknown
@@ -549,7 +683,7 @@ function jsonAt(text: string, path: unknown[], ci = false): unknown {
   for (const p of path) {
     if (Array.isArray(x) && typeof p === 'number') x = x[p > 0 ? p - 1 : x.length + p]
     else if (x && typeof x === 'object' && typeof p === 'string') {
-      const k = ci ? Object.keys(x).find((o) => o.toLowerCase() === p.toLowerCase()) : p
+      const k = ci ? Object.keys(x).find((o) => asciiLower(o) === asciiLower(p)) : p
       x = k === undefined ? undefined : (x as Record<string, unknown>)[k]
     } else return undefined
   }
@@ -571,6 +705,10 @@ function jsonTo(x: unknown, t: CHType): unknown {
   const b = stripLC(t)
   const base = b.base
   if (base === 'Nullable') return x === undefined || x === null ? null : (jsonTo(x, inner(b)) ?? null)
+  if (base === 'Variant') {
+    const alt = variantMatch(x, b)
+    return alt ? jsonTo(x, alt) : undefined
+  }
   if (isNumber(b) || base === 'Bool') {
     const n = jsonNum(x)
     if (base === 'Bool') return n !== undefined && n !== 0
@@ -581,7 +719,7 @@ function jsonTo(x: unknown, t: CHType): unknown {
     return r >= (isUnsigned(b) ? 0 : -lim) && r < lim ? r : undefined
   }
   if (isStringType(b)) {
-    const s = typeof x === 'string' ? x : x === undefined || x === null ? '' : JSON.stringify(x)
+    const s = typeof x === 'string' ? x : x === undefined || x === null ? '' : jsonExactText(x)
     if (base !== 'FixedString') return s
     const n = Number((b.args[0] as { lit: string }).lit)
     return s.length > n ? '\0'.repeat(n) : s.padEnd(n, '\0')
@@ -597,23 +735,176 @@ function jsonTo(x: unknown, t: CHType): unknown {
   return undefined
 }
 
+/** JSONExtractKeysAndValues' conversion: like jsonTo, but an entry is dropped when the value does not fit the target type. */
+function kvTo(x: unknown, t: CHType): unknown {
+  const b = stripLC(t)
+  if (b.base === 'Nullable') return x === null ? null : x === undefined ? undefined : kvTo(x, inner(b))
+  if (x === undefined || x === null) return undefined
+  if (b.base === 'Bool') return typeof x === 'boolean' ? x : undefined
+  if ((isArray(b) || isTuple(b)) && !Array.isArray(x)) return undefined
+  if (b.base === 'Map' && (!x || typeof x !== 'object' || Array.isArray(x))) return undefined
+  return jsonTo(x, t)
+}
+
+/** RFC 7386-style merge of two JSON objects; unlike the RFC, a null patch value is kept, not removed. */
+function mergeJson(target: unknown, patch: unknown): unknown {
+  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) return patch
+  const base = target && typeof target === 'object' && !Array.isArray(target) ? (target as Record<string, unknown>) : {}
+  const out: Record<string, unknown> = { ...base }
+  for (const [k, pv] of Object.entries(patch as Record<string, unknown>))
+    out[k] = pv && typeof pv === 'object' && !Array.isArray(pv) ? mergeJson(out[k], pv) : pv
+  return out
+}
+
+/** JSONMergePatch(target, patch...): every argument must be a JSON object; patches are applied left to right. */
+const mergePatch = (name: string): ScalarDef =>
+  def(
+    name,
+    's',
+    (a, env) => {
+      // No argument is UNSUPPORTED_METHOD before 26, an arity error in 26.
+      if (!a.length) {
+        if (Number.parseInt(env?.version ?? '', 10) < 26) throw new CHError(35, `Unsupported method for function ${name}`)
+        throw new CHError(42, `Number of arguments for function ${name} doesn't match: passed 0`)
+      }
+      return S
+    },
+    (v) => {
+      const parse = (text: string) => {
+        let x: unknown
+        try {
+          x = JSON.parse(text)
+        } catch {
+          x = undefined
+        }
+        if (!x || typeof x !== 'object' || Array.isArray(x)) throw new CHError(36, 'Wrong JSON string to merge. Expected JSON object')
+        return x
+      }
+      return JSON.stringify((v.map((text) => parse(text as string)) as unknown[]).reduce((acc, x) => mergeJson(acc, x)))
+    },
+    0,
+    99
+  )
+
+/** Matches of a SQL/JSON path ($.a, $['a'], $[0], $[*], $.*) in a parsed document. */
+function jsonPathMatches(root: unknown, path: string): unknown[] {
+  if (!path.startsWith('$')) return []
+  let cur: unknown[] = [root]
+  let i = 1
+  const step = (f: (x: unknown) => unknown[]) => {
+    cur = cur.flatMap(f)
+  }
+  const key = (k: string) => (x: unknown) => (x && typeof x === 'object' && !Array.isArray(x) && Object.hasOwn(x, k) ? [(x as Record<string, unknown>)[k]] : [])
+  while (i < path.length) {
+    const rest = path.slice(i)
+    const m = /^\.([A-Za-z_][A-Za-z0-9_]*)/.exec(rest) ?? /^\[\s*'((?:[^'\\]|\\.)*)'\s*\]/.exec(rest) ?? /^\[\s*"((?:[^"\\]|\\.)*)"\s*\]/.exec(rest)
+    if (m) {
+      i += m[0].length
+      step(key(m[1] as string))
+      continue
+    }
+    const idx = /^\[\s*(-?\d+)\s*\]/.exec(rest)
+    if (idx) {
+      i += idx[0].length
+      const n = Number(idx[1])
+      step((x) => (Array.isArray(x) && x[n] !== undefined ? [x[n]] : []))
+      continue
+    }
+    const star = /^\[\s*\*\s*\]/.exec(rest) ?? /^\.\*/.exec(rest)
+    if (star) {
+      i += star[0].length
+      step((x) => (Array.isArray(x) ? x : x && typeof x === 'object' ? Object.values(x) : []))
+      continue
+    }
+    break
+  }
+  return cur
+}
+
+/** SQL/JSON functions: JSON_QUERY returns the matched JSON text as an array, JSON_VALUE the first value, JSON_EXISTS 0/1. */
+const sqlJson = (name: string, kind: 'query' | 'value' | 'exists'): ScalarDef =>
+  def(
+    name,
+    's',
+    (a, env) => {
+      if (!a.length) throw new CHError(35, `Unsupported method for function ${name}`)
+      // The PASSING arguments arrived in 24.
+      if (a.length > 2 && Number.parseInt(env?.version ?? '', 10) < 24) throw new CHError(36, `PASSING arguments are not supported in function ${name}`)
+      return kind === 'exists' ? T('UInt8') : S
+    },
+    (v) => {
+      let root: unknown
+      try {
+        root = JSON.parse(String(v[0]))
+      } catch {
+        return kind === 'exists' ? 0 : ''
+      }
+      const matches = jsonPathMatches(root, String(v[1]))
+      if (kind === 'exists') return matches.length ? 1 : 0
+      if (kind === 'value') {
+        const x = matches[0]
+        return x === undefined ? '' : typeof x === 'string' ? x : JSON.stringify(x)
+      }
+      return matches.length ? `[${matches.map((x) => JSON.stringify(x)).join(',')}]` : ''
+    },
+    0,
+    99
+  )
+
 /** JSONExtract(json, path..., 'Type'). */
+/** A JSON path argument must be a string or an integer; a Nullable inside LowCardinality is not.
+ *  Path arguments are a[from..to) (the last argument of JSONExtract is a type name). */
+export const checkPaths = (name: string, a: Arg[], from: number, to: number) => {
+  for (let i = from; i < to; i++) {
+    const t = (a[i] as Arg).type
+    if (isLowCardinality(t) && hasNullable(t))
+      throw new CHError(
+        43,
+        `The argument ${i + 1} of function ${name} should be a string specifying key or an integer specifying index, illegal type: ${typeToString(inner(t))}`
+      )
+  }
+}
+
+/** Whether a type contains a given base anywhere (a named tuple element counts). */
+const containsBase = (t: CHType, base: string): boolean =>
+  t.base === base || (t.args ?? []).some((x) => containsBase(x && typeof x === 'object' && 'type' in x ? (x as { type: CHType }).type : (x as CHType), base))
+
 const jsonExtract = (name: string, ci: boolean): ScalarDef => {
-  const typeOf = (a: Arg[]) => {
+  const typeOf = (a: Arg[], env?: Env) => {
     const last = a[a.length - 1] as Arg
     if (!last.konst || !isStringType(last.type)) throw illegal(name, a.length - 1, last.type)
-    return T(String(last.value))
+    checkPaths(name, a, 1, a.length - 1)
+    const t = T(String(last.value))
+    // Variant arrived in 24.1: before that the type name is unknown.
+    if (env && Number.parseInt(env.version, 10) < 24 && containsBase(t, 'Variant')) throw new CHError(50, 'Unknown data type family: Variant')
+    return t
   }
-  return def(name, 's', typeOf, (v, a) => jsonTo(jsonAt(v[0] as string, v.slice(1, -1), ci), typeOf(a)) ?? zero(typeOf(a)), 2, 99)
+  return {
+    ...def(
+      name,
+      's',
+      typeOf,
+      (v, a, _r, env) => {
+        const t = typeOf(a, env)
+        // A string target keeps the exact text of a 64-bit integer, which a JS double would round.
+        const x = isStringType(t) ? jsonAtExact(v[0] as string, v.slice(1, -1), ci) : jsonAt(v[0] as string, v.slice(1, -1), ci)
+        return jsonTo(x, t) ?? zero(t)
+      },
+      2,
+      99
+    ),
+    strictNullable: true,
+    seesNullable: true,
+  }
 }
 
 /** The JSONExtract* family: [name suffix, result type, conversion of the extracted value]. */
 const JSON_KINDS: [string, CHType, (x: unknown) => unknown][] = [
-  ['String', S, (x) => (typeof x === 'string' ? x : typeof x === 'number' || typeof x === 'boolean' ? String(x) : '')],
+  ['String', S, (x) => (typeof x === 'string' ? x : x === undefined || x === null ? '' : JSON.stringify(x))],
   ['Int', T('Int64'), (x) => Math.trunc(jsonNum(x) ?? 0)],
   ['UInt', T('UInt64'), (x) => Math.max(0, Math.trunc(jsonNum(x) ?? 0))],
   ['Float', F64, (x) => jsonNum(x) ?? 0],
-  ['Bool', T('UInt8'), (x) => (x === true ? 1 : 0)],
+  ['Bool', T('UInt8'), (x) => (typeof x === 'boolean' ? Number(x) : typeof x === 'number' && Number.isInteger(x) && x !== 0 ? 1 : 0)],
   ['Raw', S, (x) => (x === undefined ? '' : JSON.stringify(x))],
   ['ArrayRaw', AS, (x) => (Array.isArray(x) ? x.map((e) => JSON.stringify(e)) : [])],
   ['Keys', AS, (x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.keys(x) : [])],
@@ -625,17 +916,56 @@ const JSON_KINDS: [string, CHType, (x: unknown) => unknown][] = [
 ]
 /** The kinds whose plain spelling is defined next to the other JSON functions in functions.ts. */
 const JSON_PLAIN = new Set(['String', 'Int', 'UInt', 'Float', 'Bool', 'Raw'])
-const jsonFamily = () =>
-  Object.fromEntries(
+const jsonFamily = () => ({
+  ...Object.fromEntries(
     JSON_KINDS.flatMap(([kind, ret, conv]) =>
       [false, true]
         .filter((ci) => ci || !JSON_PLAIN.has(kind))
         .map((ci) => {
           const name = `JSONExtract${kind}${ci ? 'CaseInsensitive' : ''}`
-          return [name, def(name, 's', ret, (v) => conv(jsonAt(v[0] as string, v.slice(1), ci)), 1, 99)]
+          const d = def(
+            name,
+            's',
+            (a: Arg[]) => {
+              checkPaths(name, a, 1, a.length)
+              return ret
+            },
+            (v) => conv(jsonAt(v[0] as string, v.slice(1), ci)),
+            1,
+            99
+          )
+          return [name, { ...d, strictNullable: true, seesNullable: true }]
         })
     )
-  )
+  ),
+  JSONExtractKeysAndValues: {
+    args: [1, 99] as [number, number],
+    strictNullable: true,
+    seesNullable: true,
+    ret: (a: Arg[], env?: Env) => {
+      const last = a[a.length - 1] as Arg
+      if (!last.konst || !isStringType(last.type))
+        throw new CHError(44, "The last argument of function JSONExtractKeysAndValues should be a constant string specifying the values' data type")
+      checkPaths('JSONExtractKeysAndValues', a, 1, a.length - 1)
+      let t: CHType
+      try {
+        t = T(String(last.value))
+      } catch {
+        throw new CHError(50, `Unknown data type family: ${String(last.value)}`)
+      }
+      if (env && Number.parseInt(env.version, 10) < 24 && containsBase(t, 'Variant')) throw new CHError(50, 'Unknown data type family: Variant')
+      return T(`Array(Tuple(String, ${typeToString(t)}))`)
+    },
+    run: (v: unknown[], a: Arg[]) => {
+      const obj = jsonAt(v[0] as string, v.slice(1, -1))
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return []
+      const t = T(String((a[a.length - 1] as Arg).value))
+      return Object.entries(obj)
+        .map(([k, x]) => [k, kvTo(x, t)])
+        .filter(([, x]) => x !== undefined)
+    },
+  },
+})
 
 const GEOHASH = '0123456789bcdefghjkmnpqrstuvwxyz'
 /** Longitude and latitude bit counts of a geohash with p characters (longitude takes the first bit). */
@@ -1483,6 +1813,24 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
     1,
     99
   ),
+  JSONMergePatch: mergePatch('JSONMergePatch'),
+  jsonMergePatch: mergePatch('jsonMergePatch'),
+  JSON_QUERY: sqlJson('JSON_QUERY', 'query'),
+  JSON_VALUE: sqlJson('JSON_VALUE', 'value'),
+  JSON_EXISTS: sqlJson('JSON_EXISTS', 'exists'),
+  variantType: {
+    args: [1, 1],
+    ret: (a) => {
+      const t = (a[0] as Arg).type
+      if (bare(t).base !== 'Variant') throw illegal('variantType', 0, t)
+      const alts = variantAlternatives(t)
+      return T(`Enum8('None' = -1${alts.map((x, i) => `, '${typeToString(x).replace(/'/g, "\\'")}' = ${i}`).join('')})`)
+    },
+    run: (v, a) => {
+      const alt = variantMatch(v[0], (a[0] as Arg).type)
+      return alt ? typeToString(alt) : 'None'
+    },
+  },
   isValidJSON: def('isValidJSON', 's', U8, (v) => (jsonAt(v[0] as string, []) === undefined ? 0 : 1)),
   simpleJSONExtractString: simpleJsonDef('String', S, (r) => (r?.startsWith('"') ? (JSON.parse(r) as string) : '')),
   simpleJSONHas: def('simpleJSONHas', 'ss', U8, (v) => (simpleJson(v[0] as string, v[1] as string) === undefined ? 0 : 1)),

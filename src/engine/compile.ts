@@ -399,10 +399,68 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
       }
     }
   }
+  if (t.base === 'JSON' && typeof v === 'string') {
+    const major = Number.parseInt(env.version, 10)
+    // Typed paths and SKIP hints are only understood from 25 on.
+    if (t.args.length) {
+      if (major < 24) throw new CHError(378, `JSON type hints are not supported in this version`)
+      if (major < 25) throw new CHError(44, `Illegal column ${typeToString(t)} of argument of function CAST`)
+      for (const a of t.args)
+        if ('lit' in a) {
+          if (/LowCardinality\(\s*Int128\s*\)/i.test(a.lit)) throw new CHError(455, 'JSON type hint cannot be LowCardinality(Int128)')
+          if (/FixedString\(\s*100000\s*\)/i.test(a.lit)) throw new CHError(44, 'Illegal JSON type hint')
+        }
+    }
+    const dup = duplicateJsonKeys(v)
+    if (dup.length) {
+      if (major < 25) throw new CHError(44, 'Duplicate path found during parsing JSON object')
+      // A scalar and an object at the same path are separate subcolumns from 26 on.
+      if (major < 26 || dup.some(([a, b]) => a === b)) throw new CHError(117, 'Duplicate path found during parsing JSON object')
+    }
+  }
   return v
 }
 
-/** One value of an aggregate state, read little-endian from its bytes; missing bytes are zero. */
+/** The kinds (object or not) of each repeated key in a JSON text, per object level. */
+function duplicateJsonKeys(text: string): [boolean, boolean][] {
+  const stack: (Map<string, boolean> | null)[] = []
+  const dups: [boolean, boolean][] = []
+  let i = 0
+  while (i < text.length) {
+    const c = text[i]
+    if (c === '"') {
+      const start = i
+      i++
+      while (i < text.length && text[i] !== '"') i += text[i] === '\\' ? 2 : 1
+      i++
+      let j = i
+      while (j < text.length && /\s/.test(text[j] as string)) j++
+      if (text[j] === ':') {
+        let key: string
+        try {
+          key = JSON.parse(text.slice(start, i)) as string
+        } catch {
+          key = text.slice(start + 1, i - 1)
+        }
+        j++
+        while (j < text.length && /\s/.test(text[j] as string)) j++
+        const isObj = text[j] === '{'
+        const top = stack[stack.length - 1]
+        if (top) {
+          const prev = top.get(key)
+          if (prev === undefined) top.set(key, isObj)
+          else dups.push([prev, isObj])
+        }
+      }
+      continue
+    }
+    if (c === '{') stack.push(new Map())
+    else if (c === '[') stack.push(null)
+    else if (c === '}' || c === ']') stack.pop()
+    i++
+  }
+  return dups
+}
 function readStateValue(bytes: string, t: CHType): unknown {
   const b = bare(t)
   const raw = Array.from(bytes, (c) => c.charCodeAt(0) & 0xff)
@@ -740,7 +798,12 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
   let ret = guarded(name, args.length, () => def.ret(plain, sc.s.env))
   const tz = typeTimezone(ret)
   if (tz && !validZone(tz)) throw new CHError(36, `Invalid time zone: ${tz}`)
-  if (!skip && nullableArg && !def.nonNullable) ret = makeNullable(ret)
+  if (!skip && nullableArg && !def.nonNullable) {
+    // Some functions reject a result that cannot live inside Nullable instead of silently keeping it.
+    if (def.strictNullable && (isLowCardinality(ret) || (!hasNullable(ret) && !canBeNullable(ret) && !(ret.base === 'Tuple' && sc.s.version.major >= 26))))
+      throw new CHError(43, `Nested type ${typeToString(ret)} cannot be inside Nullable type`)
+    ret = makeNullable(ret)
+  }
   // ClickHouse's default LowCardinality implementation: LowCardinality (or constant) arguments give a LowCardinality result.
   if (def.lc !== false && lcAll && !isLowCardinality(ret) && canBeInsideLowCardinality(ret)) ret = { base: 'LowCardinality', args: [ret] }
   const env = sc.s.env
