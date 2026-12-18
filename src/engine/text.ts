@@ -56,7 +56,7 @@ export function valueText(v: unknown, t: CHType, tz: string, nested = false): st
     case 'DateTime':
       return quoteIf(formatDateTime(Number(v), typeTimezone(b) ?? tz), nested)
     case 'DateTime64':
-      return quoteIf(formatDateTime64(Number(v), dt64Precision(b), typeTimezone(b) ?? tz), nested)
+      return quoteIf(formatDateTime64(v, dt64Precision(b), typeTimezone(b) ?? tz), nested)
     case 'Time':
       return quoteIf(formatTime(Number(v)), nested)
     case 'Time64':

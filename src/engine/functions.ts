@@ -63,11 +63,17 @@ import {
   compareValues,
   constantStringToNumber,
   DAY,
+  DateTime64Value,
+  dt64Convert,
+  dt64Ticks,
+  floorDivBig,
   parseDate,
   parseDateTime,
   parseDateTime64Text,
   roundDecimal,
   scaleRound,
+  textTicks,
+  timeTicks,
   toEpochSeconds,
   toNumber,
   truthy,
@@ -436,12 +442,34 @@ function startOfIntervalDay(d: number, kind: string, count: number): number {
   return Date.UTC(ay, aligned - Math.floor(aligned / 12) * 12, 1) / 1000 / DAY
 }
 
-function addInterval(v: number, vt: CHType, n: number, it: CHType, sign: number, rt: CHType, tz: string): number {
+function addInterval(v: unknown, vt: CHType, n: unknown, it: CHType, sign: number, rt: CHType, tz: string): unknown {
   const unit = bare(it).base
   const isDays = isDate(vt)
+  // DateTime64 works in exact ticks: an interval of nanoseconds is not a double.
+  if (bare(rt).base === 'DateTime64') {
+    const p = dt64Precision(rt)
+    const scale = 10n ** BigInt(p)
+    const ticks = dt64Ticks(v, p)
+    const count = BigInt(typeof n === 'bigint' ? n : Math.trunc(toNumber(n))) * BigInt(sign)
+    if (unit === 'IntervalMonth' || unit === 'IntervalQuarter' || unit === 'IntervalYear') {
+      const months = Number(count) * (unit === 'IntervalYear' ? 12 : unit === 'IntervalQuarter' ? 3 : 1)
+      const s = Number(floorDivBig(ticks, scale))
+      const frac = ticks - BigInt(s) * scale
+      const c = civil(s, tz)
+      const d = new Date(Date.UTC(c.y, c.m - 1 + months, 1))
+      const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate()
+      const local = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), Math.min(c.d, lastDay), c.h, c.mi, c.s) / 1000
+      return new DateTime64Value(BigInt(local - tzOffset(local, tz)) * scale + frac, p)
+    }
+    const secs = intervalSeconds(it)
+    const add = secs < 1 ? count * BigInt(Math.round(secs * 10 ** p)) : count * BigInt(secs) * scale
+    return new DateTime64Value(ticks + add, p)
+  }
+  const num = Number(v)
+  const count = Number(n)
   if (unit === 'IntervalMonth' || unit === 'IntervalQuarter' || unit === 'IntervalYear') {
-    const months = n * sign * (unit === 'IntervalYear' ? 12 : unit === 'IntervalQuarter' ? 3 : 1)
-    const secs = isDays ? v * DAY : v
+    const months = count * sign * (unit === 'IntervalYear' ? 12 : unit === 'IntervalQuarter' ? 3 : 1)
+    const secs = isDays ? num * DAY : num
     const c = civil(secs, isDays ? 'UTC' : tz)
     const d = new Date(Date.UTC(c.y, c.m - 1 + months, 1))
     const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate()
@@ -449,9 +477,9 @@ function addInterval(v: number, vt: CHType, n: number, it: CHType, sign: number,
     const out = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), Math.min(c.d, lastDay), c.h, c.mi, c.s) / 1000 + (secs - Math.floor(secs))
     return isDays && isDate(rt) ? Math.floor(out / DAY) : out - (isDays ? 0 : tzOffset(out, tz))
   }
-  if (isDays && isDate(rt)) return v + (n * sign * intervalSeconds(it)) / DAY
-  const base = isDays ? v * DAY : v
-  return base + n * sign * intervalSeconds(it)
+  if (isDays && isDate(rt)) return num + (count * sign * intervalSeconds(it)) / DAY
+  const base = isDays ? num * DAY : num
+  return base + count * sign * intervalSeconds(it)
 }
 
 function arithOne(op: string, x: unknown, xt: CHType, y: unknown, yt: CHType, ret: CHType, env: Env, a: Arg[]): unknown {
@@ -466,15 +494,17 @@ function arithOne(op: string, x: unknown, xt: CHType, y: unknown, yt: CHType, re
     yt = T('UInt32')
   }
   if (op === 'plus' || op === 'minus') {
-    if (isTimeLike(xt) && yt.base.startsWith('Interval')) return addInterval(Number(x), xt, toNumber(y), yt, op === 'plus' ? 1 : -1, ret, env.tz)
-    if (isTimeLike(yt) && xt.base.startsWith('Interval')) return addInterval(Number(y), yt, toNumber(x), xt, 1, ret, env.tz)
+    if (isTimeLike(xt) && yt.base.startsWith('Interval')) return addInterval(x, xt, y, yt, op === 'plus' ? 1 : -1, ret, env.tz)
+    if (isTimeLike(yt) && xt.base.startsWith('Interval')) return addInterval(y, yt, x, xt, 1, ret, env.tz)
     // A string operand reads as DateTime64(3) from 24.1 on.
     if (Number.parseInt(env.version, 10) >= 24) {
       const strT = T('DateTime64(3)')
-      if (isStringType(xt) && yt.base.startsWith('Interval'))
-        return addInterval(parseDateTime(String(x), env.tz) ?? 0, strT, toNumber(y), yt, op === 'plus' ? 1 : -1, ret, env.tz)
-      if (op === 'plus' && isStringType(yt) && xt.base.startsWith('Interval'))
-        return addInterval(parseDateTime(String(y), env.tz) ?? 0, strT, toNumber(x), xt, 1, ret, env.tz)
+      const textVal = (text: unknown) => {
+        const p = dt64Precision(ret)
+        return new DateTime64Value(textTicks(String(text), env.tz, Number.parseInt(env.version, 10), env.now, p), p)
+      }
+      if (isStringType(xt) && yt.base.startsWith('Interval')) return addInterval(textVal(x), strT, y, yt, op === 'plus' ? 1 : -1, ret, env.tz)
+      if (op === 'plus' && isStringType(yt) && xt.base.startsWith('Interval')) return addInterval(textVal(y), strT, x, xt, 1, ret, env.tz)
     }
     if (isTimeLike(xt) && isInt(yt)) return Number(x) + (op === 'plus' ? 1 : -1) * toNumber(y)
     if (op === 'minus' && isTimeLike(xt) && isTimeLike(yt)) {
@@ -640,7 +670,7 @@ function intervalTupleDef(name: string, sign: number): ScalarDef {
           return arithOne(sign > 0 ? 'plus' : 'minus', x, et, v[1], yt, (out[i] as { type: CHType }).type, env, a)
         })
       }
-      return addInterval(Number(toNumber(v[0])), xt, toNumber(v[1]), yt, sign, r, env.tz)
+      return addInterval(v[0], xt, v[1], yt, sign, r, env.tz)
     },
   }
 }
@@ -668,7 +698,7 @@ function tupleOfIntervalsDef(name: string, sign: number): ScalarDef {
       tupleElements(bare((a[1] as Arg).type)).forEach((e, i) => {
         const et = bare(e.type)
         const nt = arithmeticType(sign > 0 ? 'plus' : 'minus', curT, et)
-        cur = addInterval(Number(cur), curT, toNumber(ys[i]), et, sign, nt, env.tz)
+        cur = addInterval(cur, curT, ys[i], et, sign, nt, env.tz)
         curT = nt
       })
       return cur
@@ -723,7 +753,7 @@ function arith(op: string): ScalarDef {
           for (let i = 0; i < ex.length; i++) {
             const et = bare((ex[i] as { type: CHType }).type)
             const nt = arithmeticType(op, curT, et)
-            cur = addInterval(Number(cur), curT, toNumber(xs![i]), et, op === 'plus' ? 1 : -1, nt, env.tz)
+            cur = addInterval(cur, curT, xs![i], et, op === 'plus' ? 1 : -1, nt, env.tz)
             curT = nt
           }
           return cur
@@ -734,7 +764,7 @@ function arith(op: string): ScalarDef {
           for (let i = 0; i < ey.length; i++) {
             const et = bare((ey[i] as { type: CHType }).type)
             const nt = arithmeticType(op, curT, et)
-            cur = addInterval(Number(cur), curT, toNumber(ys![i]), et, op === 'plus' ? 1 : -1, nt, env.tz)
+            cur = addInterval(cur, curT, ys![i], et, op === 'plus' ? 1 : -1, nt, env.tz)
             curT = nt
           }
           return cur
@@ -2335,14 +2365,25 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v, a, _r, env) => {
       const precision = Number(v[1] ?? 3)
       if (precision > 9) throw new CHError(69, `DateTime64 precision is too big: ${precision}`)
-      if (typeof v[0] !== 'string') return toEpochSeconds(v[0], (a[0] as Arg).type, v[2] ? str(v[2]) : (typeTimezone((a[0] as Arg).type) ?? env.tz))
       const major = Number.parseInt(env.version, 10)
+      if (typeof v[0] !== 'string') {
+        const t = (a[0] as Arg).type
+        const tz = v[2] ? str(v[2]) : (typeTimezone(t) ?? env.tz)
+        let ticks = timeTicks(v[0], t, precision, tz, major, env.now)
+        if (major >= 26) {
+          // 26.x spans the whole Int64 range: a value past it saturates.
+          const max = 9223372036854775807n
+          const min = -9223372036854775808n
+          ticks = ticks > max ? max : ticks < min ? min : ticks
+        } else if (ticks > 9223372036854775807n) throw new CHError(407, 'Value is out of range for DateTime64')
+        return new DateTime64Value(ticks, precision)
+      }
       const zeroish = v[0].trim() === '' || /^\s*0{4}-0{1,2}-0{1,2}(?:[ T]|$)/.test(v[0])
       // 26.x stopped accepting the zero date and the empty string here.
       if (zeroish && major >= 26) throw new CHError(41, `Cannot parse datetime '${v[0]}'`)
-      if (v[0].trim() === '' && major < 26) return 0
-      const r = parseDateTime64Text(v[0], v[2] ? str(v[2]) : env.tz, major, env.now)
-      if ('secs' in r) return r.secs
+      if (v[0].trim() === '' && major < 26) return new DateTime64Value(0n, precision)
+      const r = parseDateTime64Text(v[0], v[2] ? str(v[2]) : env.tz, major, env.now, precision)
+      if ('ticks' in r) return new DateTime64Value(r.ticks, precision)
       if (r.code === 6) throw new CHError(6, `Cannot parse string '${v[0]}' as DateTime64`)
       throw new CHError(41, `Cannot parse datetime '${v[0]}'`)
     },
@@ -2442,8 +2483,10 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       const step = intervalSeconds((a[1] as Arg).type) * count
       // Sub-second intervals truncate a DateTime64 to the interval's precision.
       if (bare(t).base === 'DateTime64' && step < 1) {
-        const k = 10 ** (kind === 'Nanosecond' ? 9 : kind === 'Microsecond' ? 6 : 3)
-        return (Math.floor((secs * k) / count) * count) / k
+        const k = kind === 'Nanosecond' ? 9 : kind === 'Microsecond' ? 6 : 3
+        const atK = dt64Convert(v[0], k, Number.parseInt(env.version, 10))
+        const by = BigInt(Math.trunc(count))
+        return new DateTime64Value(by > 1n ? floorDivBig(atK, by) * by : atK, k)
       }
       // Hours align within the local day, not from the epoch: 03:58 with an 11-hour
       // interval is 00:00. The aligned wall time goes back through the timezone,
@@ -2536,10 +2579,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       // Sub-second units arrived in 24.x. Each value is divided in integer ticks (truncating),
       // then the two quotients are subtracted: that counts the boundaries the server counts.
       if (env && Number.parseInt(env.version, 10) < 24) throw new CHError(36, `Function dateDiff does not support '${raw}' unit`)
-      const ns = (val: unknown, t: CHType) => {
-        const p = bare(t).base === 'DateTime64' ? dt64Precision(t) : 0
-        return BigInt(Math.round(toEpochSeconds(val, t, tz) * 10 ** p)) * 10n ** BigInt(9 - p)
-      }
+      const ns = (val: unknown, t: CHType) => timeTicks(val, t, 9, tz, Number.parseInt(env.version, 10), env.now)
       const unitNs = BigInt(Math.round(size * 1e9))
       return Number(ns(v[2], yt) / unitNs - ns(v[1], xt) / unitNs)
     },
@@ -3699,7 +3739,7 @@ function intervalBin(): ScalarDef {
       const x = toEpochSeconds(v[0], t, tz)
       const o = toEpochSeconds(v[2], ot, tz)
       // The origin keeps its own units (days for a Date); comparisons are in seconds.
-      const at = (units: number) => addInterval(toNumber(v[2]), ot, units, it, 1, ret, tz)
+      const at = (units: number) => addInterval(toNumber(v[2]), ot, units, it, 1, ret, tz) as number
       const secs = (z: number) => (isDate(ret) ? z * DAY : z)
       if (CAL_UNITS.has(kind)) {
         const cx = civil(x, tz)

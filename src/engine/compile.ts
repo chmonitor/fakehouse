@@ -17,6 +17,7 @@ import {
   canBeNullable,
   decimalScale,
   defaultValue,
+  dt64Precision,
   enumValues,
   fitsLiteralInt,
   fixedSizeType,
@@ -64,10 +65,12 @@ import {
   compareValues as cmpForSort,
   constantStringToNumber,
   DAY,
+  DateTime64Value,
   parseDate,
   parseDateTime,
   parseDateTime64Text,
   rowKey,
+  scaleRound,
   toNumber,
   truthy,
   valueKey,
@@ -260,22 +263,29 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
   }
   if (isDateTime(t) || isDateTime64(t)) {
     if (typeof v === 'string') {
-      if (bare(to).base === 'DateTime64' && /^\d+$/.test(v.trim()) && Number.parseInt(env.version, 10) >= 24) {
-        const r = parseDateTime64Text(v, typeTimezone(to) ?? env.tz, Number.parseInt(env.version, 10), env.now)
-        if ('secs' in r) return r.secs
+      const text = v.trim()
+      const major = Number.parseInt(env.version, 10)
+      // Date-like text and (from 24) a bare timestamp keep their sub-second digits exactly.
+      if (bare(to).base === 'DateTime64' && (/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}/.test(text) || (/^\d+$/.test(text) && major >= 24))) {
+        const p = dt64Precision(to)
+        const r = parseDateTime64Text(v, typeTimezone(to) ?? env.tz, major, env.now, p)
+        if ('ticks' in r) return new DateTime64Value(r.ticks, p)
         if (hasNullable(to)) return null
-        throw new CHError(r.code, `Cannot parse string '${v}' as DateTime64`)
+        if (r.code === 41) throw new CHError(41, `Cannot parse string '${v}' as DateTime64`)
+        return cannot(v)
       }
       // A bare integer is not a DateTime text: 26 reads a four-digit one as a year, earlier versions reject it.
-      if (bare(to).base !== 'DateTime64' && /^\d+$/.test(v.trim())) {
-        if (Number.parseInt(env.version, 10) >= 26 && v.trim().length === 4)
-          return parseDateTime(`${v.trim()}-01-01 00:00:00`, typeTimezone(t) ?? env.tz) ?? cannot(v)
+      if (bare(to).base !== 'DateTime64' && /^\d+$/.test(text)) {
+        if (major >= 26 && text.length === 4) return parseDateTime(`${text}-01-01 00:00:00`, typeTimezone(t) ?? env.tz) ?? cannot(v)
         return cannot(v)
       }
       return parseDateTime(v, typeTimezone(t) ?? env.tz) ?? cannot(v)
     }
     if (isDate(f)) return toNumber(v) * DAY
-    return isDateTime(t) ? Math.floor(toNumber(v)) : toNumber(v)
+    if (isDateTime(t)) return Math.floor(toNumber(v))
+    // A DateTime64 target keeps the exact ticks of the source number.
+    const p = dt64Precision(to)
+    return new DateTime64Value(scaleRound(toNumber(v), p), p)
   }
   if (isDecimal(t)) {
     // An interval has no decimal conversion at all.

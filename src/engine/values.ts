@@ -2,7 +2,8 @@
  * Runtime value helpers. Representation:
  *   integers/floats/decimals → number (bigint only for literals beyond 2^53)
  *   Date/Date32 → days since epoch, DateTime → epoch seconds,
- *   DateTime64 → epoch seconds as a float
+ *   DateTime64 → DateTime64Value: Int64 ticks at the type's precision (a
+ *     double cannot hold nanoseconds at today's epoch)
  *   Bool → boolean, Array/Tuple → JS array, Map → Map, NULL → null
  *   String/FixedString/UUID/IPv4/IPv6/Enum → string
  */
@@ -11,6 +12,77 @@ import { CHError } from '../errors'
 import { bare, type CHType, decimalScale, dt64Precision, INT_BITS, isUnsigned, typeTimezone, typeToString } from '../types'
 
 const DAY = 86400
+
+/**
+ * An exact DateTime64 value: a signed Int64 tick count at a decimal precision.
+ * The sub-second digits live in the integer ticks, so every digit a
+ * DateTime64(p) can hold survives arithmetic and formatting.
+ */
+export class DateTime64Value {
+  constructor(
+    readonly ticks: bigint,
+    readonly precision: number
+  ) {}
+  /** Approximate epoch seconds, so generic numeric code keeps working. */
+  valueOf(): number {
+    return Number(this.ticks) / 10 ** this.precision
+  }
+  toString(): string {
+    return String(this.valueOf())
+  }
+}
+
+const pow10 = (p: number) => 10n ** BigInt(p)
+/** Integer division rounding toward negative infinity. */
+export const floorDivBig = (a: bigint, b: bigint): bigint => {
+  const q = a / b
+  return a % b !== 0n && a < 0n !== b < 0n ? q - 1n : q
+}
+
+/** Ticks at precision p of text read as a date/time, exact in its fraction digits. */
+export function textTicks(text: string, tz: string, major: number, now: number, p: number): bigint {
+  const r = parseDateTime64Text(text, tz, major, now, p)
+  return 'ticks' in r ? r.ticks : scaleRound(parseDateTime(text, tz) ?? 0, p)
+}
+
+/** Exact ticks at precision p of a time-like or string value. */
+export function timeTicks(val: unknown, t: CHType, p: number, tz: string, major: number, now: number): bigint {
+  const b = bare(t).base
+  if (b === 'DateTime64') return dt64Ticks(val, p)
+  if (b === 'String' || b === 'FixedString') return textTicks(String(val), tz, major, now, p)
+  // Date and DateTime are whole seconds; a number keeps its fraction as exactly as the double holds it.
+  return scaleRound(toEpochSeconds(val, t, tz), p)
+}
+
+export const isDateTime64Value = (v: unknown): v is DateTime64Value => v instanceof DateTime64Value
+
+/** Ticks of a DateTime64 value (or plain epoch seconds) at precision p; extra digits round down, like the Int64 ticks. */
+export function dt64Ticks(v: unknown, p: number): bigint {
+  if (v instanceof DateTime64Value) {
+    if (v.precision === p) return v.ticks
+    return v.precision < p ? v.ticks * pow10(p - v.precision) : floorDivBig(v.ticks, pow10(v.precision - p))
+  }
+  return scaleRound(Number(v), p)
+}
+
+/**
+ * Ticks at precision p with the server's narrowing rule: 24.x and 25.x round a
+ * positive value, every other version truncates it; negatives always round down.
+ */
+export function dt64Convert(v: unknown, p: number, major: number): bigint {
+  const from = v instanceof DateTime64Value ? v.precision : p
+  const ticks = dt64Ticks(v, from)
+  if (from <= p) return ticks * pow10(p - from)
+  const diff = pow10(from - p)
+  if (ticks >= 0n) return major >= 24 && major < 26 ? (ticks + diff / 2n) / diff : ticks / diff
+  return floorDivBig(ticks, diff)
+}
+
+/** The exact instant in nanoseconds, whatever precision the value carries. */
+export function dt64Ns(v: unknown): bigint {
+  if (v instanceof DateTime64Value) return v.precision <= 9 ? v.ticks * pow10(9 - v.precision) : floorDivBig(v.ticks, pow10(v.precision - 9))
+  return scaleRound(Number(v), 9)
+}
 
 const fmtCache = new Map<string, Intl.DateTimeFormat>()
 function formatter(tz: string): Intl.DateTimeFormat {
@@ -73,19 +145,37 @@ export function formatDateTime(secs: number, tz = 'UTC'): string {
 /** DateTime64 shows the 1900..2299 range the server's date tables cover, until 26.x widened it. */
 const DT64_MIN = -2208988800
 const DT64_END = 10413792000
+/** 26.x keeps the wide range but still prints inside years 0..9999. */
+const YEAR0 = (() => {
+  const d = new Date(0)
+  d.setUTCFullYear(0, 0, 1)
+  d.setUTCHours(0, 0, 0, 0)
+  return d.getTime() / 1000
+})()
+const YEAR9999_END = (() => {
+  const d = new Date(0)
+  d.setUTCFullYear(9999, 11, 31)
+  d.setUTCHours(23, 59, 59, 0)
+  return d.getTime() / 1000
+})()
 let dt64Clamped = true
 export const setDateTime64Clamped = (on: boolean): void => {
   dt64Clamped = on
 }
 
-export function formatDateTime64(secs: number, precision: number, tz = 'UTC'): string {
-  const scale = 10 ** precision
-  let ticks = Math.round(secs * scale)
-  if (dt64Clamped) ticks = Math.min(Math.max(ticks, DT64_MIN * scale), DT64_END * scale - 1)
-  const whole = Math.floor(ticks / scale)
+export function formatDateTime64(v: unknown, precision: number, tz = 'UTC'): string {
+  const exact = v instanceof DateTime64Value
+  const p = exact ? v.precision : precision
+  const scale = pow10(p)
+  const ticks = exact ? v.ticks : scaleRound(Number(v), p)
+  const whole = floorDivBig(ticks, scale)
   const frac = ticks - whole * scale
-  const base = formatDateTime(whole, tz)
-  return precision > 0 ? `${base}.${String(frac).padStart(precision, '0')}` : base
+  // The clamp moves the date, not the time of day (a fraction survives at either end).
+  const lo = dt64Clamped ? DT64_MIN : YEAR0
+  const hi = dt64Clamped ? DT64_END - 1 : YEAR9999_END
+  const clamped = whole < BigInt(lo) ? BigInt(lo) : whole > BigInt(hi) ? BigInt(hi) : whole
+  const base = formatDateTime(Number(clamped), tz)
+  return p > 0 ? `${base}.${frac.toString().padStart(p, '0')}` : base
 }
 
 /** Time of day text: [-]HHH:MM:SS[.fff], hours keeping at least two digits. */
@@ -130,11 +220,14 @@ export function parseDate(text: string): number | null {
 }
 
 /**
- * Text → epoch seconds for DateTime64. Besides plain digit fractions the server
+ * Text → DateTime64 ticks at `precision`. Besides plain digit fractions the server
  * accepts a signed fraction: 26.x reads it as a timezone offset (`.+111` is
  * +01:11), older versions reject it. The caller turns the code into an error.
  */
-export function parseDateTime64Text(text: string, tz: string, major: number, now: number): { secs: number } | { code: 6 | 41 } {
+export function parseDateTime64Text(text: string, tz: string, major: number, now: number, precision: number): { ticks: bigint } | { code: 6 | 41 } {
+  const scale = pow10(precision)
+  const at = (secs: number) => ({ ticks: scaleRound(secs, precision) })
+  const whole = (secs: number, frac: bigint) => ({ ticks: BigInt(secs) * scale + frac })
   const modern = major >= 26
   const m = /^\s*(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2}):(\d{2})\.(.*)$/s.exec(text)
   if (!m) {
@@ -148,23 +241,23 @@ export function parseDateTime64Text(text: string, tz: string, major: number, now
           if (mo < 1 || mo > 12 || d < 1 || d > 31) return { code: 41 }
           const y = new Date(now * 1000).getUTCFullYear()
           const local = Date.UTC(y, mo - 1, d) / 1000
-          return { secs: local - tzOffset(local, tz) }
+          return whole(local - tzOffset(local, tz), 0n)
         }
         const year = /^(\d{1,4})$/.exec(s)
         if (year) {
           const y = Number(year[1])
           if (y === 0) return { code: 41 }
           const local = Date.UTC(y, 0, 1) / 1000
-          return { secs: local - tzOffset(local, tz) }
+          return whole(local - tzOffset(local, tz), 0n)
         }
         return { code: 41 }
       }
       // 24.x and 25.x still read a signed or fractional number as epoch seconds.
-      if (/[.+-]/.test(s)) return { secs: Number(s) }
+      if (/[.+-]/.test(s)) return at(Number(s))
       return { code: 41 }
     }
     const secs = parseDateTime(text, tz)
-    return secs === null ? { code: 6 } : { secs }
+    return secs === null ? { code: 6 } : at(secs)
   }
   const base = parseDateTime(`${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6]}`, tz)
   if (base === null) return { code: 6 }
@@ -172,7 +265,9 @@ export function parseDateTime64Text(text: string, tz: string, major: number, now
   if (/^\d+$/.test(frac)) {
     // 26.x reads the fraction into a 64-bit integer, so it caps at 19 digits.
     if (modern && frac.length > 19) return { code: 6 }
-    return { secs: base + Number(`0.${frac}`) }
+    // Extra digits past the type's precision are dropped, as the Int64 ticks do.
+    const digits = (frac + '0'.repeat(precision)).slice(0, precision)
+    return whole(base, digits ? BigInt(digits) : 0n)
   }
   if (!modern) return { code: 6 }
   if (frac[0] !== '+' && frac[0] !== '-') return { code: 6 }
@@ -182,7 +277,7 @@ export function parseDateTime64Text(text: string, tz: string, major: number, now
   const mi = digits.length > 2 ? Number(digits.slice(-2)) : 0
   if (mi >= 60) return { code: 41 }
   const off = (h * 60 + mi) * 60
-  return { secs: base - (frac[0] === '+' ? off : -off) }
+  return whole(base - (frac[0] === '+' ? off : -off), 0n)
 }
 
 export const timezoneOf = (t: CHType, fallback: string) => typeTimezone(t) ?? fallback
@@ -197,7 +292,7 @@ export function toEpochSeconds(v: unknown, t: CHType, tz = 'UTC'): number {
   return Number(v)
 }
 
-export function dt64Text(v: number, t: CHType, tz: string): string {
+export function dt64Text(v: unknown, t: CHType, tz: string): string {
   return formatDateTime64(v, dt64Precision(t), typeTimezone(t) ?? tz)
 }
 
@@ -206,6 +301,15 @@ export function compareValues(a: unknown, b: unknown): number {
   if (a === b) return 0
   if (a === null || a === undefined) return 1
   if (b === null || b === undefined) return -1
+  // A DateTime64 compares by its exact instant, not by the approximate seconds a double holds.
+  if (isDateTime64Value(a) || isDateTime64Value(b)) {
+    const other = isDateTime64Value(a) ? b : a
+    if (isDateTime64Value(other) || typeof other === 'number' || typeof other === 'bigint') {
+      const x = dt64Ns(a)
+      const y = dt64Ns(b)
+      return x < y ? -1 : x > y ? 1 : 0
+    }
+  }
   if (typeof a === 'number' && typeof b === 'number') {
     if (Number.isNaN(a)) return Number.isNaN(b) ? 0 : 1
     if (Number.isNaN(b)) return -1
@@ -244,6 +348,7 @@ export function compareValues(a: unknown, b: unknown): number {
 /** A stable key for grouping and DISTINCT. */
 export function valueKey(v: unknown): string {
   if (v === null || v === undefined) return '\u0000N'
+  if (v instanceof DateTime64Value) return `dt64:${dt64Ns(v)}`
   if (typeof v === 'bigint') return `${v}`
   if (typeof v === 'number') return Number.isNaN(v) ? 'nan' : String(v)
   if (Array.isArray(v)) return `[${v.map(valueKey).join('\u0001')}]`

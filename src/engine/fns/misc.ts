@@ -36,7 +36,7 @@ import {
 } from '../../types'
 import type { Arg, Env, ScalarDef } from '../functions'
 import { bytesString } from '../text'
-import { civil, DAY, formatDate, parseDate, parseDateTime, toEpochSeconds, toNumber, tzOffset } from '../values'
+import { civil, DAY, DateTime64Value, formatDate, parseDate, parseDateTime, timeTicks, toEpochSeconds, toNumber, tzOffset } from '../values'
 import { swapGroups } from './convert'
 import { DATES_FUNCTIONS, weekOf } from './dates'
 import { H3_CORE } from './h3'
@@ -515,8 +515,11 @@ const addFraction = (name: string, unit: number, min: number) =>
     },
     (v, a, r, env) => {
       const t = (a[0] as Arg).type
-      const k = 10 ** dt64Precision(r)
-      return Math.round((toEpochSeconds(v[0], t, (v[2] as string) ?? typeTimezone(t) ?? env.tz) + toNumber(v[1]) * unit) * k) / k
+      const p = dt64Precision(r)
+      const tz = (v[2] as string) ?? typeTimezone(t) ?? env.tz
+      const ticks = timeTicks(v[0], t, p, tz, Number.parseInt(env.version, 10), env.now)
+      const n = typeof v[1] === 'bigint' ? v[1] : Math.trunc(toNumber(v[1]))
+      return new DateTime64Value(ticks + BigInt(n) * BigInt(Math.round(unit * 10 ** p)), p)
     },
     2,
     3

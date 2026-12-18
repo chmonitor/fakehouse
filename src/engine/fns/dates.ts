@@ -19,7 +19,21 @@ import {
   typeToString,
 } from '../../types'
 import type { Arg, Env, ScalarDef } from '../functions'
-import { civil, DAY, parseDateTime, parseTime, toEpochSeconds, toNumber, tzOffset } from '../values'
+import {
+  civil,
+  DAY,
+  DateTime64Value,
+  dt64Convert,
+  dt64Ticks,
+  floorDivBig,
+  parseDateTime,
+  parseTime,
+  textTicks,
+  timeTicks,
+  toEpochSeconds,
+  toNumber,
+  tzOffset,
+} from '../values'
 import { MONTHS, narrow } from './util'
 
 const WDAYS = 'Monday Tuesday Wednesday Thursday Friday Saturday Sunday'.split(' ')
@@ -53,6 +67,9 @@ const zone = (a: Arg[], i: number, env: Env) => (isDate((a[0] as Arg).type) ? 'U
 const major = (env: Env) => Number.parseInt(env.version, 10)
 const dtType = (tz?: string) => T(tz ? `DateTime('${tz}')` : 'DateTime')
 const wide = (t: CHType) => /^(Date32|DateTime64)$/.test(bare(t).base)
+
+/** Exact DateTime64 ticks at precision p of a time-like or string value. */
+const exactTicks = (val: unknown, t: CHType, p: number, tz: string, env: Env): bigint => timeTicks(val, t, p, tz, major(env), env.now)
 
 /** Calendar days since 1970-01-01 (month is 0-based; setUTCFullYear keeps years 0-99 literal). */
 const utcDay = (y: number, m: number, d: number) => {
@@ -212,19 +229,25 @@ const makeDateTime = (name: string, is64: boolean): ScalarDef => ({
   run: (v, a, r, env) => {
     const [y, m, d, h, mi, s] = v.slice(0, 6).map((x) => Math.trunc(toNumber(x))) as number[] as [number, number, number, number, number, number]
     const days = dayOf(y, m, d, Number.POSITIVE_INFINITY)
-    if (days === null || [h, mi, s].some((x) => !(x >= 0 && x <= 65535))) return is64 ? ZERO64 : 0
+    if (days === null || [h, mi, s].some((x) => !(x >= 0 && x <= 65535))) {
+      if (!is64) return 0
+      const p = dt64Precision(r)
+      return new DateTime64Value(BigInt(ZERO64) * 10n ** BigInt(p), p)
+    }
     const t = unlocal(days * DAY + h * 3600 + mi * 60 + s, (a[is64 ? 8 : 6]?.value as string) ?? env.tz)
     if (!is64) return Math.min(Math.max(t, 0), 4294967295)
-    const k = 10 ** dt64Precision(r)
+    const p = dt64Precision(r)
+    const scale = 10n ** BigInt(p)
     const frac = toNumber(v[6] ?? 0)
-    // A NaN fraction becomes INT64_MIN, which formats as the minimum date.
-    if (Number.isNaN(frac)) return -2208988800
-    const ticks = BigInt(Math.trunc(t)) * BigInt(k) + BigInt(Math.min(Math.max(Math.trunc(frac), 0), k - 1))
+    // A NaN fraction gives the zero date.
+    if (Number.isNaN(frac)) return new DateTime64Value(BigInt(ZERO64) * scale, p)
+    // The fraction is already a count of ticks at the result precision.
+    let ticks = BigInt(Math.trunc(t)) * scale + BigInt(Math.min(Math.max(Math.trunc(frac), 0), 10 ** p - 1))
     if (ticks > 9223372036854775807n) throw new CHError(407, `Value is out of range for DateTime64`)
     const max = Date.UTC(2299, 11, 31, 23, 59, 59) / 1000
-    if (t > max) return max + (k - 1) / k
-    if (t < ZERO64) return ZERO64
-    return t + Math.min(Math.max(Math.trunc(frac), 0), k - 1) / k
+    if (t > max) ticks = BigInt(max) * scale + scale - 1n
+    else if (t < ZERO64) ticks = BigInt(ZERO64) * scale
+    return new DateTime64Value(ticks, p)
   },
 })
 
@@ -276,10 +299,7 @@ const age: ScalarDef = {
     // Sub-second units count the unit boundaries between the values, exactly, in integer ticks:
     // .299999 to the next second crosses 701 millisecond boundaries, not 700.
     if (size < 1) {
-      const ns = (val: unknown, t: CHType) => {
-        const p = bare(t).base === 'DateTime64' ? dt64Precision(t) : 0
-        return BigInt(Math.round(toEpochSeconds(val, t, tz) * 10 ** p)) * 10n ** BigInt(9 - p)
-      }
+      const ns = (val: unknown, t: CHType) => timeTicks(val, t, 9, tz, major(env), env.now)
       const unitNs = BigInt(Math.round(size * 1e9))
       const span = ns(v[2], (a[2] as Arg).type) - ns(v[1], (a[1] as Arg).type)
       const q = span / unitNs
@@ -331,11 +351,17 @@ const dateTrunc: ScalarDef = {
     const tz = (a[2]?.value as string) ?? (isDate(t) ? env.tz : (typeTimezone(t) ?? env.tz))
     const start = START[u[0]?.toUpperCase() + u.slice(1)]
     if (start) return start(dayNum(v[1], t, tz), u === 'week' ? 1 : 0)
+    const size = UNIT_SECONDS[u] as number
+    // Sub-second truncation works on exact ticks: a double cannot hold .012345678.
+    if (size < 1) {
+      const p = dt64Precision(_r)
+      const ticks = dt64Convert(v[1], p, major(env))
+      const unitTicks = BigInt(Math.round(size * 10 ** p))
+      return new DateTime64Value(floorDivBig(ticks, unitTicks) * unitTicks, p)
+    }
     // A DateTime64 value is a float: round it to its own precision first, or .012 becomes .0119999.
     const k = bare(t).base === 'DateTime64' ? 10 ** dt64Precision(t) : 1
     const secs = Math.round(toEpochSeconds(v[1], t, tz) * k) / k
-    const size = UNIT_SECONDS[u] as number
-    if (size < 1) return Math.floor(secs / size) * size
     const off = tzOffset(secs, tz)
     return Math.floor((secs + off) / size) * size - off
   },
@@ -797,6 +823,23 @@ function shift(unit: string, sign: number): ScalarDef {
       if (big !== null ? big > 9223372036854775807n || big < -9223372036854775808n : !Number.isFinite(n) || Math.abs(n) >= 2 ** 63)
         throw new CHError(407, `Cannot convert argument #2 of function ${name}: value is out of range`)
       const tz = (a[2]?.value as string) ?? typeTimezone(t) ?? env.tz
+      // DateTime64 keeps its sub-second digits in exact ticks: a double rounds .123 + 1 ns.
+      if (bare(r).base === 'DateTime64') {
+        const p = dt64Precision(r)
+        const scale = 10n ** BigInt(p)
+        const d = Math.trunc(n) * sign
+        const base = exactTicks(v[0], t, p, tz, env)
+        if (calendar) {
+          const s = Number(floorDivBig(base, scale))
+          const frac = base - BigInt(s) * scale
+          const local = s + tzOffset(s, tz)
+          const day = Math.floor(local / DAY)
+          const out = unlocal(shiftDay(day, unit, d) * DAY + (local - day * DAY), tz)
+          return new DateTime64Value(BigInt(out) * scale + frac, p)
+        }
+        const unitTicks = size < 1 ? BigInt(Math.round(size * 10 ** p)) : BigInt(size) * scale
+        return new DateTime64Value(base + BigInt(d) * unitTicks, p)
+      }
       const s = toEpochSeconds(v[0], t, tz)
       // DateTime is UInt32 seconds: a huge shift wraps instead of overflowing.
       if (big !== null && bare(r).base === 'DateTime') {
@@ -1013,7 +1056,7 @@ for (const [unit, k] of [
       return T(`DateTime64(${k}${zn ? `, '${zn}'` : ''})`)
     },
     // Unsigned values wrap to Int64.
-    run: (v) => Number(BigInt.asIntN(64, BigInt(typeof v[0] === 'bigint' ? v[0] : Math.trunc(toNumber(v[0]))))) / 10 ** k,
+    run: (v) => new DateTime64Value(BigInt.asIntN(64, BigInt(typeof v[0] === 'bigint' ? v[0] : Math.trunc(toNumber(v[0])))), k),
   }
   DATES_FUNCTIONS[to] = {
     ret: (a) => {
@@ -1023,8 +1066,8 @@ for (const [unit, k] of [
     },
     run: (v, a) => {
       const p = dt64Precision((a[0] as Arg).type)
-      const ticks = Math.round(toNumber(v[0]) * 10 ** p)
-      return k >= p ? narrow(BigInt(ticks) * 10n ** BigInt(k - p)) : Math.floor(ticks / 10 ** (p - k))
+      const ticks = dt64Ticks(v[0], p)
+      return k >= p ? narrow(ticks * 10n ** BigInt(k - p)) : narrow(floorDivBig(ticks, 10n ** BigInt(p - k)))
     },
   }
 }

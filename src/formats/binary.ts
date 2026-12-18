@@ -1,7 +1,8 @@
 /** Binary output formats: RowBinary family and Native. Values follow src/engine/values.ts conventions. */
 
+import { dt64Ticks } from '../engine/values'
 import { CHError } from '../errors'
-import { bare, type CHType, decimalScale, defaultValue, enumValues, INT_BITS, inner, isUnsigned, tupleElements, typeToString } from '../types'
+import { bare, type CHType, decimalScale, defaultValue, dt64Precision, enumValues, INT_BITS, inner, isUnsigned, tupleElements, typeToString } from '../types'
 import type { Output } from './index'
 import type { FormatProfile } from './profile'
 
@@ -175,10 +176,8 @@ function valueWriter(t: CHType): Write {
       return (w, v) => w.i32(Number(v))
     case 'DateTime':
       return (w, v) => w.u32(Math.floor(Number(v)))
-    case 'DateTime64': {
-      const scale = 10 ** Number((b.args[0] as { lit: string } | undefined)?.lit ?? 3)
-      return (w, v) => w.uint(BigInt(Math.round(Number(v) * scale)), 64)
-    }
+    case 'DateTime64':
+      return (w, v) => w.uint(dt64Ticks(v, dt64Precision(b)), 64)
     case 'Decimal':
     case 'Decimal32':
     case 'Decimal64':

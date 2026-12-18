@@ -26,7 +26,7 @@ import {
 } from '../../types'
 import type { Arg, Env, ScalarDef } from '../functions'
 import { byteLength, bytesString, stringBytes, valueText } from '../text'
-import { DAY, parseDate, parseDateTime, scaleRound, toNumber, tzOffset } from '../values'
+import { DAY, DateTime64Value, dt64Ticks, parseDate, parseDateTime, scaleRound, toNumber, tzOffset } from '../values'
 import { enc, narrow, S } from './util'
 
 const need = (a: Arg[], n = 1) => {
@@ -37,6 +37,8 @@ const bad = (fn: string, t: CHType, n = 1) => new CHError(43, `Illegal type ${ty
 /** Exact integer of a value, or null when it is not one (text must be a whole integer, as in ClickHouse). */
 function toBig(x: unknown): bigint | null {
   if (typeof x === 'bigint') return x
+  // A DateTime64 converts to the whole seconds its ticks hold (truncating).
+  if (x instanceof DateTime64Value) return x.ticks / 10n ** BigInt(x.precision)
   if (typeof x === 'boolean') return BigInt(x)
   if (typeof x === 'number') return Number.isFinite(x) ? BigInt(Math.trunc(x)) : null
   return typeof x === 'string' && /^[+-]?\d+$/.test(x.trim()) ? BigInt(x.trim()) : null
@@ -499,7 +501,7 @@ function bytesOf(v: unknown, t: CHType): number[] {
   else if (b.base === 'BFloat16') n = floatBits(v as number, 4) >> 16n
   else if (isFloat(b)) n = floatBits(v as number, w)
   else if (isDecimal(b)) n = BigInt(Math.round(toNumber(v) * 10 ** decimalScale(b)))
-  else if (b.base === 'DateTime64') n = BigInt(Math.round(toNumber(v) * 10 ** dt64Precision(b)))
+  else if (b.base === 'DateTime64') n = dt64Ticks(v, dt64Precision(b))
   else n = toBig(v) ?? 0n
   return leBytes(BigInt.asUintN(w * 8, n), w)
 }
@@ -526,7 +528,7 @@ function fromBytes(bytes: number[], t: CHType): unknown {
   }
   if (b.base === 'Date' || b.base === 'DateTime') return Number(n)
   if (b.base === 'Date32') return Number(BigInt.asIntN(32, n))
-  if (b.base === 'DateTime64') return Number(BigInt.asIntN(64, n)) / 10 ** dt64Precision(b)
+  if (b.base === 'DateTime64') return new DateTime64Value(BigInt.asIntN(64, n), dt64Precision(b))
   if (isDecimal(b)) return Number(BigInt.asIntN(w * 8, n)) / 10 ** decimalScale(b)
   return narrow(isUnsigned(b) ? n : BigInt.asIntN(w * 8, n))
 }
@@ -613,7 +615,7 @@ function exact(v: unknown, from: CHType, to: CHType, env: Env): unknown {
     else if (!isDate(t) && isDate(f)) n = n * DAY - tzOffset(n * DAY, typeTimezone(t) ?? env.tz)
     const [lo, hi] = isDateTime64(t) ? [-Infinity, Infinity] : isDateTime(t) ? [0, 2 ** 32 - 1] : t.base === 'Date' ? [0, 65535] : [-25567, 120529]
     if (!(n >= lo && n <= hi)) throw refuse(70)
-    return isDateTime64(t) ? n : Math.floor(n)
+    return isDateTime64(t) ? new DateTime64Value(scaleRound(n, dt64Precision(t)), dt64Precision(t)) : Math.floor(n)
   }
   if (isDecimal(t)) {
     const x = text ? Number(v) : toNumber(v)
