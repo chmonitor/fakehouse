@@ -52,6 +52,7 @@ import { DATES_FUNCTIONS } from './fns/dates'
 import { HASH_FUNCTIONS, normalizedQueryHashText } from './fns/hash'
 import { MATH_FUNCTIONS } from './fns/math'
 import { MISC_FUNCTIONS } from './fns/misc'
+import { S2_FUNCTIONS } from './fns/s2'
 import { SHINGLE_FUNCTIONS } from './fns/shingle'
 import { SIMILARITY_FUNCTIONS } from './fns/similarity'
 import { SPARSE_GRAMS_FUNCTIONS } from './fns/sparse-grams'
@@ -2107,6 +2108,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   ...SIMILARITY_FUNCTIONS,
   ...MATH_FUNCTIONS,
   ...MISC_FUNCTIONS,
+  ...S2_FUNCTIONS,
   plus: arith('plus'),
   minus: arith('minus'),
   multiply: arith('multiply'),
