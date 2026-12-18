@@ -26,6 +26,24 @@ test('wrong argument kinds are error 43, not an internal error', async () => {
   expect(await code("SELECT arrayZip('a', 'b')")).toBe(43)
 })
 
+test('Decimal values keep every digit through casts, arithmetic and text', async () => {
+  // 128- and 256-bit decimals exceed a double, so a rounded representation would lose the low digits
+  // of the integer casts and of the exact product.
+  const r = await json(
+    "SELECT toString(toInt64(toDecimal128('9223372036854775807', 6))) AS a, toString(toUInt64(toDecimal128('18446744073709551615', 0))) AS b, toDecimalString('-128.78932312332132985464123123'::Decimal128(26), 20) AS c, toDecimalString(toDecimal256(1e38, 0) * toDecimal256(1e38, 0), 0) AS d, toString(toDecimal64(999999999999999999, 0)) AS e, isDecimalOverflow(toDecimal64(999999999999999999, 0), 18) AS f"
+  )
+  expect(r.data).toEqual([
+    {
+      a: '9223372036854775807',
+      b: '18446744073709551615',
+      c: '-128.78932312332132985464',
+      d: '9999999999999999549761964691206810981457210968052673725548729052027498266624',
+      e: '999999999999999999',
+      f: 0,
+    },
+  ])
+})
+
 test('partitionId renders integer keys as text and SipHash-128s everything else', async () => {
   const r = await json(
     "SELECT partitionId(10, 3) AS a, partitionId('hello') AS b, partitionId([1, 2, 3]) AS c, partitionId(toUUID('61f0c404-5cb3-11e7-907b-a6006ad3dba0')) AS d"

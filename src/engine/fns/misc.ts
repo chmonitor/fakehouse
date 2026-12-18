@@ -36,7 +36,20 @@ import {
 } from '../../types'
 import type { Arg, Env, ScalarDef } from '../functions'
 import { bytesString } from '../text'
-import { civil, DAY, DateTime64Value, formatDate, parseDate, parseDateTime, timeTicks, toEpochSeconds, toNumber, tzOffset } from '../values'
+import {
+  civil,
+  DAY,
+  DateTime64Value,
+  DecimalValue,
+  formatDate,
+  parseDate,
+  parseDateTime,
+  rescaleBig,
+  timeTicks,
+  toEpochSeconds,
+  toNumber,
+  tzOffset,
+} from '../values'
 import { swapGroups } from './convert'
 import { DATES_FUNCTIONS, weekOf } from './dates'
 import { H3_CORE } from './h3'
@@ -824,7 +837,8 @@ const pushU64 = (out: number[], x: bigint) => {
   for (let i = 0; i < 8; i++) out.push(Number((x >> BigInt(8 * i)) & 0xffn))
 }
 
-const scaled = (v: unknown, scale: number) => BigInt(Math.round(toNumber(v) * 10 ** scale))
+const scaled = (v: unknown, scale: number) =>
+  v instanceof DecimalValue ? rescaleBig(v.unscaled, v.scale, scale) : BigInt(Math.round(toNumber(v) * 10 ** scale))
 
 /** LegacyFieldVisitorHash: a type tag, then the value's bytes (a String also hashes its length, a container its size). */
 function fieldBytes(out: number[], v: unknown, t: CHType): void {

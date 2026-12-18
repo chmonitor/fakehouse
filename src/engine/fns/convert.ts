@@ -26,7 +26,21 @@ import {
 } from '../../types'
 import type { Arg, Env, ScalarDef } from '../functions'
 import { byteLength, bytesString, stringBytes, valueText } from '../text'
-import { DAY, DateTime64Value, dt64Ticks, parseDate, parseDateTime, scaleRound, toNumber, tzOffset } from '../values'
+import {
+  DAY,
+  DateTime64Value,
+  DecimalValue,
+  decimalOperand,
+  decimalParts,
+  dt64Ticks,
+  parseDate,
+  parseDateTime,
+  parseDecimalScaled,
+  rescaleBig,
+  scaleRound,
+  toNumber,
+  tzOffset,
+} from '../values'
 import { enc, narrow, S } from './util'
 
 const need = (a: Arg[], n = 1) => {
@@ -39,6 +53,8 @@ function toBig(x: unknown): bigint | null {
   if (typeof x === 'bigint') return x
   // A DateTime64 converts to the whole seconds its ticks hold (truncating).
   if (x instanceof DateTime64Value) return x.ticks / 10n ** BigInt(x.precision)
+  // A Decimal converts to its integer part, truncating toward zero.
+  if (x instanceof DecimalValue) return x.unscaled / 10n ** BigInt(x.scale)
   if (typeof x === 'boolean') return BigInt(x)
   if (typeof x === 'number') return Number.isFinite(x) ? BigInt(Math.trunc(x)) : null
   return typeof x === 'string' && /^[+-]?\d+$/.test(x.trim()) ? BigInt(x.trim()) : null
@@ -51,24 +67,11 @@ function floatBits(x: number, w: number): bigint {
   return w === 4 ? BigInt(view.getUint32(0)) : view.getBigUint64(0)
 }
 
-/** The scaled integer of a decimal text, truncated toward zero, or null when it does not parse. */
-function exactScaled(text: string, scale: number): bigint | null {
-  const m = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text.trim())
-  if (!m || (!m[2] && !m[3])) return null
-  const digits = BigInt((m[2] || '') + (m[3] || ''))
-  const shift = (m[4] ? Number.parseInt(m[4], 10) : 0) - (m[3]?.length ?? 0) + scale
-  const n = shift >= 0 ? digits * 10n ** BigInt(shift) : digits / 10n ** BigInt(-shift)
-  return m[1] === '-' ? -n : n
-}
-
 /** A Decimal value rescaled to another scale: exact shift up, truncation down. */
-function rescaleDecimal(x: number, from: number, to: number): bigint {
-  const u = scaleRound(x, from)
-  return to >= from ? u * 10n ** BigInt(to - from) : u / 10n ** BigInt(from - to)
+function rescaleDecimal(x: unknown, from: number, to: number): bigint {
+  const u = decimalOperand(x, from)
+  return rescaleBig(u, from, to)
 }
-
-/** Value of a scaled integer as the engine's JS number, without overflowing a float power. */
-const scaledValue = (n: bigint, scale: number): number => Number(`${n}e-${scale}`)
 
 type Mode = 'throw' | 'zero' | 'null' | 'default'
 
@@ -334,7 +337,7 @@ CONVERT_FUNCTIONS.toDecimalString = {
     if (isInt(t) && s === 0 && Number.parseInt(env.version, 10) < 25) return toNumber(v[0]) < 0 ? '-' : ''
     if (isDecimal(t)) {
       const ds = decimalScale(t)
-      return scaledText(rescale(scaleRound(Number(v[0]), ds), ds, s), s)
+      return scaledText(rescale(decimalOperand(v[0], ds), ds, s), s)
     }
     const x = isFloat(t) && t.base === 'Float32' ? Math.fround(toNumber(v[0])) : toNumber(v[0])
     return scaledText(scaleRound(x, s), s)
@@ -349,7 +352,8 @@ CONVERT_FUNCTIONS.isDecimalOverflow = {
   run: (v, a) => {
     const t = typeToString(bare((a[0] as Arg).type))
     const precision = v.length > 1 ? Number(v[1]) : Number(/\((\d+)/.exec(t)?.[1])
-    return Number(Math.abs(toNumber(v[0])) * 10 ** decimalScale(bare((a[0] as Arg).type)) >= 10 ** precision)
+    const n = decimalOperand(v[0], decimalScale(bare((a[0] as Arg).type)))
+    return Number((n < 0n ? -n : n) >= 10n ** BigInt(precision))
   },
 }
 
@@ -421,7 +425,7 @@ for (const [bits, p] of [
         const fallback = mode === 'null' ? null : mode === 'zero' ? 0 : (v[2] ?? 0)
         let n: bigint
         if (typeof v[0] === 'string' && isStringType(from)) {
-          const parsed = exactScaled(v[0], scale)
+          const parsed = parseDecimalScaled(v[0], scale)
           if (parsed === null) {
             if (mode === 'throw') throw new CHError(72, `Cannot parse ${String(v[0])} as Decimal`)
             return fallback
@@ -441,7 +445,7 @@ for (const [bits, p] of [
           }
           let checked = true
           if (isDecimal(from)) {
-            n = rescaleDecimal(x, decimalScale(from), scale)
+            n = rescaleDecimal(v[0], decimalScale(from), scale)
             // 128-bit and wider Decimals wrap on rescale overflow; narrower ones are checked.
             if (bits >= 128) {
               n = BigInt.asIntN(bits, n)
@@ -461,7 +465,7 @@ for (const [bits, p] of [
             return fallback
           }
         }
-        return scaledValue(n, scale)
+        return new DecimalValue(n, scale)
       },
       nulls: mode === 'default' ? 'skip' : undefined,
     }
@@ -500,7 +504,8 @@ function bytesOf(v: unknown, t: CHType): number[] {
   if (b.base === 'IPv4') n = (v as string).split('.').reduce((s, p) => s * 256n + BigInt(p), 0n)
   else if (b.base === 'BFloat16') n = floatBits(v as number, 4) >> 16n
   else if (isFloat(b)) n = floatBits(v as number, w)
-  else if (isDecimal(b)) n = BigInt(Math.round(toNumber(v) * 10 ** decimalScale(b)))
+  else if (isDecimal(b))
+    n = v instanceof DecimalValue ? rescaleBig(v.unscaled, v.scale, decimalScale(b)) : BigInt(Math.round(toNumber(v) * 10 ** decimalScale(b)))
   else if (b.base === 'DateTime64') n = dt64Ticks(v, dt64Precision(b))
   else n = toBig(v) ?? 0n
   return leBytes(BigInt.asUintN(w * 8, n), w)
@@ -529,7 +534,7 @@ function fromBytes(bytes: number[], t: CHType): unknown {
   if (b.base === 'Date' || b.base === 'DateTime') return Number(n)
   if (b.base === 'Date32') return Number(BigInt.asIntN(32, n))
   if (b.base === 'DateTime64') return new DateTime64Value(BigInt.asIntN(64, n), dt64Precision(b))
-  if (isDecimal(b)) return Number(BigInt.asIntN(w * 8, n)) / 10 ** decimalScale(b)
+  if (isDecimal(b)) return new DecimalValue(BigInt.asIntN(w * 8, n), decimalScale(b))
   return narrow(isUnsigned(b) ? n : BigInt.asIntN(w * 8, n))
 }
 
@@ -618,12 +623,22 @@ function exact(v: unknown, from: CHType, to: CHType, env: Env): unknown {
     return isDateTime64(t) ? new DateTime64Value(scaleRound(n, dt64Precision(t)), dt64Precision(t)) : Math.floor(n)
   }
   if (isDecimal(t)) {
-    const x = text ? Number(v) : toNumber(v)
-    const f = 10 ** decimalScale(t)
-    if (Number.isNaN(x) || (text && !v)) throw refuse(6)
+    const scale = decimalScale(t)
+    const limit = 2n ** BigInt(8 * widthOf(t) - 1)
+    let n: bigint
+    if (text) {
+      const parsed = parseDecimalScaled(v as string, scale)
+      if (parsed === null) throw refuse(6)
+      n = parsed
+    } else if (v instanceof DecimalValue) n = rescaleBig(v.unscaled, v.scale, scale)
+    else {
+      const x = toNumber(v)
+      if (Number.isNaN(x)) throw refuse(6)
+      n = BigInt(Math.trunc(Number((x * 10 ** scale).toPrecision(15))))
+    }
     // The limit is the storage integer, not the precision.
-    if (Math.abs(x) * f >= 2 ** (8 * widthOf(t) - 1)) throw refuse(407)
-    return Math.trunc(Number((x * f).toPrecision(15))) / f
+    if (n >= limit || n <= -limit) throw refuse(407)
+    return new DecimalValue(n, scale)
   }
   if (isFloat(t)) {
     const x = text ? (/^\s*[+-]?(\d|inf|nan|\.\d)/i.test(v as string) ? Number(v) : Number.NaN) : toNumber(v)
@@ -1015,10 +1030,7 @@ CONVERT_FUNCTIONS.toStringCutToZero = {
 }
 
 // multiplyDecimal and divideDecimal compute in full precision and only then cut to the result scale (default: the larger operand scale).
-for (const [fn, op] of [
-  ['multiplyDecimal', (x: number, y: number) => x * y],
-  ['divideDecimal', (x: number, y: number) => x / y],
-] as const) {
+for (const fn of ['multiplyDecimal', 'divideDecimal'] as const) {
   CONVERT_FUNCTIONS[fn] = {
     ret: (a) => {
       if (a.length < 2 || a.length > 3) throw new CHError(42, `Number of arguments for function ${fn} doesn't match: passed ${a.length}`)
@@ -1029,12 +1041,22 @@ for (const [fn, op] of [
       if (typeof scale !== 'number') throw bad(fn, (a[2] as Arg).type, 3)
       return T(`Decimal(76, ${scale})`)
     },
-    run: (v, _a, ret) => {
-      const f = 10 ** decimalScale(ret)
-      const r = op(Number(v[0]), Number(v[1]))
-      if (!Number.isFinite(r)) throw new CHError(153, 'Division by zero')
-      if (Math.abs(r) * f >= 1e76) throw new CHError(407, 'Decimal math overflow')
-      return Math.trunc(Number((r * f).toPrecision(15))) / f + 0
+    run: (v, a, ret) => {
+      const s = decimalScale(ret)
+      const x = decimalParts(v[0], decimalScale(bare((a[0] as Arg).type)))
+      const y = decimalParts(v[1], decimalScale(bare((a[1] as Arg).type)))
+      let n: bigint
+      if (fn === 'multiplyDecimal') n = rescaleBig(x.n * y.n, x.scale + y.scale, s)
+      else {
+        if (y.n === 0n) throw new CHError(153, 'Division by zero')
+        const e = y.scale + s - x.scale
+        const num = e >= 0 ? x.n * 10n ** BigInt(e) : x.n
+        const den = e >= 0 ? y.n : y.n * 10n ** BigInt(-e)
+        n = num / den
+      }
+      const limit = 10n ** 76n
+      if (n >= limit || n <= -limit) throw new CHError(407, 'Decimal math overflow')
+      return new DecimalValue(n, s)
     },
   }
 }

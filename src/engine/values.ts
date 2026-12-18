@@ -1,6 +1,7 @@
 /**
  * Runtime value helpers. Representation:
- *   integers/floats/decimals → number (bigint only for literals beyond 2^53)
+ *   integers/floats → number (bigint only for literals beyond 2^53),
+ *   Decimal → DecimalValue: a scaled integer (a double loses 128/256-bit digits)
  *   Date/Date32 → days since epoch, DateTime → epoch seconds,
  *   DateTime64 → DateTime64Value: Int64 ticks at the type's precision (a
  *     double cannot hold nanoseconds at today's epoch)
@@ -30,6 +31,81 @@ export class DateTime64Value {
   toString(): string {
     return String(this.valueOf())
   }
+}
+
+/**
+ * An exact Decimal value: a scaled integer. The scale travels with the value
+ * because the same engine value is compared, grouped and formatted without its
+ * type at hand; 128- and 256-bit decimals do not fit a double.
+ */
+export class DecimalValue {
+  constructor(
+    readonly unscaled: bigint,
+    readonly scale: number
+  ) {}
+  /** Approximate numeric value, so generic numeric code keeps working. */
+  valueOf(): number {
+    return Number(`${this.unscaled}e-${this.scale}`)
+  }
+  toString(): string {
+    return decimalString(this.unscaled, this.scale)
+  }
+  toJSON(): string {
+    return this.toString()
+  }
+}
+
+export const isDecimalValue = (v: unknown): v is DecimalValue => v instanceof DecimalValue
+
+/** Move a scaled integer to another scale, truncating toward zero (bigint division does). */
+export function rescaleBig(n: bigint, from: number, to: number): bigint {
+  if (to === from) return n
+  if (to > from) return n * 10n ** BigInt(to - from)
+  return n / 10n ** BigInt(from - to)
+}
+
+/** Exact unscaled integer of a decimal-ish value at `scale`, truncating toward zero. */
+export function decimalOperand(v: unknown, scale: number): bigint {
+  if (v instanceof DecimalValue) return rescaleBig(v.unscaled, v.scale, scale)
+  if (typeof v === 'bigint') return v * 10n ** BigInt(scale)
+  if (typeof v === 'boolean') return BigInt(v) * 10n ** BigInt(scale)
+  return scaleRound(toNumber(v), scale)
+}
+
+/** Decimal text with trailing zeros trimmed, as ClickHouse's toString renders it. */
+export function decimalString(n: bigint, scale: number): string {
+  const neg = n < 0n
+  const digits = (neg ? -n : n).toString()
+  const sign = neg ? '-' : ''
+  if (scale <= 0) return `${sign}${digits}${'0'.repeat(-scale)}`
+  const padded = digits.padStart(scale + 1, '0')
+  const frac = padded.slice(-scale).replace(/0+$/, '')
+  return `${sign}${padded.slice(0, -scale)}${frac ? `.${frac}` : ''}`
+}
+
+/** Scaled integer of decimal text (with an optional exponent), truncated toward zero; null when it does not parse. */
+export function parseDecimalScaled(text: string, scale: number): bigint | null {
+  const m = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text.trim())
+  if (!m || (!m[2] && !m[3])) return null
+  const digits = BigInt((m[2] || '') + (m[3] || ''))
+  const shift = (m[4] ? Number.parseInt(m[4], 10) : 0) - (m[3]?.length ?? 0) + scale
+  const n = shift >= 0 ? digits * 10n ** BigInt(shift) : digits / 10n ** BigInt(-shift)
+  return m[1] === '-' ? -n : n
+}
+
+/** Unscaled integer and scale of a decimal-ish value; a plain value takes its type's scale. */
+export function decimalParts(v: unknown, typeScale: number): { n: bigint; scale: number } {
+  if (v instanceof DecimalValue) return { n: v.unscaled, scale: v.scale }
+  if (typeof v === 'bigint') return { n: v, scale: typeScale }
+  return { n: scaleRound(toNumber(v), typeScale), scale: typeScale }
+}
+
+/** Exact comparison of two scaled integers, extending both to a common scale. */
+export function compareBig(a: bigint, as: number, b: bigint, bs: number): number {
+  const s = Math.max(as, bs)
+  const x = a * 10n ** BigInt(s - as)
+  const y = b * 10n ** BigInt(s - bs)
+  return x < y ? -1 : x > y ? 1 : 0
 }
 
 const pow10 = (p: number) => 10n ** BigInt(p)
@@ -310,6 +386,18 @@ export function compareValues(a: unknown, b: unknown): number {
       return x < y ? -1 : x > y ? 1 : 0
     }
   }
+  // Decimals compare by their exact scaled integer when the other side is exact too.
+  if (isDecimalValue(a) || isDecimalValue(b)) {
+    if (isDecimalValue(a) && isDecimalValue(b)) return compareBig(a.unscaled, a.scale, b.unscaled, b.scale)
+    const dec = (isDecimalValue(a) ? a : b) as DecimalValue
+    const other = isDecimalValue(a) ? b : a
+    if (typeof other === 'bigint') return compareBig(dec.unscaled, dec.scale, other, 0)
+    if (typeof other === 'number') {
+      if (Number.isNaN(other)) return 1
+      const x = Number(dec)
+      return x < other ? -1 : x > other ? 1 : 0
+    }
+  }
   if (typeof a === 'number' && typeof b === 'number') {
     if (Number.isNaN(a)) return Number.isNaN(b) ? 0 : 1
     if (Number.isNaN(b)) return -1
@@ -349,6 +437,7 @@ export function compareValues(a: unknown, b: unknown): number {
 export function valueKey(v: unknown): string {
   if (v === null || v === undefined) return '\u0000N'
   if (v instanceof DateTime64Value) return `dt64:${dt64Ns(v)}`
+  if (v instanceof DecimalValue) return decimalString(v.unscaled, v.scale)
   if (typeof v === 'bigint') return `${v}`
   if (typeof v === 'number') return Number.isNaN(v) ? 'nan' : String(v)
   if (Array.isArray(v)) return `[${v.map(valueKey).join('\u0001')}]`
@@ -382,6 +471,7 @@ export function constantStringToNumber(s: string, t: CHType): number {
 
 export function toNumber(v: unknown): number {
   if (typeof v === 'number') return v
+  if (v instanceof DecimalValue) return v.valueOf()
   if (typeof v === 'bigint') return Number(v)
   if (typeof v === 'boolean') return v ? 1 : 0
   if (typeof v === 'string') return Number(v)
@@ -411,12 +501,13 @@ export function scaleRound(x: number, scale: number): bigint {
 }
 
 /** A Decimal rounded, ceiled, floored or truncated at `digits`, computed on its scaled integer. */
-export function roundDecimal(x: number, digits: number, t: CHType, op: 'round' | 'ceil' | 'floor' | 'trunc'): number {
+export function roundDecimal(x: unknown, digits: number, t: CHType, op: 'round' | 'ceil' | 'floor' | 'trunc'): unknown {
   const scale = decimalScale(t)
-  const u = scaleRound(x, scale)
+  const u = decimalOperand(x, scale)
   const step = scale - digits
   if (step > 308) throw new CHError(69, `Precision ${digits} is out of bounds`)
-  if (step <= 0) return Number(`${u}e-${scale}`)
+  const exact = x instanceof DecimalValue
+  if (step <= 0) return exact ? new DecimalValue(u, scale) : Number(`${u}e-${scale}`)
   const f = 10n ** BigInt(step)
   const q = u / f
   const r = u % f
@@ -424,11 +515,12 @@ export function roundDecimal(x: number, digits: number, t: CHType, op: 'round' |
   if (op === 'ceil' && r > 0n) out = q + 1n
   else if (op === 'floor' && r < 0n) out = q - 1n
   else if (op === 'round' && 2n * (r < 0n ? -r : r) >= f) out = q + (r < 0n ? -1n : 1n)
-  return Number(`${out * f}e-${scale}`)
+  return exact ? new DecimalValue(out * f, scale) : Number(`${out * f}e-${scale}`)
 }
 
 export function truthy(v: unknown): boolean {
   if (v === null || v === undefined) return false
+  if (v instanceof DecimalValue) return v.unscaled !== 0n
   if (typeof v === 'number') return v !== 0 && !Number.isNaN(v)
   if (typeof v === 'bigint') return v !== 0n
   return Boolean(v)
@@ -455,9 +547,12 @@ export function hashString(s: string): number {
 /** An integer compared with a decimal is converted to the decimal's precision first: past it, the server errors. */
 export function checkDecimalOperand(t: CHType, v: unknown): void {
   const b = bare(t)
-  if (b.base !== 'Decimal' || (typeof v !== 'number' && typeof v !== 'bigint')) return
+  if (b.base !== 'Decimal' || (typeof v !== 'number' && typeof v !== 'bigint' && !(v instanceof DecimalValue))) return
   const precision = Number((b.args[0] as { lit: string }).lit)
-  if (Math.abs(Number(v)) >= 10 ** (precision - decimalScale(b))) throw new CHError(69, 'Decimal value is out of range')
+  const scale = decimalScale(b)
+  const n = decimalOperand(v, scale)
+  const limit = 10n ** BigInt(precision)
+  if (n >= limit || n <= -limit) throw new CHError(69, 'Decimal value is out of range')
 }
 
 export { DAY }

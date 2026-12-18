@@ -1,6 +1,6 @@
 /** Binary output formats: RowBinary family and Native. Values follow src/engine/values.ts conventions. */
 
-import { dt64Ticks } from '../engine/values'
+import { DecimalValue, dt64Ticks, rescaleBig } from '../engine/values'
 import { CHError } from '../errors'
 import { bare, type CHType, decimalScale, defaultValue, dt64Precision, enumValues, INT_BITS, inner, isUnsigned, tupleElements, typeToString } from '../types'
 import type { Output } from './index'
@@ -100,6 +100,7 @@ function toBig(v: unknown, bits: number, signed: boolean): bigint {
 
 /** Decimal as its scaled integer: 12.345 at scale 2 is 1235 (rounded). */
 function scaled(v: unknown, scale: number): bigint {
+  if (v instanceof DecimalValue) return rescaleBig(v.unscaled, v.scale, scale)
   if (typeof v === 'bigint') return v * 10n ** BigInt(scale)
   const n = Number(v)
   if (Math.abs(n) < 1e21) return BigInt(n.toFixed(scale).replace('.', ''))

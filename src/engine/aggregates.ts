@@ -34,7 +34,7 @@ import { cityHash64Bytes, hash128to64, scalarBytesOf } from './fns/hash'
 import type { Env } from './functions'
 import { sumType, sumWrap, wrapInt } from './functions'
 import { stringBytes, valueText } from './text'
-import { compareValues, rowKey, toNumber, truthy, valueKey } from './values'
+import { compareValues, DecimalValue, decimalOperand, rowKey, toNumber, truthy, valueKey } from './values'
 
 /** Incremental state of an aggregate over a sliding window frame. */
 export interface WindowState {
@@ -622,6 +622,13 @@ export const AGGREGATES: Record<string, AggDef> = {
     ret: (args) => sumType(args[0] as CHType),
     run: (rows, _p, args) => {
       const rt = sumType(args[0] as CHType)
+      // A Decimal sum keeps its exact scaled integer.
+      if (isDecimal(rt) && rows.some((r) => r[0] instanceof DecimalValue)) {
+        const scale = decimalScale(args[0] as CHType)
+        let s = 0n
+        for (const r of rows) s += decimalOperand(r[0], scale)
+        return new DecimalValue(s, scale)
+      }
       if (isFloat(rt) || !(isInt(bare(rt)) || bare(rt).base === 'Bool' || bare(rt).base.startsWith('Enum'))) {
         let s = 0
         for (const r of rows) s += toNumber(r[0])

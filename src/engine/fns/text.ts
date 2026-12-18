@@ -291,7 +291,7 @@ function lgamma(x: number, strict = false): number {
 }
 
 function truncTo(x: unknown, digits: number, t: CHType): unknown {
-  if (isDecimal(t)) return roundDecimal(toNumber(x), digits, t, 'trunc')
+  if (isDecimal(t)) return roundDecimal(x, digits, t, 'trunc')
   if (digits > 308 || digits < -308) throw new CHError(69, `Precision ${digits} is out of bounds`)
   if (typeof x === 'bigint' || (isInt(t) && Number.isInteger(x))) {
     if (digits >= 0) return x

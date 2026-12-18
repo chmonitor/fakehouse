@@ -59,7 +59,7 @@ export function jsonValue(v: unknown, t: CHType, o: JsonOpts): string {
     const n = Number(v)
     return Number.isFinite(n) ? (b.base === 'BFloat16' ? floatText(n, true) : floatText(n, b.base === 'Float32')) : 'null'
   }
-  if (isDecimal(b)) return decimalText(Number(v), decimalScale(b))
+  if (isDecimal(b)) return decimalText(v, decimalScale(b))
   if (b.base === 'Array' || b.base === 'Tuple' || b.base === 'Map') return jsonComposite(v, b, o)
   return jsonString(fixedPad(b)(valueText(v, b, typeTimezone(b) ?? o.tz)))
 }
@@ -99,7 +99,7 @@ export function jsonWriter(t: CHType, o: JsonOpts): (v: unknown) => string {
   }
   if (isDecimal(b)) {
     const scale = decimalScale(b)
-    return (v) => (v === null || v === undefined ? 'null' : decimalText(Number(v), scale))
+    return (v) => (v === null || v === undefined ? 'null' : decimalText(v, scale))
   }
   if (b.base === 'Array' || b.base === 'Tuple' || b.base === 'Map' || b.base === 'Nested')
     return (v) => (v === null || v === undefined ? 'null' : jsonComposite(v, b, o))

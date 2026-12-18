@@ -66,9 +66,12 @@ import {
   constantStringToNumber,
   DAY,
   DateTime64Value,
+  DecimalValue,
   parseDate,
   parseDateTime,
   parseDateTime64Text,
+  parseDecimalScaled,
+  rescaleBig,
   rowKey,
   scaleRound,
   toNumber,
@@ -290,15 +293,24 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
   if (isDecimal(t)) {
     // An interval has no decimal conversion at all.
     if (bare(from).base.startsWith('Interval')) throw new CHError(70, `Value ${String(v)} cannot be converted to ${typeToString(t)}`)
-    // A decimal target truncates the extra digits (text and Decimal alike).
+    // A decimal target truncates the extra digits (text and Decimal alike), but keeps every digit it holds.
     const scale = decimalScale(t)
-    const n = typeof v === 'string' ? Number(v.trim()) : toNumber(v)
-    if (typeof v === 'string' && (v.trim() === '' || Number.isNaN(n))) return cannot(v)
+    const limit = 10n ** BigInt(Number((bare(to).args[0] as { lit: string }).lit))
+    const fits = (n: bigint) => {
+      if (n >= limit || n <= -limit) throw new CHError(69, 'Decimal value is out of range')
+      return new DecimalValue(n, scale)
+    }
+    if (typeof v === 'string') {
+      const n = parseDecimalScaled(v, scale)
+      return n === null ? cannot(v) : fits(n)
+    }
+    if (v instanceof DecimalValue) return fits(rescaleBig(v.unscaled, v.scale, scale))
+    const n = toNumber(v)
     if (!Number.isFinite(n)) throw new CHError(407, 'Decimal value is out of range')
-    const f = 10 ** scale
     // The integer part must fit the digits the precision leaves: a larger value is an error, not a wrap.
     if (Math.abs(n) >= 10 ** (Number((bare(to).args[0] as { lit: string }).lit) - scale)) throw new CHError(69, 'Decimal value is out of range')
-    return Math.trunc(n * f) / f
+    // scaleRound expands the double exactly, so 0.1 keeps the digits of the double rather than of its product with 10^scale.
+    return fits(scaleRound(n, scale))
   }
   if (isInt(t) && f.base === 'UUID') {
     // Only UInt128 converts from UUID, from 24.8 on.

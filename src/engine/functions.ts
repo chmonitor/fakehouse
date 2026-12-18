@@ -64,14 +64,17 @@ import {
   constantStringToNumber,
   DAY,
   DateTime64Value,
+  DecimalValue,
+  decimalOperand,
+  decimalParts,
   dt64Convert,
   dt64Ticks,
   floorDivBig,
   parseDate,
   parseDateTime,
   parseDateTime64Text,
+  rescaleBig,
   roundDecimal,
-  scaleRound,
   textTicks,
   timeTicks,
   toEpochSeconds,
@@ -482,6 +485,48 @@ function addInterval(v: unknown, vt: CHType, n: unknown, it: CHType, sign: numbe
   return base + count * sign * intervalSeconds(it)
 }
 
+/**
+ * Exact Decimal arithmetic on scaled integers. Returns undefined when the case
+ * is better left to the generic numeric path (float result, division by zero).
+ */
+function decimalArith(op: string, x: unknown, xt: CHType, y: unknown, yt: CHType, ret: CHType): unknown {
+  const dx = decimalParts(x, decimalScale(xt))
+  const dy = decimalParts(y, decimalScale(yt))
+  if (op === 'plus' || op === 'minus') {
+    if (!isDecimal(ret)) return undefined
+    const s = decimalScale(ret)
+    const [a, b] = [rescaleBig(dx.n, dx.scale, s), rescaleBig(dy.n, dy.scale, s)]
+    return new DecimalValue(op === 'plus' ? a + b : a - b, s)
+  }
+  if (op === 'multiply') {
+    if (!isDecimal(ret)) return undefined
+    const s = decimalScale(ret)
+    return new DecimalValue(rescaleBig(dx.n * dy.n, dx.scale + dy.scale, s), s)
+  }
+  if (op === 'divide') {
+    if (!isDecimal(ret) || dy.n === 0n) return undefined
+    const s = decimalScale(ret)
+    // (nx / 10^sx) / (ny / 10^sy) at scale s is nx * 10^(sy + s - sx) / ny, truncated.
+    const e = dy.scale + s - dx.scale
+    const num = e >= 0 ? dx.n * 10n ** BigInt(e) : dx.n
+    const den = e >= 0 ? dy.n : dy.n * 10n ** BigInt(-e)
+    return new DecimalValue(num / den, s)
+  }
+  if (op === 'modulo') {
+    if (!isDecimal(ret) || dy.n === 0n) return undefined
+    const s = decimalScale(ret)
+    const [a, b] = [rescaleBig(dx.n, dx.scale, s), rescaleBig(dy.n, dy.scale, s)]
+    return new DecimalValue(a % b, s)
+  }
+  if (op === 'intDiv' && isInt(ret)) {
+    if (dy.n === 0n) return undefined
+    // A float operand joins the decimal's scale before the division (4.9 / 2.2, not 4 / 2.2).
+    const s = Math.max(dx.scale, dy.scale)
+    return wrapBig(rescaleBig(dx.n, dx.scale, s) / rescaleBig(dy.n, dy.scale, s), ret)
+  }
+  return undefined
+}
+
 function arithOne(op: string, x: unknown, xt: CHType, y: unknown, yt: CHType, ret: CHType, env: Env, a: Arg[]): unknown {
   if (x === null || y === null) return null
   // IPv4 values are dotted text but count as the UInt32 they hold.
@@ -537,6 +582,10 @@ function arithOne(op: string, x: unknown, xt: CHType, y: unknown, yt: CHType, re
       if (bx === -(1n << BigInt(bits - 1)) && BigInt.asIntN(bits, by) === -1n) throw new CHError(153, 'Division of minimal signed number by minus one')
     }
     return wrapBig(bx / by, ret)
+  }
+  if (isDecimal(xt) || isDecimal(yt)) {
+    const exact = decimalArith(op, x, xt, y, yt, ret)
+    if (exact !== undefined) return exact
   }
   const p = toNumber(x)
   const q = toNumber(y)
@@ -1258,8 +1307,7 @@ function toInt(name: string, mode: 'throw' | 'zero' | 'null'): ScalarDef {
       if (isDecimal(at)) {
         // A Decimal converts by its integer part, which must fit the target.
         const scale = decimalScale(at)
-        const value = toNumber(x)
-        const ip = scaleRound(value, scale) / 10n ** BigInt(scale)
+        const ip = decimalOperand(x, scale) / 10n ** BigInt(scale)
         const bits = INT_BITS[t.base] as number
         const lo = isUnsigned(t) ? 0n : -(2n ** BigInt(bits - 1))
         const hi = isUnsigned(t) ? 2n ** BigInt(bits) - 1n : 2n ** BigInt(bits - 1) - 1n
@@ -2080,13 +2128,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       return negateType(t)
     },
     run: (v, a) => {
-      if (bare((a[0] as Arg).type).base === 'Tuple') return (v[0] as unknown[]).map((x) => (x === null ? null : -toNumber(x)))
+      // A Decimal keeps its exact scaled integer; a plain number keeps its old float path.
+      const neg = (x: unknown) => (x instanceof DecimalValue ? new DecimalValue(-x.unscaled, x.scale) : x === null ? null : -toNumber(x))
+      if (bare((a[0] as Arg).type).base === 'Tuple') return (v[0] as unknown[]).map(neg)
       // A wide value is negated as the integer it is, not as its rounded double.
       if (typeof v[0] === 'bigint') {
         const t = bare((a[0] as Arg).type)
         return narrow(-BigInt.asIntN(bits(t), v[0]))
       }
-      return -toNumber(v[0])
+      return neg(v[0])
     },
   },
   abs: {
@@ -2094,7 +2144,14 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       const t = bare((a[0] as Arg).type)
       return t.base === 'Bool' ? U8 : isInt(t) ? intType(false, bits(t)) : t
     },
-    run: (v) => (typeof v[0] === 'bigint' ? (v[0] < 0n ? -v[0] : v[0]) : Math.abs(toNumber(v[0]))),
+    run: (v) =>
+      v[0] instanceof DecimalValue
+        ? new DecimalValue(v[0].unscaled < 0n ? -v[0].unscaled : v[0].unscaled, v[0].scale)
+        : typeof v[0] === 'bigint'
+          ? v[0] < 0n
+            ? -v[0]
+            : v[0]
+          : Math.abs(toNumber(v[0])),
   },
   equals: cmp((c) => c === 0),
   notEquals: cmp((c) => c !== 0 || Number.isNaN(c)),
@@ -2218,7 +2275,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       const x = toNumber(v[0])
       const d = v.length > 1 ? toNumber(v[1]) : 0
       const t = bare((a[0] as Arg).type)
-      if (isDecimal(t)) return roundDecimal(x, d, t, 'round')
+      if (isDecimal(t)) return roundDecimal(v[0], d, t, 'round')
       if (isInt(t) || t.base === 'Bool') {
         if (d >= 0) return v[0]
         return narrow(roundWhole(intValue(v[0]), pow10(-d), 'round'))
@@ -2236,7 +2293,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v, a) => {
       const t = bare((a[0] as Arg).type)
       const d = toNumber(v[1] ?? 0)
-      if (isDecimal(t)) return roundDecimal(toNumber(v[0]), d, t, 'floor')
+      if (isDecimal(t)) return roundDecimal(v[0], d, t, 'floor')
       if (isInt(t) || t.base === 'Bool') return d >= 0 ? v[0] : narrow(roundWhole(intValue(v[0]), pow10(-d), 'floor'))
       return directed(toNumber(v[0]), d, t, Math.floor)
     },
@@ -2246,7 +2303,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
     run: (v, a) => {
       const t = bare((a[0] as Arg).type)
       const d = toNumber(v[1] ?? 0)
-      if (isDecimal(t)) return roundDecimal(toNumber(v[0]), d, t, 'ceil')
+      if (isDecimal(t)) return roundDecimal(v[0], d, t, 'ceil')
       if (isInt(t) || t.base === 'Bool') return d >= 0 ? v[0] : narrow(roundWhole(intValue(v[0]), pow10(-d), 'ceil'))
       return directed(toNumber(v[0]), d, t, Math.ceil)
     },

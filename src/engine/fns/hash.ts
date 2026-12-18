@@ -6,8 +6,13 @@ import { SyntaxFailure, type Token, tokenize } from '../../sql/lexer'
 import { bare, type CHType, decimalScale, dt64Precision, enumValues, INT_BITS, inner, T, tupleElements, typeToString } from '../../types'
 import type { Arg, ScalarDef } from '../functions'
 import { bytesString, stringBytes } from '../text'
+import { DecimalValue, rescaleBig } from '../values'
 import { ip6Bytes } from './convert'
 import { enc, narrow, S, U32, U64 } from './util'
+
+/** A Decimal's stored integer: exact for an exact value, the old rounded double otherwise. */
+const decimalInt = (x: unknown, b: CHType): bigint =>
+  x instanceof DecimalValue ? rescaleBig(x.unscaled, x.scale, decimalScale(b)) : BigInt(Math.round(Number(x) * 10 ** decimalScale(b)))
 
 type Bytes = Uint8Array
 /** Hash of one byte run; 32-bit hashes come back as bigint too, so one folding loop serves every width. */
@@ -1091,7 +1096,7 @@ function scalarBytes(x: unknown, t: CHType): Bytes {
   if (s.startsWith('Decimal')) {
     const p = s === 'Decimal' ? Number((b.args[0] as { lit: string }).lit) : Number(s.slice(7))
     const w = p <= 9 ? 4 : p <= 18 ? 8 : p <= 38 ? 16 : 32
-    return le(BigInt(Math.round(Number(x) * 10 ** decimalScale(b))), w)
+    return le(decimalInt(x, b), w)
   }
   if (s === 'DateTime64') return le(BigInt(Math.round(Number(x) * 10 ** dt64Precision(b))), 8)
   if (s.startsWith('Enum')) {
@@ -1294,7 +1299,7 @@ function icebergOf(x: unknown, t: CHType): number {
     return long(BigInt(Math.floor(Math.round(Number(x) * 10 ** p) / 10 ** (p - 6))))
   }
   if (/^Decimal(32|64|128)?$/.test(s) && (s !== 'Decimal' || Number((b.args[0] as { lit: string }).lit) <= 38))
-    return murmurInt(twosComplement(BigInt(Math.round(Number(x) * 10 ** decimalScale(b)))))
+    return murmurInt(twosComplement(decimalInt(x, b)))
   throw new CHError(43, 'Unsupported data type ' + typeToString(b) + ' for icebergHash')
 }
 

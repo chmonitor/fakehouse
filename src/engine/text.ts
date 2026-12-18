@@ -1,7 +1,7 @@
 /** Plain-text rendering of values (toString semantics and text formats). */
 
 import { bare, type CHType, decimalScale, dt64Precision, enumValues, inner, isNullable, time64Scale, tupleElements, typeTimezone } from '../types'
-import { formatDate, formatDateTime, formatDateTime64, formatTime } from './values'
+import { DecimalValue, decimalString, formatDate, formatDateTime, formatDateTime64, formatTime, rescaleBig } from './values'
 
 export function floatText(v: number, float32 = false): string {
   if (Number.isNaN(v)) return 'nan'
@@ -21,9 +21,11 @@ function normalizeExp(s: string): string {
   return s.replace('e+', 'e')
 }
 
-export function decimalText(v: number, scale: number): string {
+export function decimalText(v: unknown, scale: number): string {
+  // An exact decimal keeps every digit a double would lose.
+  if (v instanceof DecimalValue) return decimalString(rescaleBig(v.unscaled, v.scale, scale), scale)
   // ClickHouse trims trailing zeros of decimals in text output.
-  const fixed = v.toFixed(scale)
+  const fixed = (v as number).toFixed(scale)
   return scale > 0 ? fixed.replace(/\.?0+$/, '') || '0' : fixed
 }
 
@@ -47,7 +49,7 @@ export function valueText(v: unknown, t: CHType, tz: string, nested = false): st
     case 'Decimal64':
     case 'Decimal128':
     case 'Decimal256':
-      return decimalText(Number(v), decimalScale(b))
+      return decimalText(v, decimalScale(b))
     case 'Date':
       // Date is a UInt16 day count: anything before the epoch saturates to 1970-01-01.
       return quoteIf(formatDate(Math.max(0, Math.min(65535, Number(v)))), nested)
