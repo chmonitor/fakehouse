@@ -59,8 +59,10 @@ import { join } from 'node:path'
 // then to 350 KiB for the polygon geometry functions (Boost-compatible overlay, area,
 // convex hull and predicates over rings),
 // then to 352 KiB for the JSON path and type functions (JSONExtract fidelity, Variant, JSONMergePatch,
-// SQL/JSON, exact 64-bit numbers and JSON type output).
-const SCRIPT_GZIP_KIB = 352
+// SQL/JSON, exact 64-bit numbers and JSON type output),
+// then to 353 KiB for Dynamic type semantics (runtime-typed values, per-version CAST rules and
+// Dynamic comparisons).
+const SCRIPT_GZIP_KIB = 353
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -116,8 +118,9 @@ const SCRIPT_GZIP_KIB = 352
 // then to 1212 KiB for the S2 geometry functions (cell ids, caps and lat/lng rectangles),
 // then to 1240 KiB for the polygon geometry functions,
 // then to 1258 KiB for the JSON path and type functions (JSONExtract fidelity, Variant, JSONMergePatch,
-// SQL/JSON, exact 64-bit numbers and JSON type output).
-const SOURCE_KIB = 1258
+// SQL/JSON, exact 64-bit numbers and JSON type output),
+// then to 1262 KiB for Dynamic type semantics (runtime-typed values, per-version CAST rules).
+const SOURCE_KIB = 1262
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

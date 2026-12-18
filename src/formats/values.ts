@@ -1,6 +1,7 @@
 /** Per-format value serialisation. Values follow src/engine/values.ts conventions. */
 
 import { byteLength, decimalText, floatText, validText, valueText } from '../engine/text'
+import { isDynamicValue } from '../engine/values'
 import { bare, type CHType, decimalScale, inner, isDecimal, isFloat, isInt, tupleElements, typeTimezone, variantMatch } from '../types'
 
 export const NULL_GLYPH = 'ᴺᵁᴸᴸ'
@@ -65,6 +66,7 @@ export function jsonValue(v: unknown, t: CHType, o: JsonOpts): string {
     return alt ? jsonValue(v, alt, o) : 'null'
   }
   if (b.base === 'JSON') return jsonTypeText(String(v), o.quote64, jsonSkipPaths(b))
+  if (b.base === 'Dynamic' && isDynamicValue(v)) return jsonValue(v.value, v.type, o)
   if (b.base === 'Array' || b.base === 'Tuple' || b.base === 'Map') return jsonComposite(v, b, o)
   return jsonString(fixedPad(b)(valueText(v, b, typeTimezone(b) ?? o.tz)))
 }
@@ -115,6 +117,8 @@ export function jsonWriter(t: CHType, o: JsonOpts): (v: unknown) => string {
       return alt ? jsonValue(v, alt, o) : 'null'
     }
   if (b.base === 'JSON') return (v) => (v === null || v === undefined ? 'null' : jsonTypeText(String(v), o.quote64, jsonSkipPaths(b)))
+  if (b.base === 'Dynamic')
+    return (v) => (isDynamicValue(v) ? jsonValue(v.value, v.type, o) : v === null || v === undefined ? 'null' : jsonString(valueText(v, b, o.tz)))
   const tz = typeTimezone(b) ?? o.tz
   const pad = fixedPad(b)
   return (v) => (v === null || v === undefined ? 'null' : jsonString(pad(valueText(v, b, tz))))

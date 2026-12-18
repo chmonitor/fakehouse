@@ -72,6 +72,7 @@ import {
   dt64Convert,
   dt64Ticks,
   floorDivBig,
+  isDynamicValue,
   parseDate,
   parseDateTime,
   parseDateTime64Text,
@@ -894,6 +895,9 @@ const INTERVAL_NS: Record<string, number> = {
 const INTERVAL_MONTHS: Record<string, number> = { IntervalMonth: 1, IntervalQuarter: 3, IntervalYear: 12 }
 
 function comparable(a: unknown, at: CHType, b: unknown, bt: CHType, tz: string, version = ''): [unknown, unknown] {
+  // A Dynamic value compares as the type it holds.
+  if (isDynamicValue(a)) return comparable(a.value, a.type, b, bt, tz, version)
+  if (isDynamicValue(b)) return comparable(a, at, b.value, b.type, tz, version)
   // Two intervals: 23.x compares the raw counts, 24.x rejects differing units, 25.x on compares
   // in a shared unit (nanoseconds for fixed-length ones, months for calendar ones).
   const ia = bare(at).base
@@ -969,10 +973,10 @@ function tupleCompare(x: unknown, xt: CHType, y: unknown, yt: CHType, tz: string
   return compareValues(cx, cy)
 }
 
-/** A comparison of these types is NULL-able: a Nullable argument, or a Tuple holding one. */
+/** A comparison of these types is NULL-able: a Nullable argument, a Dynamic (it may hold NULL), or a Tuple holding one. */
 function cmpNullable(t: CHType): boolean {
   const b = bare(t)
-  return hasNullable(t) || (b.base === 'Tuple' && tupleElements(b).some((e) => cmpNullable(e.type)))
+  return hasNullable(t) || b.base === 'Dynamic' || (b.base === 'Tuple' && tupleElements(b).some((e) => cmpNullable(e.type)))
 }
 
 /** `(1, 3)` or `(1, 'a')` as a tuple value; null when the text is not one. */
@@ -4617,7 +4621,17 @@ for (const unit of ['Nanosecond', 'Microsecond', 'Millisecond', 'Second', 'Minut
   FUNCTIONS[`toInterval${unit}`] = {
     ret: fixed(T(`Interval${unit}`)),
     run: (v) => {
-      const x = v[0]
+      let x = v[0]
+      // A Dynamic argument converts by the interval it holds, through seconds.
+      if (isDynamicValue(x)) {
+        const from = bare(x.type)
+        x = x.value
+        if (from.base.startsWith('Interval') && from.base !== `Interval${unit}`) {
+          const s = intervalSeconds(from)
+          const d = intervalSeconds(T(`Interval${unit}`))
+          if (s && d) x = Math.trunc(toNumber(x) * (s / d))
+        }
+      }
       if (typeof x === 'bigint') return narrow(BigInt.asIntN(64, x))
       const n = toNumber(x)
       return Number.isFinite(n) ? narrow(BigInt.asIntN(64, BigInt(Math.trunc(n)))) : 0

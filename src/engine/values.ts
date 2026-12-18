@@ -57,6 +57,25 @@ export class DecimalValue {
 
 export const isDecimalValue = (v: unknown): v is DecimalValue => v instanceof DecimalValue
 
+/**
+ * A Dynamic value: the runtime type travels with the value, since a Dynamic
+ * column's static type says nothing about what each row holds.
+ */
+export class DynamicValue {
+  constructor(
+    readonly value: unknown,
+    readonly type: CHType
+  ) {}
+  toString(): string {
+    return this.value === null || this.value === undefined ? '' : String(this.value)
+  }
+  toJSON(): unknown {
+    return this.value
+  }
+}
+
+export const isDynamicValue = (v: unknown): v is DynamicValue => v instanceof DynamicValue
+
 /** Move a scaled integer to another scale, truncating toward zero (bigint division does). */
 export function rescaleBig(n: bigint, from: number, to: number): bigint {
   if (to === from) return n

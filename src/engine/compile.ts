@@ -67,6 +67,8 @@ import {
   DAY,
   DateTime64Value,
   DecimalValue,
+  DynamicValue,
+  isDynamicValue,
   parseDate,
   parseDateTime,
   parseDateTime64Text,
@@ -212,7 +214,13 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     throw new CHError(349, `Cannot convert NULL value to non-Nullable type`)
   }
   const t = bare(to)
-  const f = bare(from)
+  let f = bare(from)
+  // A Dynamic source hands its runtime type to the conversion.
+  if (isDynamicValue(v)) {
+    from = v.type
+    f = bare(from)
+    v = v.value
+  }
   // A Nullable target turns a failed parse into NULL instead of an error.
   const cannot = (x: unknown): unknown => (hasNullable(to) ? null : cannotParse(String(x), to))
   if (isStringType(t)) {
@@ -418,7 +426,33 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
       if (major < 26 || dup.some(([a, b]) => a === b)) throw new CHError(117, 'Duplicate path found during parsing JSON object')
     }
   }
+  if (t.base === 'Dynamic') {
+    checkDynamicTarget(from, to, env)
+    return new DynamicValue(v, from)
+  }
   return v
+}
+
+/** Does the type contain a component of this base, at any nesting depth? */
+function containsType(t: CHType, base: string): boolean {
+  const b = bare(t)
+  if (b.base === base) return true
+  return b.args.some((a) => 'base' in a && containsType(a, base))
+}
+
+/**
+ * Dynamic was experimental: 23.x did not know it, 24.x rejected it unless
+ * enabled. The rejection happens when the column type is created, before any
+ * value is read, so it is checked on the type alone.
+ */
+function checkDynamicTarget(from: CHType, to: CHType, env: Env): void {
+  if (bare(to).base !== 'Dynamic') return
+  const major = Number.parseInt(env.version, 10)
+  if (major < 24) {
+    if (containsType(from, 'JSON')) throw new CHError(44, `Cannot create column with type 'Object('json')' because experimental Object type is not allowed`)
+    throw new CHError(50, 'Unknown data type family: Dynamic')
+  }
+  if (major < 25) throw new CHError(44, `Cannot create column with type 'Dynamic' because experimental Dynamic type is not allowed`)
 }
 
 /** The kinds (object or not) of each repeated key in a JSON text, per object level. */
@@ -1460,6 +1494,8 @@ function compileNode(e: Expr, sc: Scope): Compiled {
       const target = bare(to)
       if (target.args.length && NO_ARG_TYPES.has(target.base)) throw new CHError(378, `Data type ${target.base} cannot have arguments`)
       const env = sc.s.env
+      // The type-level rejection does not wait for a value (materialize keeps the cast unfolded).
+      checkDynamicTarget(x.type, to, env)
       const ev = (c: Ctx) => castValue(x.ev(c), x.type, to, env)
       return x.konst ? konst(to, ev({ row: [] })) : { type: to, ev }
     }

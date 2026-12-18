@@ -1,7 +1,7 @@
 /** Plain-text rendering of values (toString semantics and text formats). */
 
 import { bare, type CHType, decimalScale, dt64Precision, enumValues, inner, isNullable, time64Scale, tupleElements, typeTimezone } from '../types'
-import { DecimalValue, decimalString, formatDate, formatDateTime, formatDateTime64, formatTime, rescaleBig } from './values'
+import { DecimalValue, decimalString, formatDate, formatDateTime, formatDateTime64, formatTime, isDynamicValue, rescaleBig } from './values'
 
 export function floatText(v: number, float32 = false): string {
   if (Number.isNaN(v)) return 'nan'
@@ -78,6 +78,9 @@ export function valueText(v: unknown, t: CHType, tz: string, nested = false): st
       const vt = inner(b, 1)
       return `{${[...(v as Map<unknown, unknown>)].map(([k, x]) => `${valueText(k, kt, tz, true)}:${valueText(x, vt, tz, true)}`).join(',')}}`
     }
+    case 'Dynamic':
+      // A Dynamic value prints as the type it holds.
+      return isDynamicValue(v) ? valueText(v.value, v.type, tz, nested) : String(v)
     case 'AggregateFunction':
       // A state prints as its serialized bytes, quoted and escaped like a String inside arrays.
       return quoteIf(String(v), nested)
