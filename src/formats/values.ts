@@ -2,7 +2,7 @@
 
 import { byteLength, decimalText, floatText, validText, valueText } from '../engine/text'
 import { isDynamicValue } from '../engine/values'
-import { bare, type CHType, decimalScale, inner, isDecimal, isFloat, isInt, tupleElements, typeTimezone, variantMatch } from '../types'
+import { bare, type CHType, decimalScale, inner, isDecimal, isFloat, isInt, tupleElements, typeTimezone, VariantValue, variantMatch } from '../types'
 
 export const NULL_GLYPH = 'ᴺᵁᴸᴸ'
 
@@ -63,7 +63,8 @@ export function jsonValue(v: unknown, t: CHType, o: JsonOpts): string {
   if (isDecimal(b)) return decimalText(v, decimalScale(b))
   if (b.base === 'Variant') {
     const alt = variantMatch(v, b)
-    return alt ? jsonValue(v, alt, o) : 'null'
+    const raw = v instanceof VariantValue ? v.value : v
+    return alt ? jsonValue(raw, alt, o) : 'null'
   }
   if (b.base === 'JSON') return jsonTypeText(String(v), o.quote64, jsonSkipPaths(b))
   if (b.base === 'Dynamic' && isDynamicValue(v)) return jsonValue(v.value, v.type, o)
@@ -114,7 +115,7 @@ export function jsonWriter(t: CHType, o: JsonOpts): (v: unknown) => string {
     return (v) => {
       if (v === null || v === undefined) return 'null'
       const alt = variantMatch(v, b)
-      return alt ? jsonValue(v, alt, o) : 'null'
+      return alt ? jsonValue(v instanceof VariantValue ? v.value : v, alt, o) : 'null'
     }
   if (b.base === 'JSON') return (v) => (v === null || v === undefined ? 'null' : jsonTypeText(String(v), o.quote64, jsonSkipPaths(b)))
   if (b.base === 'Dynamic')

@@ -224,6 +224,24 @@ export const isTuple = (t: CHType) => bare(t).base === 'Tuple'
 export const isMap = (t: CHType) => bare(t).base === 'Map'
 export const isNothing = (t: CHType) => bare(t).base === 'Nothing'
 
+/**
+ * A Variant value together with the alternative it was stored as. The raw value
+ * alone is ambiguous (a Date and a UInt32 are both numbers), so array() tags each
+ * element when it builds a Variant.
+ */
+export class VariantValue {
+  constructor(
+    readonly value: unknown,
+    readonly type: CHType
+  ) {}
+  toString(): string {
+    return String(this.value)
+  }
+  toJSON(): unknown {
+    return this.value
+  }
+}
+
 /** The alternatives of a Variant type, in their stored (sorted) order. */
 export const variantAlternatives = (t: CHType): CHType[] => (bare(t).args ?? []).map(asType)
 
@@ -234,6 +252,7 @@ export const variantAlternatives = (t: CHType): CHType[] => (bare(t).args ?? [])
  */
 export function variantMatch(x: unknown, t: CHType): CHType | undefined {
   const alts = variantAlternatives(t)
+  if (x instanceof VariantValue) return alts.find((a) => typeToString(a) === typeToString(x.type)) ?? x.type
   const find = (p: (a: CHType) => boolean) => alts.find((a) => p(bare(a)))
   if (typeof x === 'string') return find(isStringType)
   if (typeof x === 'boolean') return find((a) => a.base === 'Bool')
@@ -418,6 +437,30 @@ function numericSupertype(types: CHType[]): CHType | null {
   }
   if (signed && bits > 64 && bits < 128) bits = 128
   return intType(signed, bits)
+}
+
+/**
+ * The Variant ClickHouse falls back to when there is no common supertype (26.x):
+ * the distinct types, sorted by name. NULL needs no alternative of its own.
+ */
+export function variantOf(types: CHType[]): CHType | null {
+  const alts: CHType[] = []
+  const seen = new Set<string>()
+  const add = (t: CHType) => {
+    const key = typeToString(t)
+    if (seen.has(key)) return
+    seen.add(key)
+    alts.push(t)
+  }
+  for (const t of types) {
+    const b = bare(t)
+    if (b.base === 'Nothing') continue
+    if (b.base === 'Variant') {
+      for (const x of b.args) if ('base' in x) add(x)
+    } else add(b)
+  }
+  if (alts.length < 2) return null
+  return { base: 'Variant', args: alts.sort((x, y) => (typeToString(x) < typeToString(y) ? -1 : 1)) }
 }
 
 /** Common supertype for if/multiIf/UNION/arrays; null when ClickHouse would reject the mix. */

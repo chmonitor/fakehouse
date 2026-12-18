@@ -45,6 +45,10 @@ import {
   tupleElements,
   typeTimezone,
   typeToString,
+  VariantValue,
+  variantAlternatives,
+  variantMatch,
+  variantOf,
 } from '../types'
 import { CONSTANTS_FUNCTIONS } from './fns/constants'
 import { CONVERT_FUNCTIONS, ip6Bytes, ip6Text } from './fns/convert'
@@ -3466,7 +3470,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       if (major < 24 && st && hasInt128(st) && !a.some((x) => hasWideInt(x.type))) throw new CHError(386, 'There is no supertype for array elements')
       // Before Variant (26.x) a mix with no common type is an error, not a String fallback.
       if (!st && major < 26) throw new CHError(386, 'There is no supertype for array elements')
-      const el = st ?? S
+      const el = st ?? (major >= 26 ? (variantOf(a.map((x) => x.type)) ?? S) : S)
       const narrow = a.every((x) => x.konst) && !a.some((x) => hasWideInt(x.type))
       return {
         base: 'Array',
@@ -3480,7 +3484,17 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         ],
       }
     },
-    run: (v) => v,
+    run: (v, a, ret) => {
+      const el = inner(ret)
+      if (bare(el).base !== 'Variant') return v
+      // Keep the alternative each element came from: a Date and a UInt8 are both numbers.
+      return v.map((x, i) => {
+        if (x === null || x === undefined) return x
+        const src = bare((a[i] as Arg).type)
+        const alt = variantAlternatives(el).find((t) => typeToString(bare(t)) === typeToString(src)) ?? variantMatch(x, el)
+        return alt ? new VariantValue(x, alt) : x
+      })
+    },
     nulls: 'skip',
   },
   map: {

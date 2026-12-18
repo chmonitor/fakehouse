@@ -48,6 +48,8 @@ export interface AggDef {
   /** paramTypes are the parameter expressions' types, when the caller knows them. */
   ret: (args: CHType[], params: unknown[], env?: Env, paramTypes?: CHType[]) => CHType
   run: (rows: unknown[][], params: unknown[], args: CHType[], env: Env) => unknown
+  /** The value a -State keeps, for functions whose state is more than the rows seen (a sampler). */
+  state?: (rows: unknown[][], params: unknown[], args: CHType[], env: Env) => AggState
   /**
    * Sliding-window state: when present, a frame that only moves forward reuses
    * the state instead of recomputing the aggregate over every row of the frame.
@@ -166,17 +168,34 @@ const MAPS: Record<string, (x: number) => number> = {
  * argument's own type), the second argument (w: an integer weight, d: an ignored determinator) and
  * a value mapping.
  */
-function quantileDef(pick: Pick, rt: string, second: string, map: ((x: number) => number) | undefined, plural: boolean): AggDef {
+function quantileDef(pick: Pick, rt: string, second: string, map: ((x: number) => number) | undefined, plural: boolean, reservoir = false): AggDef {
   const type = (args: CHType[]) => {
     const t = bare(args[0] as CHType)
     return isTimeLike(t) || isDecimal(t) || rt === 'same' ? t : T(rt === 'f32' ? 'Float32' : 'Float64')
   }
+  // quantile/median keep a reservoir sample of 8192 values; the other families hold every value.
+  const reservoirOf = (rows: unknown[][]): ReservoirSampler | null => {
+    if (!reservoir) return null
+    const res = new ReservoirSampler()
+    for (const r of rows) res.insert(r[0])
+    return res
+  }
   return {
     a: `!q${second === 'w' ? 'i' : second ? 'x' : ''}${plural ? ':1' : ''}`,
     ret: (args) => (plural ? { base: 'Array', args: [type(args)] } : type(args)),
+    state: reservoir
+      ? (rows) => {
+          const res = reservoirOf(rows) as ReservoirSampler
+          return new AggState(
+            res.samples.map((v) => [v]),
+            '',
+            res
+          )
+        }
+      : undefined,
     run: (rows, params, args) => {
       const t = type(args)
-      const p = rows
+      const p = (reservoirOf(rows)?.samples.map((v) => [v]) ?? rows)
         .map((r): [number, number] => [map ? map(toNumber(r[0])) : toNumber(r[0]), second === 'w' ? toNumber(r[1]) : 1])
         .filter((x) => !Number.isNaN(x[0]))
         .sort((a, b) => a[0] - b[0])
@@ -1206,8 +1225,8 @@ for (const s of (
   'InterpolatedWeighted/iw/same/w ExactWeightedInterpolated/lin/f64/w'
 ).split(' ')) {
   const [k, pick, rt, second = '', map = ''] = s.split('/') as string[]
-  AGGREGATES[`quantile${k}`] = AGGREGATES[`median${k}`] = quantileDef(PICKS[pick as string] as Pick, rt as string, second, MAPS[map], false)
-  AGGREGATES[`quantiles${k}`] = quantileDef(PICKS[pick as string] as Pick, rt as string, second, MAPS[map], true)
+  AGGREGATES[`quantile${k}`] = AGGREGATES[`median${k}`] = quantileDef(PICKS[pick as string] as Pick, rt as string, second, MAPS[map], false, k === '')
+  AGGREGATES[`quantiles${k}`] = quantileDef(PICKS[pick as string] as Pick, rt as string, second, MAPS[map], true, k === '')
 }
 
 /**
@@ -1321,6 +1340,79 @@ class Pcg32Fast {
   bounded(lim: number): number {
     if (lim <= 0xffffffff) return this.next() % lim
     return Number(((BigInt(this.next()) << 32n) + BigInt(this.next())) % BigInt(lim))
+  }
+  clone(): Pcg32Fast {
+    const c = new Pcg32Fast(0)
+    c.state = this.state
+    return c
+  }
+}
+
+/**
+ * The ReservoirSampler behind quantile/median: keeps 8192 values with a
+ * pcg32_fast seeded from 123456, so a result is reproducible and a merge of
+ * partial states is faithful. Before 25 the arithmetic on states merged a
+ * sampler with itself without the aliasing guard, which corrupted the sample.
+ */
+class ReservoirSampler {
+  static readonly COUNT = 8192
+  samples: unknown[] = []
+  total = 0
+  rng = new Pcg32Fast(123456)
+  insert(v: unknown): void {
+    if (typeof v === 'number' && Number.isNaN(v)) return
+    this.total++
+    if (this.samples.length < ReservoirSampler.COUNT) this.samples.push(v)
+    else {
+      const rnd = this.rng.bounded(this.total)
+      if (rnd < ReservoirSampler.COUNT) this.samples[rnd] = v
+    }
+  }
+  clone(): ReservoirSampler {
+    const c = new ReservoirSampler()
+    c.samples = this.samples.slice()
+    c.total = this.total
+    c.rng = this.rng.clone()
+    return c
+  }
+  merge(b: ReservoirSampler): void {
+    // Merging an object with itself cannot improve the sample.
+    if (this === b) return
+    this.mergeInto(b)
+  }
+  /** The pre-25 merge: no self check, so a self-merge reads the array it is still growing. */
+  mergeAliased(b: ReservoirSampler): void {
+    if (b.total <= ReservoirSampler.COUNT) {
+      for (let i = 0; i < b.samples.length; i++) this.insert(b.samples[i])
+      return
+    }
+    this.mergeInto(b)
+  }
+  private mergeInto(b: ReservoirSampler): void {
+    const count = ReservoirSampler.COUNT
+    if (b.total <= count) {
+      for (let i = 0; i < b.samples.length; i++) this.insert(b.samples[i])
+      return
+    }
+    if (this.total <= count) {
+      const from = this.samples.slice()
+      this.samples = b.samples.slice()
+      this.total = b.total
+      for (const x of from) this.insert(x)
+      return
+    }
+    // Replace our reservoir with b's, each element with probability b.total / (a.total + b.total).
+    this.total += b.total
+    const frequency = this.total / b.total
+    if (frequency * 2 >= count) {
+      const rnd = this.rng.bounded(Math.trunc(frequency))
+      if (rnd < count) this.samples[rnd] = b.samples[rnd]
+    } else {
+      for (let i = 0; i < count; i += frequency) {
+        const idx = Math.trunc(i)
+        this.samples[idx] = b.samples[idx]
+      }
+    }
   }
 }
 
@@ -2223,28 +2315,55 @@ function topKAgg(weighted: boolean, approx: boolean): AggDef {
 
 /** topK and topKWeighted: the most frequent values (by count or summed weight), ties in first-seen order. */
 function topK(weighted: boolean): AggDef {
+  const withCounts = (params: unknown[]) => params.some((p) => p === 'counts')
   return {
     a: weighted ? 'xi' : 'x',
-    ret: (args, params) => {
+    ret: (args, params, env) => {
+      // Before 24 topK takes at most two parameters, so a 'counts' parameter is a count error.
+      if (env && Number.parseInt(env.version, 10) < 24 && params.length > 2) throw new CHError(42, "Aggregate function 'topK' requires two parameters or less.")
       if (params.some((p) => toNumber(p) < 1 || toNumber(p) > 0xffffff)) throw new CHError(69, 'Too large parameter for aggregate function topK')
-      return { base: 'Array', args: [stripNullable(args[0] as CHType)] }
+      const item = stripNullable(args[0] as CHType)
+      if (withCounts(params))
+        return {
+          base: 'Array',
+          args: [
+            {
+              base: 'Tuple',
+              args: [
+                { field: 'item', type: item },
+                { field: 'count', type: U64 },
+                { field: 'error', type: U64 },
+              ],
+            },
+          ],
+        }
+      return { base: 'Array', args: [item] }
     },
     run: (rows, params, args, env) => {
       const n = params.length ? toNumber(params[0]) : 10
+      const counts = withCounts(params)
+      // The second parameter is the load factor: the sketch holds that many times K counters.
+      const load = params.length > 1 && typeof params[1] === 'number' ? toNumber(params[1]) : 3
       // 26.x emits the sketch's own order (a Floyd-Rivest partial sort), not a stable one.
       if (Number.parseInt(env.version, 10) >= 26) {
         const set = new SpaceSavingNew((v) => ssHash(v, args[0] as CHType))
-        set.resize(n * 3)
+        set.resize(n * load)
         for (const r of rows) set.insert(r[0], weighted ? toNumber(r[1]) : 1)
-        return set.topK(n).map((c) => c.key)
+        return set.topK(n).map((c) => (counts ? [c.key, c.count, c.error] : c.key))
       }
-      const counts = new Map<string, [unknown, number]>()
+      // With counts the answer is the sketch's, errors included.
+      if (counts) {
+        const set = new SpaceSavingOld(n * load, (v) => ssHash(v, args[0] as CHType))
+        for (const r of rows) set.insert(r[0], weighted ? toNumber(r[1]) : 1)
+        return set.topK(n).map((c) => [c.key, c.count, c.error])
+      }
+      const tally = new Map<string, [unknown, number]>()
       for (const r of rows) {
         const k = valueKey(r[0])
-        const c = counts.get(k) ?? (counts.set(k, [r[0], 0]).get(k) as [unknown, number])
+        const c = tally.get(k) ?? (tally.set(k, [r[0], 0]).get(k) as [unknown, number])
         c[1] += weighted ? toNumber(r[1]) : 1
       }
-      return [...counts.values()]
+      return [...tally.values()]
         .sort((a, b) => b[1] - a[1])
         .slice(0, toNumber(n))
         .map((x) => x[0])
@@ -2749,11 +2868,58 @@ export class AggState {
   /** text is the state's serialized bytes (as binary string text), what toString and hex print. */
   constructor(
     readonly rows: unknown[][],
-    readonly text = ''
+    readonly text = '',
+    /** The reservoir behind a quantile state, carried so merges stay faithful. */
+    readonly sampler?: ReservoirSampler
   ) {}
   toString(): string {
     return this.text
   }
+}
+
+/** state + state: samplers merge as the server merges them, everything else concatenates rows. */
+export function mergeStates(a: unknown, b: unknown): AggState {
+  if (a instanceof AggState && b instanceof AggState && a.sampler && b.sampler) {
+    const s = a.sampler.clone()
+    s.merge(b.sampler)
+    return new AggState(
+      s.samples.map((v) => [v]),
+      '',
+      s
+    )
+  }
+  return new AggState([...stateRows(a), ...stateRows(b)])
+}
+
+/**
+ * state * k: the server uses exponentiation by squaring on the state. Before 25
+ * the squaring step merged the sampler with itself, corrupting the sample.
+ */
+export function multiplyState(v: unknown, k: number, env: Env): AggState {
+  const m0 = Math.trunc(k)
+  if (!(v instanceof AggState) || !v.sampler) return new AggState(Array.from({ length: Math.max(0, m0) }, () => stateRows(v)).flat())
+  const old = Number.parseInt(env.version, 10) < 25
+  const to = new ReservoirSampler()
+  const from = v.sampler.clone()
+  let m = m0
+  while (m > 0) {
+    if (m % 2) {
+      to.merge(from)
+      m--
+    } else {
+      if (old) from.mergeAliased(from)
+      else {
+        const temp = from.clone()
+        from.merge(temp)
+      }
+      m /= 2
+    }
+  }
+  return new AggState(
+    to.samples.map((v) => [v]),
+    '',
+    to
+  )
 }
 
 /** Bytes as binary string text: bytes above 0x7f become lone low surrogates that stringBytes turns back. */
@@ -2874,6 +3040,31 @@ export function stateRows(v: unknown): unknown[][] {
 }
 
 /**
+ * bitmapBuild(array): the groupBitmap state, a version byte, a count and the
+ * distinct values in first-seen order, each in the element type's little-endian width.
+ */
+export function bitmapBuildState(values: unknown[], el: CHType): AggState {
+  const seen = new Set<string>()
+  const uniq: unknown[] = []
+  for (const v of values) {
+    const k = valueKey(v)
+    if (seen.has(k)) continue
+    seen.add(k)
+    uniq.push(v)
+  }
+  const width = ((INT_BITS[bare(el).base] ?? 8) / 8) | 0
+  const out = [0, ...varUInt(uniq.length)]
+  for (const v of uniq) {
+    const n = BigInt.asUintN(width * 8, BigInt(Math.trunc(toNumber(v))))
+    for (let i = 0; i < width; i++) out.push(Number((n >> BigInt(8 * i)) & 255n))
+  }
+  return new AggState(
+    uniq.map((v) => [v]),
+    byteText(out)
+  )
+}
+
+/**
  * Reject state bytes a cast cannot hold, for the functions whose format is known: a
  * short fixed-width read is CANNOT_READ_ALL_DATA (33) and a huge container size is
  * TOO_LARGE_ARRAY_SIZE (128), as the server reports them.
@@ -2921,11 +3112,15 @@ export function stateOf(t: CHType): { r: ResolvedAgg; name: string; params: unkn
   return { r, name: m[1] as string, params, args: rest.map((x) => parseType(x)) }
 }
 
-/** The state argument of -Merge: an AggregateFunction of the same function, else error 43. */
-function mergeSource(r: ResolvedAgg, n: number, args: CHType[]) {
+/** The state argument of -Merge: an AggregateFunction of the same function and parameters, else error 43. */
+function mergeSource(r: ResolvedAgg, n: number, args: CHType[], params: unknown[]) {
   const st = args.length === 1 ? stateOf(args[0] as CHType) : null
   const want = r.base + r.combinators.slice(0, n - 1).join('')
-  if (!st || st.name !== want)
+  // The parameters are part of a topK state's type: topK(4, 2, 'counts') cannot merge into topK(4, 3).
+  // Quantile levels, in contrast, may differ: the server's Merge only needs the same state shape.
+  const sameParams =
+    !/^(topK|approx_top)/i.test(want) || (st && st.params.length === params.length && st.params.every((p, i) => String(p) === String(params[i])))
+  if (!st || st.name !== want || !sameParams)
     throw new CHError(
       43,
       `Illegal type ${args[0] ? typeToString(args[0]) : 'nothing'} of argument for aggregate function ${want}Merge, expected AggregateFunction(${want}, ...)`
@@ -2987,13 +3182,13 @@ export function aggregateType(r: ResolvedAgg, args: CHType[], params: unknown[],
       return isNothing(ret) ? ret : makeNullable(ret)
     }
     case 'State':
-      if (r.combinators[n - 2] === 'Merge') return mergeSource(r, n - 1, args) && (args[0] as CHType)
+      if (r.combinators[n - 2] === 'Merge') return mergeSource(r, n - 1, args, params) && (args[0] as CHType)
       next(args)
       return { base: 'AggregateFunction', args: [{ lit: stateName(r, n - 1, params) }, ...args] }
     case 'SimpleState':
       return { base: 'SimpleAggregateFunction', args: [{ lit: stateName(r, n - 1, []) }, next(args)] }
     case 'Merge': {
-      const st = mergeSource(r, n, args)
+      const st = mergeSource(r, n, args, params)
       return aggregateType(st.r, st.args, st.params, st.r.combinators.length, env)
     }
     case 'Resample':
@@ -3085,10 +3280,27 @@ export function runAggregate(r: ResolvedAgg, rows: unknown[][], params: unknown[
     }
     case 'State': {
       const data = r.combinators[n - 2] === 'Merge' ? rows.flatMap((row) => stateRows(row[0])) : rows
+      // A sampler state keeps its reservoir, not every row, so a later merge can stay faithful.
+      if (r.combinators[n - 2] !== 'Merge' && r.def.state) return r.def.state(data, params, args, env)
       return new AggState(data, serializeStateText(r, data, params, args, env, n))
     }
     case 'Merge': {
-      const st = mergeSource(r, n, args)
+      const st = mergeSource(r, n, args, params)
+      // States carrying a sampler merge as samplers, not as one long stream of rows.
+      const states = rows.map((row) => row[0]).filter((v): v is AggState => v instanceof AggState)
+      if (states.length === rows.length && states.length > 0 && states.every((v) => v.sampler)) {
+        const s = (states[0] as AggState).sampler as ReservoirSampler
+        const merged = s.clone()
+        for (const other of states.slice(1)) merged.merge((other as AggState).sampler as ReservoirSampler)
+        return runAggregate(
+          st.r,
+          merged.samples.map((v) => [v]),
+          st.params,
+          st.args,
+          ret,
+          env
+        )
+      }
       return runAggregate(
         st.r,
         rows.flatMap((row) => stateRows(row[0])),

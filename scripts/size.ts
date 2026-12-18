@@ -122,8 +122,10 @@ const SCRIPT_GZIP_KIB = 358
 // then to 1262 KiB for Dynamic type semantics (runtime-typed values, per-version CAST rules),
 // then to 1266 KiB for groupUniqArray's hash-table iteration order and anyHeavy's candidate rule,
 // then to 1285 KiB for the SpaceSaving top-K family (approx_top_k/approx_top_sum, 26.x ordering),
-// groupArraySample's PCG reservoir and estimateCompressionRatio's LZ4 size.
-const SOURCE_KIB = 1285
+// groupArraySample's PCG reservoir and estimateCompressionRatio's LZ4 size,
+// then to 1300 KiB for the quantile reservoir state (faithful self-merges), recursive untuple,
+// Variant array elements and bitmapBuild.
+const SOURCE_KIB = 1300
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

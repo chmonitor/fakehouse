@@ -34,6 +34,7 @@ import {
   tupleElements,
   typeTimezone,
   typeToString,
+  VariantValue,
   variantAlternatives,
   variantMatch,
 } from '../../types'
@@ -707,7 +708,7 @@ function jsonTo(x: unknown, t: CHType): unknown {
   if (base === 'Nullable') return x === undefined || x === null ? null : (jsonTo(x, inner(b)) ?? null)
   if (base === 'Variant') {
     const alt = variantMatch(x, b)
-    return alt ? jsonTo(x, alt) : undefined
+    return alt ? jsonTo(x instanceof VariantValue ? x.value : x, alt) : undefined
   }
   if (isNumber(b) || base === 'Bool') {
     const n = jsonNum(x)

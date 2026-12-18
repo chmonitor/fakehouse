@@ -51,9 +51,26 @@ import {
   tupleElements,
   typeTimezone,
   typeToString,
+  VariantValue,
+  variantAlternatives,
+  variantMatch,
+  variantOf,
 } from '../types'
 import { type ClickHouseVersion, meetsMinVersion } from '../versions'
-import { AGGREGATES, AggState, aggregateType, checkStateBytes, type ResolvedAgg, resolveAggregate, runAggregate, stateOf, stateRows } from './aggregates'
+import {
+  AGGREGATES,
+  AggState,
+  aggregateType,
+  bitmapBuildState,
+  checkStateBytes,
+  mergeStates,
+  multiplyState,
+  type ResolvedAgg,
+  resolveAggregate,
+  runAggregate,
+  stateOf,
+  stateRows,
+} from './aggregates'
 import { ip6Bytes, ip6Text } from './fns/convert'
 import { narrow } from './fns/util'
 import { type Arg, CASE_INSENSITIVE, defaultFor, type Env, lookupFunction, rejectsZeroArgs } from './functions'
@@ -791,9 +808,9 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
       type,
       ev: (c) => {
         const [a, b] = [x.ev(c), y.ev(c)]
-        if (name === 'plus') return new AggState([...stateRows(a), ...stateRows(b)])
+        if (name === 'plus') return mergeStates(a, b)
         const [st, k] = stateOf(x.type) ? [a, b] : [b, a]
-        return new AggState(Array.from({ length: toNumber(k) }, () => stateRows(st)).flat())
+        return multiplyState(st, toNumber(k), sc.s.env)
       },
     }
   }
@@ -1424,6 +1441,8 @@ function compileNode(e: Expr, sc: Scope): Compiled {
             sc.s.version.major
           )
         : T('Nothing')
+      // From 26 a mix with no common type becomes a Variant instead of an error.
+      if (!el && sc.s.version.major >= 26) el = variantOf(items.map((x) => x.type))
       if (!el) throw new CHError(386, 'There is no supertype for array elements')
       // 23.x has no 128-bit supertype for a signed/unsigned 64-bit mix of literal types.
       if (sc.s.version.major < 24 && hasInt128(el) && !items.some((x) => hasWideInt(x.type))) throw new CHError(386, 'There is no supertype for array elements')
@@ -1438,6 +1457,12 @@ function compileNode(e: Expr, sc: Scope): Compiled {
       const ev = (c: Ctx) =>
         items.map((x) => {
           const v = x.ev(c)
+          // A Variant element keeps the alternative it came from: a Date and a UInt8 are both numbers.
+          if (v !== null && el.base === 'Variant') {
+            const src = bare(x.type)
+            const alt = variantAlternatives(el).find((a) => typeToString(bare(a)) === typeToString(src)) ?? variantMatch(v, el)
+            return alt ? new VariantValue(v, alt) : v
+          }
           return v === null || sameKind(x.type, el) ? v : castValue(v, x.type, el, env)
         })
       return items.every((x) => x.konst) ? konst(type, ev({ row: [] })) : { type, ev }
@@ -1718,6 +1743,18 @@ function compileFn(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
     if (!serverAggregate(sc, st.name)) throw new CHError(63, `Aggregate function ${st.name} is not found`)
     const type = aggregateType(st.r, st.args, st.params, st.r.combinators.length, env)
     return { type, ev: (c) => runAggregate(st.r, stateRows(a.ev(c)), st.params, st.args, type, env) }
+  }
+  if (name === 'bitmapBuild' && serverHasFunction(sc.s.env.version, name)) {
+    const args = e.args.map((x) => compile(x, sc))
+    if (args.length !== 1) throw new CHError(42, `Number of arguments for function bitmapBuild doesn't match: passed ${args.length}, should be 1`)
+    // A NULL argument answers NULL, as any scalar function does.
+    if (isNothing((args[0] as Compiled).type)) return konst(T('Nullable(Nothing)'), null)
+    const t = bare((args[0] as Compiled).type)
+    const el = isArray(t) ? inner(t) : null
+    if (!el || (!isInt(bare(el)) && bare(el).base !== 'Bool'))
+      throw new CHError(43, `Unexpected type ${typeToString((args[0] as Compiled).type)} of argument of function bitmapBuild`)
+    const type: CHType = { base: 'AggregateFunction', args: [{ lit: 'groupBitmap' }, el] }
+    return { type, ev: (c) => bitmapBuildState((args[0] as Compiled).ev(c) as unknown[], el) }
   }
   if (name === 'and' || name === 'or') return compileLogical(e, sc, name)
   const inKind = IN_FAMILY[name.toLowerCase()]

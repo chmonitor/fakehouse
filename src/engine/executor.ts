@@ -799,6 +799,46 @@ function expandStar(e: Expr, cols: Col[]): Expr[] {
   return [e]
 }
 
+/**
+ * untuple(x) expands into one tupleElement(x, i) per element of x, wherever it sits:
+ * at the top of a SELECT item it becomes several columns, and nested inside another
+ * expression it becomes several arguments. Children expand first, so an outer untuple
+ * sees the tuple an inner one produced.
+ */
+function expandUntuple(e: Expr, base: Scope, s: Session): Expr[] {
+  if (e.k === 'tuple' || e.k === 'array') {
+    let changed = false
+    const items = e.items.flatMap((a) => {
+      const r = expandUntuple(a, base, s)
+      if (r.length !== 1 || r[0] !== a) changed = true
+      return r
+    })
+    return changed ? [{ ...e, items }] : [e]
+  }
+  if (e.k !== 'fn') return [e]
+  // A lambda body is not expanded: the server resolves the lambda argument as a list node.
+  const args = e.args.flatMap((a) => (a.k === 'lambda' ? [a] : expandUntuple(a, base, s)))
+  const node: Expr = args.some((a, i) => a !== e.args[i]) ? { ...e, args } : e
+  if (node.k !== 'fn' || node.over || node.name.toLowerCase() !== 'untuple' || node.args.length !== 1) return [node]
+  const arg = node.args[0] as Expr
+  // Type-only probe: an aggregate inside untuple (SELECT untuple(sumMap(...))) is legal,
+  // and the probe's slots are discarded.
+  const probe: Scope = base.grouped ? base : { ...base, grouped: true, slots: [] }
+  const t = bare(compile(arg, probe).type)
+  if (t.base !== 'Tuple') return [node]
+  // The old planner used the element position even for named tuple elements.
+  const named = s.version.major >= 24
+  return tupleElements(t).map((el, i) => {
+    const idx = (named && el.name) || String(i + 1)
+    return {
+      k: 'fn',
+      name: 'tupleElement',
+      args: [arg, { k: 'lit', v: idx, raw: `'${idx}'` }],
+      ...(node.alias ? { alias: `${node.alias}.${idx}` } : {}),
+    } as Expr
+  })
+}
+
 function computeWindows(slots: WindowSlot[], ctxs: Ctx[], s: Session): void {
   for (const c of ctxs) c.win = new Array(slots.length)
   slots.forEach((slot, id) => {
@@ -1053,28 +1093,22 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
     return doubled
   })
 
+  // untuple expands inside WITH aliases as well; an alias that expands to one
+  // expression is replaced, a bare untuple keeps its tuple.
+  for (const w of sel.with) {
+    if (!w.alias) continue
+    const r = expandUntuple(w, base, s)
+    if (r.length === 1 && r[0] !== w) aliases.set(w.alias, r[0] as Expr)
+  }
+
   for (const cond of [sel.prewhere, sel.where]) {
     if (!cond) continue
     const c = compile(cond, base)
     rows = rows.filter((r) => truthy(c.ev({ row: r })))
   }
 
-  // untuple(x) is a select-list transformer: it expands a tuple into one tupleElement column per element.
-  const selectItems = sel.columns
-    .flatMap((e) => expandStar(e, rel.cols))
-    .flatMap((e) => {
-      if (e.k !== 'fn' || e.name.toLowerCase() !== 'untuple' || e.args.length !== 1 || e.over) return [e]
-      const t = bare(compile(e.args[0] as Expr, base).type)
-      if (t.base !== 'Tuple') return [e]
-      return tupleElements(t).map(
-        (_, i) =>
-          ({
-            k: 'fn',
-            name: 'tupleElement',
-            args: [e.args[0] as Expr, { k: 'lit', v: String(i + 1), raw: `'${i + 1}'` }],
-          }) as Expr
-      )
-    })
+  // untuple(x) expands a tuple into one tupleElement column per element, here or nested.
+  const selectItems = sel.columns.flatMap((e) => expandStar(e, rel.cols)).flatMap((e) => expandUntuple(e, base, s))
   const groupExprs = sel.groupBy === 'ALL' ? selectItems.filter((e) => !hasAggregate(e, base)) : sel.groupBy
   const grouped = Boolean(groupExprs) || [...selectItems, sel.having, ...(sel.orderBy ?? []).map((o) => o.e)].some((e) => e && hasAggregate(e, base))
 
