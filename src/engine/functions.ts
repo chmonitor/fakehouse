@@ -53,13 +53,13 @@ import {
 import { CONSTANTS_FUNCTIONS } from './fns/constants'
 import { CONVERT_FUNCTIONS, ip6Bytes, ip6Text } from './fns/convert'
 import { DATES_FUNCTIONS } from './fns/dates'
-import { HASH_FUNCTIONS, normalizedQueryHashText } from './fns/hash'
+import { HASH_FUNCTIONS, hash128to64, normalizedQueryHashText, scalarBytesOf } from './fns/hash'
 import { MATH_FUNCTIONS } from './fns/math'
 import { checkPaths, MISC_FUNCTIONS } from './fns/misc'
 import { OBFUSCATE_FUNCTIONS } from './fns/obfuscate'
 import { POLYGON_FUNCTIONS } from './fns/polygon'
 import { S2_FUNCTIONS } from './fns/s2'
-import { SHINGLE_FUNCTIONS } from './fns/shingle'
+import { crc32c, SHINGLE_FUNCTIONS } from './fns/shingle'
 import { SIMILARITY_FUNCTIONS } from './fns/similarity'
 import { SPARSE_GRAMS_FUNCTIONS } from './fns/sparse-grams'
 import { groupsOf, normalizeQueryText, TEXT_FUNCTIONS } from './fns/text'
@@ -2108,6 +2108,166 @@ function sphereAngle(lon1: number, lat1: number, lon2: number, lat2: number): nu
   return (360 / Math.PI) * fastAsinSqrt(a)
 }
 
+// ---------------------------------------------------------------------------
+// arrayUnion: ClickHouse's hash table of unique elements, read back in cell order.
+
+const U64_MASK = (1n << 64n) - 1n
+
+/** ClickHouse's intHash64, the 64-bit MurmurHash3 finalizer (DefaultHash for numbers). */
+function intHash64(x: bigint): bigint {
+  x &= U64_MASK
+  x ^= x >> 33n
+  x = (x * 0xff51afd7ed558ccdn) & U64_MASK
+  x ^= x >> 33n
+  x = (x * 0xc4ceb9fe1a85ec53n) & U64_MASK
+  x ^= x >> 33n
+  return x
+}
+
+/** The little-endian integer a byte range spells. */
+const leBig = (b: Uint8Array, at = 0, len = b.length - at): bigint => {
+  let x = 0n
+  for (let i = len - 1; i >= 0; i--) x = (x << 8n) | BigInt(b[at + i] as number)
+  return x
+}
+
+/** CityHash's short-string path, the first half of ClickHouse's CRC32Hash. */
+function hashLessThan8(data: Uint8Array): bigint {
+  const size = data.length
+  const k2 = 0x9ae16a3b2f90404fn
+  const k3 = 0xc949d7c7509e6557n
+  if (size >= 4) {
+    const a = BigInt(leBig(data.subarray(0, 4)))
+    return hash128to64(BigInt(size) + (a << 3n), leBig(data.subarray(size - 4)))
+  }
+  if (size > 0) {
+    const y = BigInt((data[0] as number) + ((data[size >> 1] as number) << 8))
+    const z = BigInt(size + ((data[size - 1] as number) << 2))
+    let h = (y * k2) ^ (z * k3)
+    h ^= h >> 47n
+    return (h * k2) & U64_MASK
+  }
+  return k2
+}
+
+/** ClickHouse's StringRefHash on an SSE4.2 build: CRC32C over 8-byte words, short keys via CityHash. */
+function refHash(bytes: Uint8Array): bigint {
+  const n = bytes.length
+  if (n === 0) return 0n
+  if (n < 8) return hashLessThan8(bytes)
+  let res = 0xffffffff
+  let pos = 0
+  do {
+    res = crc32c(res, bytes.subarray(pos, pos + 8))
+    pos += 8
+  } while (pos + 8 < n)
+  res = crc32c(res, bytes.subarray(n - 8))
+  return BigInt(res >>> 0)
+}
+
+/** The bytes a StringRef key covers: raw string data, or the value's serialization. */
+function unionKeyBytes(v: unknown, t: CHType): Uint8Array {
+  const b = bare(t)
+  if (b.base === 'String' || b.base === 'FixedString') return stringBytes(String(v))
+  if (b.base === 'Array') return concatBytes((v as unknown[]).map((x) => unionKeyBytes(x, inner(b))))
+  if (b.base === 'Tuple') return concatBytes(tupleElements(b).map((e, i) => unionKeyBytes((v as unknown[])?.[i], e.type)))
+  if (t.base === 'Nullable') return v === null ? Uint8Array.of(1) : concatBytes([Uint8Array.of(0), unionKeyBytes(v, inner(t))])
+  return scalarBytesOf(v, b)
+}
+
+/** An exact string for a byte key (code units 0..255, so distinct bytes stay distinct). */
+const bytesKey = (b: Uint8Array): string => {
+  let s = ''
+  for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode(...b.subarray(i, i + 8192))
+  return s
+}
+
+const concatBytes = (parts: Uint8Array[]): Uint8Array => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
+  let at = 0
+  for (const p of parts) {
+    out.set(p, at)
+    at += p.length
+  }
+  return out
+}
+
+/** The types whose key is a plain number, hashed with intHash64 (NumberExecutor, DecimalExecutor, Dates). */
+const numericUnionType = (t: CHType): boolean => isNumber(t) || t.base === 'Date' || t.base === 'Date32' || t.base === 'DateTime'
+
+interface UnionCell {
+  key: string
+  value: unknown
+  hash: bigint
+}
+
+/**
+ * The ClearableHashMapWithStackMemory the server keeps per row: 64 cells to
+ * start, linear probing, and a resize (four times the cells) once it is half full.
+ */
+class UnionMap {
+  cap = 64
+  cells: (UnionCell | undefined)[] = new Array(64)
+  size = 0
+  hasZero = false
+  zeroValue: unknown = undefined
+
+  private find(hash: bigint, key: string): number {
+    let p = Number(hash & BigInt(this.cap - 1))
+    while (this.cells[p] && (this.cells[p] as UnionCell).key !== key) p = (p + 1) & (this.cap - 1)
+    return p
+  }
+
+  insert(key: string, value: unknown, hash: bigint, zero: boolean): void {
+    if (zero) {
+      if (!this.hasZero) {
+        this.hasZero = true
+        this.zeroValue = value
+        this.size++
+      }
+      return
+    }
+    const p = this.find(hash, key)
+    if (this.cells[p]) return
+    this.cells[p] = { key, value, hash }
+    this.size++
+    if (this.size > this.cap / 2) this.resize()
+  }
+
+  /** HashTable::resize: reinsert the old cells in order, then the chain tail past the old end. */
+  private resize(): void {
+    const oldCap = this.cap
+    this.cap = oldCap * 4
+    const next: (UnionCell | undefined)[] = new Array(this.cap)
+    for (let i = 0; i < oldCap; i++) next[i] = this.cells[i]
+    this.cells = next
+    const reinsert = (cell: UnionCell, from: number): void => {
+      const home = Number(cell.hash & BigInt(this.cap - 1))
+      if (home === from) return
+      const p = this.find(cell.hash, cell.key)
+      if (this.cells[p]) return
+      this.cells[p] = cell
+      this.cells[from] = undefined
+    }
+    let i = 0
+    for (; i < oldCap; i++) {
+      const cell = this.cells[i]
+      if (cell) reinsert(cell, i)
+    }
+    while (i < this.cap && this.cells[i]) {
+      reinsert(this.cells[i] as UnionCell, i)
+      i++
+    }
+  }
+
+  values(): unknown[] {
+    const out: unknown[] = []
+    if (this.hasZero) out.push(this.zeroValue)
+    for (const cell of this.cells) if (cell) out.push(cell.value)
+    return out
+  }
+}
+
 export const FUNCTIONS: Record<string, ScalarDef> = {
   // Families in their own modules; definitions below take precedence.
   ...CONSTANTS_FUNCTIONS,
@@ -3325,6 +3485,59 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
       return isArray(t) ? { base: 'Array', args: [stripNullable(inner(t))] } : t
     },
     run: (v) => uniqueValues((v[0] as unknown[]).filter((x) => x !== null)),
+  },
+  arrayUnion: {
+    ret: (a, env) => {
+      const major = Number.parseInt(env?.version ?? '', 10)
+      const nested: CHType[] = []
+      let hasDecimal = false
+      let hasNonDecimal = false
+      a.forEach((x, i) => {
+        const t = bare(x.type)
+        if (t.base !== 'Array') throw new CHError(43, `Argument ${i} for function arrayUnion must be an array but it has type ${typeToString(x.type)}`)
+        const el = inner(t)
+        // DataTypeNothing elements are skipped; a Nullable(Nothing) is kept.
+        if (el.base === 'Nothing') return
+        nested.push(el)
+        if (isDecimal(bare(el))) hasDecimal = true
+        else hasNonDecimal = true
+      })
+      // Decimal and non-decimal elements never share a supertype, and the server says so itself.
+      if (hasDecimal && hasNonDecimal) throw new CHError(43, 'Illegal types of arguments for function arrayUnion')
+      if (!nested.length) return T('Array(Nothing)')
+      const st = supertype(nested, major)
+      if (!st) throw new CHError(386, `There is no supertype for types ${nested.map(typeToString).join(', ')}`)
+      return { base: 'Array', args: [st] }
+    },
+    run: (v, _a, r) => {
+      // The set's key type is the common element type without its Nullable wrapper.
+      const t = stripNullable(inner(bare(r)))
+      const map = new UnionMap()
+      let hasNull = false
+      for (const arr of v as unknown[][]) {
+        for (const x of arr) {
+          if (x === null) {
+            hasNull = true
+            continue
+          }
+          if (numericUnionType(t)) {
+            const bytes = scalarBytesOf(x, t)
+            let h: bigint
+            if (bytes.length <= 8) h = intHash64(leBig(bytes))
+            else if (bytes.length === 16) h = intHash64(leBig(bytes, 0, 8) ^ leBig(bytes, 8, 8))
+            else h = intHash64(leBig(bytes, 0, 8) ^ leBig(bytes, 8, 8) ^ leBig(bytes, 16, 8) ^ leBig(bytes, 24, 8))
+            map.insert(`${h}|${valueKey(x)}`, x, h, toNumber(x) === 0)
+          } else {
+            const bytes = unionKeyBytes(x, t)
+            map.insert(bytesKey(bytes), x, refHash(bytes), bytes.length === 0)
+          }
+        }
+      }
+      // NULL is written once, after every value.
+      const out = map.values()
+      if (hasNull) out.push(null)
+      return out
+    },
   },
   arraySlice: {
     ret: (a) => bare((a[0] as Arg).type),
@@ -4779,6 +4992,7 @@ const LOWER = new Map(Object.keys(FUNCTIONS).map((k) => [k.toLowerCase(), k]))
  * definition. Functions that legitimately take no arguments are left out.
  */
 const ONE_OR_MORE = [
+  'arrayUnion',
   '__bitBoolMaskAnd',
   '__bitBoolMaskOr',
   'bar',

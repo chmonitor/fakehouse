@@ -68,6 +68,8 @@ export interface AggDef {
   a?: string
   /** Keeps NULL argument rows and does not make the result Nullable. */
   nullAware?: boolean
+  /** The aggregate sees argument types with their Nullable wrappers (serialization). */
+  rawArgs?: boolean
   /** Result is never Nullable even with Nullable arguments. */
   notNullable?: boolean
   /** A NULL-only argument is an error, not a NULL result. */
@@ -750,6 +752,81 @@ function uniqHLL12Count(rows: unknown[][], args: CHType[]): number {
   return regs ? hll12Count(regs) : small.size
 }
 
+// ---------------------------------------------------------------------------
+// 80-bit extended precision (x86 long double), for gini's exact rounding.
+
+interface Ld {
+  /** Significand, normalized to 64 bits (or zero), times 2^e. */
+  m: bigint
+  e: number
+}
+
+const LD_ZERO: Ld = { m: 0n, e: 0 }
+const LD_LIMIT = 512
+
+/** Round an arbitrary significand to the 64-bit extended precision, ties to even. */
+function ldRound(m: bigint, e: number): Ld {
+  if (m === 0n) return LD_ZERO
+  let x = m < 0n ? -m : m
+  const sign = m < 0n ? -1n : 1n
+  const bits = x.toString(2).length
+  if (bits > 64) {
+    const shift = bits - 64
+    const keep = x >> BigInt(shift)
+    const rem = x & ((1n << BigInt(shift)) - 1n)
+    const half = 1n << BigInt(shift - 1)
+    x = keep + (rem > half || (rem === half && (keep & 1n) === 1n) ? 1n : 0n)
+    e += shift
+    if (x === 1n << 64n) {
+      x >>= 1n
+      e += 1
+    }
+  } else if (bits < 64) {
+    x <<= BigInt(64 - bits)
+    e -= 64 - bits
+  }
+  return { m: sign * x, e }
+}
+
+/** Exact conversion of a double (the C++ toLongDouble for floating-point values). */
+function ldFromNumber(x: number): Ld {
+  if (x === 0) return LD_ZERO
+  const view = new DataView(new ArrayBuffer(8))
+  view.setFloat64(0, x, true)
+  const hi = view.getUint32(4, true)
+  const lo = view.getUint32(0, true)
+  const exp = ((hi >>> 20) & 0x7ff) - 1023
+  const frac = (BigInt(hi & 0xfffff) << 32n) | BigInt(lo)
+  const m = frac | (1n << 52n)
+  return ldRound(x < 0 ? -m : m, exp - 52)
+}
+
+function ldAdd(a: Ld, b: Ld): Ld {
+  if (a.m === 0n) return b
+  if (b.m === 0n) return a
+  if (a.e > b.e + LD_LIMIT) return a
+  if (b.e > a.e + LD_LIMIT) return b
+  const e = Math.min(a.e, b.e)
+  return ldRound((a.m << BigInt(a.e - e)) + (b.m << BigInt(b.e - e)), e)
+}
+
+const ldSub = (a: Ld, b: Ld): Ld => ldAdd(a, { m: -b.m, e: b.e })
+
+const ldMul = (a: Ld, b: Ld): Ld => (a.m === 0n || b.m === 0n ? LD_ZERO : ldRound(a.m * b.m, a.e + b.e))
+
+function ldDiv(a: Ld, b: Ld): Ld {
+  if (b.m === 0n) return LD_ZERO
+  if (a.m === 0n) return LD_ZERO
+  // Keep at least 66 quotient bits so the final rounding sees the remainder.
+  let shift = 66 + b.m.toString(2).length - a.m.toString(2).length
+  if (shift < 0) shift = 0
+  const q = ((a.m < 0n ? -a.m : a.m) << BigInt(shift)) / (b.m < 0n ? -b.m : b.m)
+  return ldRound(a.m < 0n !== b.m < 0n ? -q : q, a.e - b.e - shift)
+}
+
+/** The correctly rounded double (long double to Float64). */
+const ldToNumber = (a: Ld): number => Number(a.m) * 2 ** a.e
+
 export const AGGREGATES: Record<string, AggDef> = {
   count: { a: '?x', ret: () => U64, run: (rows) => rows.length, notNullable: true },
   sum: {
@@ -1168,13 +1245,20 @@ export const AGGREGATES: Record<string, AggDef> = {
       if (n < 2) return Number.NaN
       vals.sort((a, b) => a - b)
       const max = vals[n - 1] as number
-      if (max === 0) return Number.NaN
+      if (max === 0 || !Number.isFinite(max)) return Number.NaN
+      // The server accumulates in long double (64-bit significand), so every
+      // operation is rounded here too; a plain double sum loses the last bit.
+      const maxF = ldFromNumber(max)
+      let sum = LD_ZERO
+      for (const x of vals) sum = ldAdd(sum, ldDiv(ldFromNumber(x), maxF))
       // Adjacent differences sum the pairwise differences: sum_{i<j}(x_j - x_i) = sum_i i*(n-i)*(x_{i+1} - x_i).
-      let sum = 0
-      for (const x of vals) sum += x / max
-      let pair = 0
-      for (let i = 0; i + 1 < n; i++) pair += (((vals[i + 1] as number) - (vals[i] as number)) / max) * (i + 1) * (n - i - 1)
-      return pair / (n * sum)
+      let pair = LD_ZERO
+      for (let i = 0; i + 1 < n; i++) {
+        const diff = ldSub(ldFromNumber(vals[i + 1] as number), ldFromNumber(vals[i] as number))
+        const term = ldMul(ldMul(ldDiv(diff, maxF), ldFromNumber(i + 1)), ldFromNumber(n - i - 1))
+        pair = ldAdd(pair, term)
+      }
+      return ldToNumber(ldDiv(pair, ldMul(ldFromNumber(n), sum)))
     },
   },
   singleValueOrNull: {
@@ -1468,22 +1552,75 @@ function pairTable(rows: unknown[][]) {
   }
   return { cells, xs, ys, n: rows.length }
 }
-const entropy = (m: Map<string, number>, n: number): number => {
-  let h = 0
-  for (const c of m.values()) {
-    const p = c / n
-    h -= p * Math.log(p)
-  }
-  return h
-}
-function mutualInfo(t: ReturnType<typeof pairTable>): number {
-  let i = 0
-  for (const [x, m] of t.cells)
-    for (const [y, o] of m) {
-      const p = o / t.n
-      i += p * Math.log(p / (((t.xs.get(x) as number) / t.n) * ((t.ys.get(y) as number) / t.n)))
+/**
+ * A ClickHouse HashTable (initial degree 4, linear probing, four times the
+ * cells when half full) holding counters. theilsU reads its cells in memory
+ * order, and that order changes the last bits of the floating-point sums.
+ */
+class CrossTabMap {
+  private cap = 16
+  private cells: ({ key: bigint; n: number } | undefined)[] = new Array(16)
+  private size = 0
+  private hasZero = false
+  private zeroCount = 0
+  constructor(private readonly hash: (key: bigint) => bigint) {}
+
+  add(key: bigint): void {
+    if (key === 0n) {
+      this.hasZero = true
+      this.zeroCount++
+      return
     }
-  return i
+    const h = this.hash(key)
+    let p = Number(h & BigInt(this.cap - 1))
+    while (this.cells[p] && (this.cells[p] as { key: bigint }).key !== key) p = (p + 1) & (this.cap - 1)
+    const cell = this.cells[p]
+    if (cell) cell.n++
+    else {
+      this.cells[p] = { key, n: 1 }
+      this.size++
+      if (this.size > this.cap / 2) this.resize()
+    }
+  }
+
+  get(key: bigint): number {
+    if (key === 0n) return this.zeroCount
+    let p = Number(this.hash(key) & BigInt(this.cap - 1))
+    while (this.cells[p] && (this.cells[p] as { key: bigint }).key !== key) p = (p + 1) & (this.cap - 1)
+    return this.cells[p]?.n ?? 0
+  }
+
+  entries(): [bigint, number][] {
+    const out: [bigint, number][] = this.hasZero ? [[0n, this.zeroCount]] : []
+    for (const c of this.cells) if (c) out.push([c.key, c.n])
+    return out
+  }
+
+  private resize(): void {
+    const oldCap = this.cap
+    this.cap = oldCap * 4
+    const next: ({ key: bigint; n: number } | undefined)[] = new Array(this.cap)
+    for (let i = 0; i < oldCap; i++) next[i] = this.cells[i]
+    this.cells = next
+    const reinsert = (cell: { key: bigint; n: number }, from: number): void => {
+      const home = Number(this.hash(cell.key) & BigInt(this.cap - 1))
+      if (home === from) return
+      let p = home
+      while (this.cells[p] && this.cells[p] !== cell) p = (p + 1) & (this.cap - 1)
+      if (this.cells[p]) return
+      this.cells[p] = cell
+      this.cells[from] = undefined
+    }
+    let i = 0
+    for (; i < oldCap; i++) {
+      const cell = this.cells[i]
+      if (cell) reinsert(cell, i)
+    }
+    while (i < this.cap && this.cells[i]) {
+      reinsert(this.cells[i] as { key: bigint; n: number }, i)
+      i++
+    }
+  }
 }
 const statAgg = (f: (t: ReturnType<typeof pairTable>, env: Env) => number): AggDef => ({
   a: 'xx',
@@ -1524,10 +1661,36 @@ AGGREGATES.cramersVBiasCorrected = statAgg((t, env) => {
   const kcorr = k - (k - 1) ** 2 / (n - 1)
   return Math.sqrt(phi2corr / Math.min(kcorr - 1, rcorr - 1))
 })
-AGGREGATES.theilsU = statAgg((t, env) => {
-  const u = mutualInfo(t) / entropy(t.xs, t.n)
-  return newStats(env) ? u : -u
-})
+AGGREGATES.theilsU = {
+  a: 'xx',
+  ret: (args) => {
+    if (args.some((t) => isArray(t) || isTuple(t) || bare(t).base === 'Map')) throw new CHError(48, 'fakehouse does not implement this aggregate function')
+    return F64
+  },
+  run: (rows, _p, args, env) => {
+    const n = rows.length
+    if (n < 2) return Number.NaN
+    // The server hashes each argument's native bytes and keeps three HashMaps.
+    const ca = new CrossTabMap((k) => k)
+    const cb = new CrossTabMap((k) => k)
+    const cab = new CrossTabMap((pair) => hash128to64(pair & M64, pair >> 64n))
+    for (const r of rows) {
+      const h1 = cityHash64Bytes(scalarBytesOf(r[0], args[0] as CHType))
+      const h2 = cityHash64Bytes(scalarBytesOf(r[1], args[1] as CHType))
+      ca.add(h1)
+      cb.add(h2)
+      cab.add((h2 << 64n) | h1)
+    }
+    // The exact operation order of TheilsUData::getResult.
+    let hA = 0
+    for (const [, c] of ca.entries()) hA += (c / n) * Math.log(c / n)
+    let dep = 0
+    for (const [pair, c] of cab.entries()) dep += (c / n) * Math.log(c / cb.get(pair >> 64n))
+    dep -= hA
+    dep /= hA
+    return newStats(env) ? -dep : dep
+  },
+}
 
 // ---------------------------------------------------------------------------
 // Two-sample tests. The second argument is the sample index: 0 is one sample,
@@ -2384,32 +2547,74 @@ AGGREGATES.approx_top_count = AGGREGATES.approx_top_k as AggDef
 // ---------------------------------------------------------------------------
 // estimateCompressionRatio: serialize the values and measure the compressed size.
 
-/** The bytes Serialization::serializeBinary writes for one value. */
-function nativeBytes(v: unknown, t: CHType): number[] {
+const u64le = (x: number): number[] => {
+  const out: number[] = []
+  let v = BigInt(x)
+  for (let i = 0; i < 8; i++) {
+    out.push(Number(v & 0xffn))
+    v >>= 8n
+  }
+  return out
+}
+
+/**
+ * The bytes serializeBinaryBulkWithMultipleStreams writes for a block. Every
+ * substream shares the same output buffer, so the order matters: Array offsets
+ * first, then elements; Tuple element by element; Nullable's null map first.
+ */
+function bulkBytes(values: unknown[], t: CHType): number[] {
   if (t.base === 'Nullable') {
-    if (v === null) return [1]
-    return [0, ...nativeBytes(v, inner(t))]
+    const nulls = values.map((v) => (v === null ? 1 : 0))
+    const nested = values.map((v) => (v === null ? defaultValue(inner(t)) : v))
+    return [...nulls, ...bulkBytes(nested, inner(t))]
   }
   const b = bare(t)
-  if (b.base === 'String') {
-    const str = stringBytes(String(v))
-    return [...varUInt(str.length), ...str]
-  }
-  if (b.base === 'FixedString') return [...scalarBytesOf(v, b)]
   if (b.base === 'Array') {
-    const xs = v as unknown[]
-    return [...varUInt(xs.length), ...xs.flatMap((x) => nativeBytes(x, inner(b)))]
+    const nested: unknown[] = []
+    const sizes: number[] = []
+    for (const v of values) {
+      const xs = v as unknown[]
+      // The ArraySizes substream holds each row's length, not a running offset.
+      sizes.push(xs.length)
+      for (const x of xs) nested.push(x)
+    }
+    return [...sizes.flatMap(u64le), ...bulkBytes(nested, inner(b))]
   }
-  if (b.base === 'Map')
-    return [
-      ...varUInt((v as Map<unknown, unknown>).size),
-      ...[...(v as Map<unknown, unknown>)].flatMap(([k, x]) => [...nativeBytes(k, b.args[0] as CHType), ...nativeBytes(x, b.args[1] as CHType)]),
-    ]
   if (b.base === 'Tuple') {
     const els = tupleElements(b)
-    return els.flatMap((e, i) => nativeBytes((v as unknown[])?.[i], e.type))
+    // An empty tuple writes the text '0' per row.
+    if (!els.length) return values.map(() => 0x30)
+    return els.flatMap((e, i) =>
+      bulkBytes(
+        values.map((v) => (v as unknown[])?.[i]),
+        e.type
+      )
+    )
   }
-  return [...scalarBytesOf(v, b)]
+  if (b.base === 'Map') {
+    const keys: unknown[] = []
+    const vals: unknown[] = []
+    const sizes: number[] = []
+    for (const v of values) {
+      const m = v as Map<unknown, unknown>
+      sizes.push(m.size)
+      for (const [k, x] of m) {
+        keys.push(k)
+        vals.push(x)
+      }
+    }
+    return [...sizes.flatMap(u64le), ...bulkBytes(keys, b.args[0] as CHType), ...bulkBytes(vals, b.args[1] as CHType)]
+  }
+  if (b.base === 'String') {
+    const out: number[] = []
+    for (const v of values) {
+      const str = stringBytes(String(v))
+      out.push(...varUInt(str.length), ...str)
+    }
+    return out
+  }
+  // Single-stream types (numbers, dates, fixed strings, enums...) write one value after another.
+  return values.flatMap((v) => [...scalarBytesOf(v, b)])
 }
 
 /** LZ4_compress_default's output size, ported from the lz4.c ClickHouse vendors. */
@@ -2513,44 +2718,935 @@ function lz4CompressedSize(src: Uint8Array): number {
 /** The 25 bytes CompressedWriteBuffer adds per block: a 16-byte checksum and the codec header. */
 const COMPRESSED_BLOCK_OVERHEAD = 25
 
+// ---------------------------------------------------------------------------
+// ZSTD: the frame size ZSTD_compress2 emits at level 3, which is the default
+// codec of 26.x. Each CompressedWriteBuffer block becomes one frame.
+
+const ZSTD_PRIME4 = 2654435761
+const ZSTD_PRIME8 = 0xcf1bbcdcb7a56463n
+const zstdHighbit = (x: number): number => 31 - Math.clz32(x)
+const zsHash4 = (u: number, h: number): number => Math.imul(u >>> 0, ZSTD_PRIME4) >>> (32 - h)
+const zsHash8 = (u: bigint, h: number): number => Number(((u * ZSTD_PRIME8) & M64) >> BigInt(64 - h))
+
+interface ZSeq {
+  litLength: number
+  offBase: number
+  mlBase: number
+}
+
+/**
+ * ZSTD_compressBlock_doubleFast_noDict_generic (minMatch 4), the level-3 match
+ * finder, for one block. Returns the sequences and the literal bytes between them.
+ */
+function zstdDoubleFast(src: Uint8Array, hashLog: number, chainLog: number, minMatch: number): { seqs: ZSeq[]; lits: number[]; lastLL: number } {
+  const n = src.length
+  const rd32 = (i: number): number => (src[i] as number) | ((src[i + 1] as number) << 8) | ((src[i + 2] as number) << 16) | ((src[i + 3] as number) << 24)
+  const rd64 = (i: number): bigint => {
+    let x = 0n
+    for (let k = 7; k >= 0; k--) x = (x << 8n) | BigInt(src[i + k] ?? 0)
+    return x
+  }
+  const count = (a: number, b: number, limit: number): number => {
+    let c = 0
+    while (a + c < limit && src[a + c] === src[b + c]) c++
+    return c
+  }
+  const hashLong = new Uint32Array(1 << hashLog)
+  const hashSmall = new Uint32Array(1 << chainLog)
+  // ZSTD_hashPtr for the short table: minMatch selects the hash width.
+  const shortPrimes = [0n, 0n, 0n, 0n, 0n, 889523592379n, 227718039650203n, 58295818150454627n, ZSTD_PRIME8]
+  const hashShort = (i: number): number => {
+    if (minMatch === 4) return zsHash4(rd32(i), chainLog)
+    const u = rd64(i)
+    if (minMatch === 8) return zsHash8(u, chainLog)
+    return Number((((u << BigInt(64 - 8 * minMatch)) * (shortPrimes[minMatch] as bigint)) & M64) >> BigInt(64 - chainLog))
+  }
+  const seqs: ZSeq[] = []
+  const lits: number[] = []
+  let anchor = 0
+  // The first position is skipped: it can have no earlier match.
+  let ip = 1
+  let offset1 = 1
+  let offset2 = 4
+  const store = (litLen: number, offBase: number, matchLength: number): void => {
+    for (let i = 0; i < litLen; i++) lits.push(src[anchor + i] as number)
+    seqs.push({ litLength: litLen, offBase, mlBase: matchLength - 3 })
+  }
+  const ilimit = n - 8
+  while (true) {
+    let step = 1
+    let nextStep = ip + (1 << 8)
+    let ip1 = ip + step
+    if (ip1 > ilimit) break
+    let hl0 = zsHash8(rd64(ip), hashLog)
+    let idxl0 = hashLong[hl0] as number
+    let matchl0 = idxl0
+    let curr = 0
+    let matched = false
+    do {
+      const hs0 = hashShort(ip)
+      const idxs0 = hashSmall[hs0] as number
+      let matchs0 = idxs0
+      curr = ip
+      hashLong[hl0] = hashSmall[hs0] = curr
+      // A repeat offset match costs no offset bits.
+      if (offset1 > 0 && rd32(ip + 1 - offset1) === rd32(ip + 1)) {
+        const mLength = count(ip + 5, ip + 5 - offset1, n) + 4
+        ip++
+        store(ip - anchor, 1, mLength)
+        matched = true
+        break
+      }
+      const hl1 = zsHash8(rd64(ip1), hashLog)
+      if (idxl0 > 0 && rd64(matchl0) === rd64(ip)) {
+        let mLength = count(ip + 8, matchl0 + 8, n) + 8
+        const off = ip - matchl0
+        while (ip > anchor && matchl0 > 0 && src[ip - 1] === src[matchl0 - 1]) {
+          ip--
+          matchl0--
+          mLength++
+        }
+        offset2 = offset1
+        offset1 = off
+        if (step < 4) hashLong[hl1] = ip1
+        store(ip - anchor, off + 3, mLength)
+        matched = true
+        break
+      }
+      const idxl1 = hashLong[hl1] as number
+      let matchl1 = idxl1
+      if (idxs0 > 0 && rd32(matchs0) === rd32(ip)) {
+        if (idxl1 > 0 && rd64(matchl1) === rd64(ip1)) {
+          ip = ip1
+          let mLength = count(ip + 8, matchl1 + 8, n) + 8
+          const off = ip - matchl1
+          while (ip > anchor && matchl1 > 0 && src[ip - 1] === src[matchl1 - 1]) {
+            ip--
+            matchl1--
+            mLength++
+          }
+          offset2 = offset1
+          offset1 = off
+          if (step < 4) hashLong[hl1] = ip1
+          store(ip - anchor, off + 3, mLength)
+        } else {
+          let mLength = count(ip + 4, matchs0 + 4, n) + 4
+          const off = ip - matchs0
+          while (ip > anchor && matchs0 > 0 && src[ip - 1] === src[matchs0 - 1]) {
+            ip--
+            matchs0--
+            mLength++
+          }
+          offset2 = offset1
+          offset1 = off
+          if (step < 4) hashLong[hl1] = ip1
+          store(ip - anchor, off + 3, mLength)
+        }
+        matched = true
+        break
+      }
+      if (ip1 >= nextStep) {
+        step++
+        nextStep += 1 << 8
+      }
+      ip = ip1
+      ip1 += step
+      hl0 = hl1
+      idxl0 = idxl1
+      matchl0 = matchl1
+    } while (ip1 <= ilimit)
+    if (!matched) break
+    ip += (seqs[seqs.length - 1] as ZSeq).mlBase + 3
+    anchor = ip
+    if (ip > ilimit) continue
+    // Complementary hash insertions, then immediate repeat matches.
+    const indexToInsert = curr + 2
+    hashLong[zsHash8(rd64(indexToInsert), hashLog)] = indexToInsert
+    hashLong[zsHash8(rd64(ip - 2), hashLog)] = ip - 2
+    hashSmall[hashShort(indexToInsert)] = indexToInsert
+    hashSmall[hashShort(ip - 1)] = ip - 1
+    while (ip <= ilimit && offset2 > 0 && rd32(ip) === rd32(ip - offset2)) {
+      const rLength = count(ip + 4, ip + 4 - offset2, n) + 4
+      const tmp = offset2
+      offset2 = offset1
+      offset1 = tmp
+      hashSmall[hashShort(ip)] = ip
+      hashLong[zsHash8(rd64(ip), hashLog)] = ip
+      store(0, 1, rLength)
+      ip += rLength
+      anchor = ip
+    }
+  }
+  for (let i = anchor; i < n; i++) lits.push(src[i] as number)
+  return { seqs, lits, lastLL: n - anchor }
+}
+
+const ZSTD_LL_CODE = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23,
+  23, 23, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+]
+const ZSTD_ML_CODE = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 32, 33, 33, 34, 34, 35, 35, 36, 36,
+  36, 36, 37, 37, 37, 37, 38, 38, 38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 39, 39, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 41,
+  41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42,
+  42, 42, 42, 42, 42, 42, 42, 42,
+]
+const zstdLLcode = (l: number): number => (l > 63 ? zstdHighbit(l) + 19 : (ZSTD_LL_CODE[l] as number))
+const zstdMLcode = (m: number): number => (m > 127 ? zstdHighbit(m) + 36 : (ZSTD_ML_CODE[m] as number))
+const ZSTD_LL_BITS = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const ZSTD_ML_BITS = [
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14,
+  15, 16,
+]
+const ZSTD_LL_DEFAULT = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+const ZSTD_ML_DEFAULT = [
+  1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+  -1, -1,
+]
+const ZSTD_OF_DEFAULT = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+
+interface ZSymbolTransform {
+  deltaFindState: number
+  deltaNbBits: number
+}
+interface ZFseTable {
+  tableLog: number
+  stateTable: Uint16Array
+  symbolTT: ZSymbolTransform[]
+}
+
+/** FSE_buildCTable_wksp for a normalized count table. */
+function zstdBuildCTable(norm: number[], maxSymbolValue: number, tableLog: number): ZFseTable {
+  const tableSize = 1 << tableLog
+  const tableMask = tableSize - 1
+  const maxSV1 = maxSymbolValue + 1
+  const cumul = new Uint16Array(maxSV1 + 2)
+  const tableSymbol = new Uint8Array(tableSize)
+  let highThreshold = tableSize - 1
+  const step = (tableSize >> 1) + (tableSize >> 3) + 3
+  for (let u = 1; u <= maxSV1; u++) {
+    if (norm[u - 1] === -1) {
+      cumul[u] = cumul[u - 1]! + 1
+      tableSymbol[highThreshold--] = u - 1
+    } else cumul[u] = cumul[u - 1]! + (norm[u - 1] as number)
+  }
+  cumul[maxSV1] = tableSize + 1
+  if (highThreshold === tableSize - 1) {
+    const spread: number[] = []
+    for (let s = 0; s < maxSV1; s++) for (let i = 0; i < (norm[s] as number); i++) spread.push(s)
+    let position = 0
+    for (let s = 0; s < tableSize; s += 2) {
+      tableSymbol[(position + 0 * step) & tableMask] = spread[s] as number
+      tableSymbol[(position + 1 * step) & tableMask] = spread[s + 1] as number
+      position = (position + 2 * step) & tableMask
+    }
+  } else {
+    let position = 0
+    for (let symbol = 0; symbol < maxSV1; symbol++) {
+      const freq = norm[symbol] as number
+      for (let k = 0; k < freq; k++) {
+        tableSymbol[position] = symbol
+        position = (position + step) & tableMask
+        while (position > highThreshold) position = (position + step) & tableMask
+      }
+    }
+  }
+  const stateTable = new Uint16Array(tableSize)
+  const cum = Uint16Array.from(cumul)
+  for (let u = 0; u < tableSize; u++) {
+    const s = tableSymbol[u] as number
+    stateTable[cum[s]!] = (tableSize + u) & 0xffff
+    cum[s] = cum[s]! + 1
+  }
+  const symbolTT: ZSymbolTransform[] = []
+  let total = 0
+  for (let s = 0; s <= maxSymbolValue; s++) {
+    const f = norm[s] as number
+    if (f === 0) symbolTT[s] = { deltaNbBits: (((tableLog + 1) << 16) - (1 << tableLog)) >>> 0, deltaFindState: 0 }
+    else if (f === -1 || f === 1) {
+      symbolTT[s] = { deltaNbBits: ((tableLog << 16) - (1 << tableLog)) >>> 0, deltaFindState: total - 1 }
+      total++
+    } else {
+      const maxBitsOut = tableLog - zstdHighbit(f - 1)
+      const minStatePlus = (f << maxBitsOut) >>> 0
+      symbolTT[s] = { deltaNbBits: ((maxBitsOut << 16) - minStatePlus) >>> 0, deltaFindState: total - f }
+      total += f
+    }
+  }
+  return { tableLog, stateTable, symbolTT }
+}
+
+/** FSE_buildCTable_rle: a table with one symbol and no bits. */
+function zstdRleTable(symbol: number): ZFseTable {
+  const symbolTT: ZSymbolTransform[] = []
+  for (let i = 0; i <= symbol; i++) symbolTT[i] = { deltaNbBits: 0, deltaFindState: 0 }
+  return { tableLog: 0, stateTable: Uint16Array.from([0, 0]), symbolTT }
+}
+
+interface ZFseState {
+  value: number
+  tableLog: number
+  ct: ZFseTable
+}
+
+/** FSE_initCState2: prime the state with the last symbol of the stream. */
+function zstdInitState(ct: ZFseTable, symbol: number): ZFseState {
+  const tt = ct.symbolTT[symbol] as ZSymbolTransform
+  const nbBitsOut = Math.floor((tt.deltaNbBits + (1 << 15)) / 65536)
+  // The server computes this in signed 64-bit arithmetic; keep the shift signed.
+  const v = (BigInt(nbBitsOut) << 16n) - BigInt(tt.deltaNbBits)
+  const idx = (v >> BigInt(nbBitsOut)) + BigInt(tt.deltaFindState)
+  return { value: ct.stateTable[Number(idx)] as number, tableLog: ct.tableLog, ct }
+}
+
+/** FSE_encodeSymbol: returns the bits this symbol writes and advances the state. */
+function zstdEncodeSymbol(st: ZFseState, symbol: number): number {
+  const tt = st.ct.symbolTT[symbol] as ZSymbolTransform
+  const nbBitsOut = Math.floor((st.value + tt.deltaNbBits) / 65536)
+  st.value = st.ct.stateTable[(st.value >>> nbBitsOut) + tt.deltaFindState] as number
+  return nbBitsOut
+}
+
+/** ZSTD_selectEncodingType's heuristic for strategy < lazy, plus the table bytes it writes. */
+const FSE_RTB = [0, 473195, 504333, 520860, 550000, 700000, 750000, 830000]
+
+/** FSE_minTableLog. */
+function fseMinTableLog(srcSize: number, maxSymbolValue: number): number {
+  const minBitsSrc = zstdHighbit(srcSize) + 1
+  const minBitsSymbols = zstdHighbit(maxSymbolValue) + 2
+  return Math.min(minBitsSrc, minBitsSymbols)
+}
+
+/** FSE_optimalTableLog_internal. */
+function fseOptimalTableLog(maxTableLog: number, srcSize: number, maxSymbolValue: number, minus = 1): number {
+  const maxBitsSrc = zstdHighbit(srcSize - 1) - minus
+  let tableLog = maxTableLog
+  const minBits = fseMinTableLog(srcSize, maxSymbolValue)
+  if (tableLog === 0) tableLog = 11
+  if (maxBitsSrc < tableLog) tableLog = maxBitsSrc
+  if (minBits > tableLog) tableLog = minBits
+  if (tableLog < 5) tableLog = 5
+  if (tableLog > 12) tableLog = 12
+  return tableLog
+}
+
+/** FSE_normalizeM2, the fallback when the largest count would swallow the remainder. */
+function fseNormalizeM2(norm: number[], tableLog: number, count: number[], total0: number, maxSymbolValue: number, lowProbCount: number): void {
+  const NOT_YET = -2
+  let total = total0
+  let distributed = 0
+  const lowThreshold = total >>> tableLog
+  let lowOne = (total * 3) >>> (tableLog + 1)
+  for (let s = 0; s <= maxSymbolValue; s++) {
+    if (count[s] === 0) {
+      norm[s] = 0
+      continue
+    }
+    if ((count[s] as number) <= lowThreshold) {
+      norm[s] = lowProbCount
+      distributed++
+      total -= count[s] as number
+      continue
+    }
+    if ((count[s] as number) <= lowOne) {
+      norm[s] = 1
+      distributed++
+      total -= count[s] as number
+      continue
+    }
+    norm[s] = NOT_YET
+  }
+  let toDistribute = (1 << tableLog) - distributed
+  if (toDistribute === 0) return
+  if (total / toDistribute > lowOne) {
+    lowOne = (total * 3) / (toDistribute * 2)
+    for (let s = 0; s <= maxSymbolValue; s++)
+      if (norm[s] === NOT_YET && (count[s] as number) <= lowOne) {
+        norm[s] = 1
+        distributed++
+        total -= count[s] as number
+      }
+    toDistribute = (1 << tableLog) - distributed
+  }
+  if (distributed === maxSymbolValue + 1) {
+    let maxV = 0
+    let maxC = 0
+    for (let s = 0; s <= maxSymbolValue; s++)
+      if ((count[s] as number) > maxC) {
+        maxV = s
+        maxC = count[s] as number
+      }
+    norm[maxV] = (norm[maxV] as number) + toDistribute
+    return
+  }
+  if (total === 0) {
+    for (let s = 0; toDistribute > 0; s = (s + 1) % (maxSymbolValue + 1))
+      if ((norm[s] as number) > 0) {
+        toDistribute--
+        norm[s] = (norm[s] as number) + 1
+      }
+    return
+  }
+  const vStepLog = 62 - tableLog
+  const mid = (1n << BigInt(vStepLog - 1)) - 1n
+  const rStep = ((1n << BigInt(vStepLog)) * BigInt(toDistribute) + mid) / BigInt(total)
+  let tmpTotal = mid
+  for (let s = 0; s <= maxSymbolValue; s++) {
+    if (norm[s] === NOT_YET) {
+      const end = tmpTotal + BigInt(count[s] as number) * rStep
+      const sStart = Number(tmpTotal >> BigInt(vStepLog))
+      const sEnd = Number(end >> BigInt(vStepLog))
+      norm[s] = Math.max(1, sEnd - sStart)
+      tmpTotal = end
+    }
+  }
+}
+
+/** FSE_normalizeCount. */
+function fseNormalizeCount(tableLog: number, count: number[], total: number, maxSymbolValue: number, useLowProb: boolean): number[] {
+  const lowProbCount = useLowProb ? -1 : 1
+  const scale = BigInt(62 - tableLog)
+  const step = 2n ** 62n / BigInt(total)
+  const vStep = 2n ** BigInt(62 - tableLog - 20)
+  let stillToDistribute = 2 ** tableLog
+  let largest = 0
+  let largestP = 0
+  const lowThreshold = total >>> tableLog
+  const norm = new Array<number>(maxSymbolValue + 1).fill(0)
+  for (let s = 0; s <= maxSymbolValue; s++) {
+    if (count[s] === total) return norm
+    if (count[s] === 0) continue
+    if ((count[s] as number) <= lowThreshold) {
+      norm[s] = lowProbCount
+      stillToDistribute--
+    } else {
+      const product = BigInt(count[s] as number) * step
+      let proba = Number(product >> scale)
+      if (proba < 8) {
+        const restToBeat = vStep * BigInt(FSE_RTB[proba] as number)
+        if (product - (BigInt(proba) << scale) > restToBeat) proba++
+      }
+      if (proba > largestP) {
+        largestP = proba
+        largest = s
+      }
+      norm[s] = proba
+      stillToDistribute -= proba
+    }
+  }
+  if (-stillToDistribute >= (norm[largest] as number) >> 1) fseNormalizeM2(norm, tableLog, count, total, maxSymbolValue, lowProbCount)
+  else norm[largest] = (norm[largest] as number) + stillToDistribute
+  return norm
+}
+
+/** FSE_writeNCount_generic: the table description bytes. */
+function fseWriteNCount(normalizedCounter: number[], maxSymbolValue: number, tableLog: number): number {
+  let out = 0
+  let nbBits = tableLog + 1
+  const tableSize = 1 << tableLog
+  let remaining = tableSize + 1
+  let threshold = tableSize
+  let bitStream = 0
+  let bitCount = 0
+  let symbol = 0
+  const alphabetSize = maxSymbolValue + 1
+  let previousIs0 = false
+  bitStream += (tableLog - 5) << bitCount
+  bitCount += 4
+  while (symbol < alphabetSize && remaining > 1) {
+    if (previousIs0) {
+      let start = symbol
+      while (symbol < alphabetSize && !normalizedCounter[symbol]) symbol++
+      if (symbol === alphabetSize) break
+      while (symbol >= start + 24) {
+        start += 24
+        bitStream = (bitStream + (0xffff << bitCount)) >>> 0
+        out += 2
+        bitStream >>>= 16
+      }
+      while (symbol >= start + 3) {
+        start += 3
+        bitStream = (bitStream + (3 << bitCount)) >>> 0
+        bitCount += 2
+      }
+      bitStream = (bitStream + ((symbol - start) << bitCount)) >>> 0
+      bitCount += 2
+      if (bitCount > 16) {
+        out += 2
+        bitStream >>>= 16
+        bitCount -= 16
+      }
+    }
+    let c = normalizedCounter[symbol++] as number
+    const max = 2 * threshold - 1 - remaining
+    remaining -= c < 0 ? -c : c
+    c++
+    if (c >= threshold) c += max
+    bitStream = (bitStream + (c << bitCount)) >>> 0
+    bitCount += nbBits
+    if (c < max) bitCount--
+    previousIs0 = c === 1
+    while (remaining < threshold) {
+      nbBits--
+      threshold >>= 1
+    }
+    if (bitCount > 16) {
+      out += 2
+      bitStream >>>= 16
+      bitCount -= 16
+    }
+  }
+  return out + ((bitCount + 7) >> 3)
+}
+
+/** The bitstream size of FSE_compress_usingCTable (the bytes actually written). */
+function fseCompressedSize(ct: ZFseTable, symbols: number[]): number {
+  const n = symbols.length
+  if (n <= 2) return 0
+  const encode = (st: ZFseState, symbol: number): number => zstdEncodeSymbol(st, symbol)
+  let bits = 0
+  let ip = n
+  let c1: ZFseState
+  let c2: ZFseState
+  if (n & 1) {
+    c1 = zstdInitState(ct, symbols[--ip] as number)
+    c2 = zstdInitState(ct, symbols[--ip] as number)
+    bits += encode(c1, symbols[--ip] as number)
+  } else {
+    c2 = zstdInitState(ct, symbols[--ip] as number)
+    c1 = zstdInitState(ct, symbols[--ip] as number)
+  }
+  const rest = n - 2
+  if (rest & 2) {
+    bits += encode(c2, symbols[--ip] as number)
+    bits += encode(c1, symbols[--ip] as number)
+  }
+  while (ip > 0) {
+    bits += encode(c2, symbols[--ip] as number)
+    bits += encode(c1, symbols[--ip] as number)
+    bits += encode(c2, symbols[--ip] as number)
+    bits += encode(c1, symbols[--ip] as number)
+  }
+  bits += c2.tableLog + c1.tableLog
+  return Math.ceil((bits + 1) / 8)
+}
+
+// Huffman literals: HUF_buildCTable_wksp and the 1X/4X bitstream sizes.
+
+interface ZHufNode {
+  count: number
+  parent: number
+  byte: number
+  nbBits: number
+}
+interface ZHufElt {
+  nbBits: number
+  value: number
+}
+
+const HUF_SYMBOL_MAX = 255
+const HUF_TABLELOG_MAX = 12
+const HUF_STARTNODE = HUF_SYMBOL_MAX + 1
+const HUF_RANK_CUTOFF = 166
+
+/** HUF_getIndex: the bucket a symbol's count sorts into. */
+const hufIndex = (count: number): number => (count < HUF_RANK_CUTOFF ? count : zstdHighbit(count) + 158)
+
+/** HUF_sort: symbols by descending count, in the server's bucket order. */
+function zstdHufSort(count: number[], maxSymbolValue: number): ZHufNode[] {
+  const alphabet = maxSymbolValue + 1
+  const rank = Array.from({ length: 192 }, () => ({ base: 0, curr: 0 }))
+  for (let n = 0; n < alphabet; n++) (rank[hufIndex(count[n] as number)] as { base: number }).base++
+  for (let n = 191; n > 0; n--) {
+    ;(rank[n - 1] as { base: number }).base += (rank[n] as { base: number }).base
+    ;(rank[n - 1] as { curr: number }).curr = (rank[n - 1] as { base: number }).base
+  }
+  const nodes: ZHufNode[] = Array.from({ length: 2 * (HUF_SYMBOL_MAX + 1) }, () => ({ count: 0, parent: 0, byte: 0, nbBits: 0 }))
+  for (let n = 0; n < alphabet; n++) {
+    const c = count[n] as number
+    const pos = rank[hufIndex(c) + 1]!.curr++
+    nodes[pos + 1] = { count: c, parent: 0, byte: n, nbBits: 0 }
+  }
+  // Buckets below the cutoff hold one distinct count each; the rest are sorted.
+  for (let n = HUF_RANK_CUTOFF; n < 191; n++) {
+    const base = rank[n]!.base
+    const size = rank[n]!.curr - base
+    if (size > 1) {
+      // The real nodes start at index 1 (index 0 is the tree's barrier entry).
+      const seg = nodes.slice(base + 1, base + 1 + size)
+      hufQuickSort(seg, 0, size - 1)
+      for (let i = 0; i < size; i++) nodes[base + 1 + i] = seg[i] as ZHufNode
+    }
+  }
+  return nodes
+}
+
+function hufInsertionSort(a: ZHufNode[], low: number, high: number): void {
+  for (let i = low + 1; i <= high; i++) {
+    const key = a[i] as ZHufNode
+    let j = i - 1
+    while (j >= low && (a[j] as ZHufNode).count < key.count) {
+      a[j + 1] = a[j] as ZHufNode
+      j--
+    }
+    a[j + 1] = key
+  }
+}
+
+function hufQuickSort(a: ZHufNode[], low0: number, high0: number): void {
+  if (high0 - low0 < 8) {
+    hufInsertionSort(a, low0, high0)
+    return
+  }
+  let low = low0
+  let high = high0
+  while (low < high) {
+    const pivot = (a[high] as ZHufNode).count
+    let i = low - 1
+    for (let j = low; j < high; j++)
+      if ((a[j] as ZHufNode).count > pivot) {
+        i++
+        ;[a[i], a[j]] = [a[j] as ZHufNode, a[i] as ZHufNode]
+      }
+    ;[a[i + 1], a[high]] = [a[high] as ZHufNode, a[i + 1] as ZHufNode]
+    const idx = i + 1
+    if (idx - low < high - idx) {
+      hufQuickSort(a, low, idx - 1)
+      low = idx + 1
+    } else {
+      hufQuickSort(a, idx + 1, high)
+      high = idx - 1
+    }
+  }
+}
+
+/** HUF_buildTree: the unlimited-depth Huffman tree, returning the smallest non-null rank. */
+function zstdHufBuildTree(h: ZHufNode[], maxSymbolValue: number): number {
+  const at = (i: number): ZHufNode => h[i + 1] as ZHufNode
+  let nonNullRank = maxSymbolValue
+  while (at(nonNullRank).count === 0) nonNullRank--
+  let lowS = nonNullRank
+  let nodeNb = HUF_STARTNODE
+  const nodeRoot = nodeNb + lowS - 1
+  let lowN = nodeNb
+  at(nodeNb).count = at(lowS).count + at(lowS - 1).count
+  at(lowS).parent = at(lowS - 1).parent = nodeNb
+  nodeNb++
+  lowS -= 2
+  for (let n = nodeNb; n <= nodeRoot; n++) at(n).count = 1 << 30
+  h[0] = { count: 2 ** 31, parent: 0, byte: 0, nbBits: 0 }
+  while (nodeNb <= nodeRoot) {
+    const n1 = at(lowS).count < at(lowN).count ? lowS-- : lowN++
+    const n2 = at(lowS).count < at(lowN).count ? lowS-- : lowN++
+    at(nodeNb).count = at(n1).count + at(n2).count
+    at(n1).parent = at(n2).parent = nodeNb
+    nodeNb++
+  }
+  at(nodeRoot).nbBits = 0
+  for (let n = nodeRoot - 1; n >= HUF_STARTNODE; n--) at(n).nbBits = at(at(n).parent).nbBits + 1
+  for (let n = 0; n <= nonNullRank; n++) at(n).nbBits = at(at(n).parent).nbBits + 1
+  return nonNullRank
+}
+
+/** HUF_setMaxHeight: cap the tree depth and repair the rank distribution. */
+function zstdHufSetMaxHeight(h: ZHufNode[], lastNonNull: number, target: number): number {
+  const at = (i: number): ZHufNode => h[i + 1] as ZHufNode
+  const largest = at(lastNonNull).nbBits
+  if (largest <= target) return largest
+  let totalCost = 0
+  const baseCost = 1 << (largest - target)
+  let n = lastNonNull
+  while (at(n).nbBits > target) {
+    totalCost += baseCost - (1 << (largest - at(n).nbBits))
+    at(n).nbBits = target
+    n--
+  }
+  while (at(n).nbBits === target) n--
+  totalCost >>= largest - target
+  const noSymbol = 0xf0f0f0f0
+  const rankLast = new Array<number>(HUF_TABLELOG_MAX + 2).fill(noSymbol)
+  {
+    let current = target
+    for (let pos = n; pos >= 0; pos--) {
+      if (at(pos).nbBits >= current) continue
+      current = at(pos).nbBits
+      rankLast[target - current] = pos
+    }
+  }
+  while (totalCost > 0) {
+    let nBits = zstdHighbit(totalCost) + 1
+    for (; nBits > 1; nBits--) {
+      const highPos = rankLast[nBits] as number
+      const lowPos = rankLast[nBits - 1] as number
+      if (highPos === noSymbol) continue
+      if (lowPos === noSymbol) break
+      if (at(highPos).count <= 2 * at(lowPos).count) break
+    }
+    while (nBits <= HUF_TABLELOG_MAX && rankLast[nBits] === noSymbol) nBits++
+    totalCost -= 1 << (nBits - 1)
+    at(rankLast[nBits] as number).nbBits++
+    if (rankLast[nBits - 1] === noSymbol) rankLast[nBits - 1] = rankLast[nBits] as number
+    if (rankLast[nBits] === 0) rankLast[nBits] = noSymbol
+    else {
+      rankLast[nBits] = (rankLast[nBits] as number) - 1
+      if (at(rankLast[nBits] as number).nbBits !== target - nBits) rankLast[nBits] = noSymbol
+    }
+  }
+  while (totalCost < 0) {
+    if (rankLast[1] === noSymbol) {
+      while (at(n).nbBits === target) n--
+      at(n + 1).nbBits--
+      rankLast[1] = n + 1
+      totalCost++
+      continue
+    }
+    at((rankLast[1] as number) + 1).nbBits--
+    rankLast[1] = (rankLast[1] as number) + 1
+    totalCost++
+  }
+  return target
+}
+
+/** HUF_buildCTableFromTree: canonical code lengths and values per symbol. */
+function zstdHufCTableFromTree(h: ZHufNode[], nonNullRank: number, maxSymbolValue: number, maxNbBits: number): ZHufElt[] {
+  const at = (i: number): ZHufNode => h[i + 1] as ZHufNode
+  const ct: ZHufElt[] = Array.from({ length: maxSymbolValue + 1 }, () => ({ nbBits: 0, value: 0 }))
+  const nbPerRank = new Array<number>(HUF_TABLELOG_MAX + 1).fill(0)
+  const valPerRank = new Array<number>(HUF_TABLELOG_MAX + 1).fill(0)
+  for (let n = 0; n <= nonNullRank; n++) nbPerRank[at(n).nbBits] = (nbPerRank[at(n).nbBits] as number) + 1
+  let min = 0
+  for (let n = maxNbBits; n > 0; n--) {
+    valPerRank[n] = min
+    min += nbPerRank[n] as number
+    min >>= 1
+  }
+  for (let n = 0; n <= maxSymbolValue; n++) ct[at(n).byte] = { nbBits: at(n).nbBits, value: 0 }
+  for (let n = 0; n <= maxSymbolValue; n++) {
+    const el = ct[n] as ZHufElt
+    el.value = valPerRank[el.nbBits] as number
+    valPerRank[el.nbBits] = (valPerRank[el.nbBits] as number) + 1
+  }
+  return ct
+}
+
+/** HIST_count_simple: counts and the largest symbol and count. */
+function hufHist(src: number[], from: number, size: number): { count: number[]; maxSymbol: number; largest: number } {
+  const count = new Array<number>(256).fill(0)
+  for (let i = from; i < from + size; i++) count[src[i] as number] = (count[src[i] as number] as number) + 1
+  let maxSymbol = 0
+  let largest = 0
+  for (let s = 0; s < 256; s++) {
+    if (count[s]) maxSymbol = s
+    if ((count[s] as number) > largest) largest = count[s] as number
+  }
+  return { count, maxSymbol, largest }
+}
+
+/** HUF_compressWeights: the FSE-compressed weight table, or 0/1 when it is not worth it. */
+function zstdHufCompressWeights(weights: number[], maxSymbolValue: number): number {
+  const wtSize = maxSymbolValue
+  if (wtSize <= 1) return 0
+  const { count, maxSymbol, largest } = hufHist(weights, 0, wtSize)
+  if (largest === wtSize) return 1
+  if (largest === 1) return 0
+  const tableLog = fseOptimalTableLog(6, wtSize, maxSymbol, 2)
+  const norm = fseNormalizeCount(tableLog, count, wtSize, maxSymbol, false)
+  const ct = zstdBuildCTable(norm, maxSymbol, tableLog)
+  const cSize = fseCompressedSize(ct, weights)
+  if (cSize === 0) return 0
+  return fseWriteNCount(norm, maxSymbol, tableLog) + cSize
+}
+
+/** HUF_writeCTable_wksp: the weight-table header bytes. */
+function zstdHufWriteCTable(ct: ZHufElt[], maxSymbolValue: number, huffLog: number): number {
+  const weights: number[] = []
+  for (let n = 0; n < maxSymbolValue; n++) weights[n] = (ct[n] as ZHufElt).nbBits === 0 ? 0 : huffLog + 1 - (ct[n] as ZHufElt).nbBits
+  const hSize = zstdHufCompressWeights(weights, maxSymbolValue)
+  if (hSize > 1 && hSize < maxSymbolValue / 2) return hSize + 1
+  return ((maxSymbolValue + 1) >> 1) + 1
+}
+
+/** HUF_compress1X_usingCTable_internal: the stream's bytes. */
+const hufStreamSize = (ct: ZHufElt[], lits: number[], from: number, size: number): number => {
+  let bits = 0
+  for (let i = from; i < from + size; i++) bits += (ct[lits[i] as number] as ZHufElt).nbBits
+  return Math.ceil((bits + 1) / 8)
+}
+
+/** HUF_compress_internal for the first block: the compressed literals size, or 0. */
+function zstdHufCompress(lits: number[], nbSeq: number, suspectUncompressible: boolean): number {
+  const srcSize = lits.length
+  if (!srcSize) return 0
+  if (suspectUncompressible && srcSize >= 40960) {
+    const a = hufHist(lits, 0, 4096)
+    const b = hufHist(lits, srcSize - 4096, 4096)
+    if (a.largest + b.largest <= ((2 * 4096) >> 7) + 4) return 0
+  }
+  const { count, maxSymbol, largest } = hufHist(lits, 0, srcSize)
+  if (largest === srcSize) return 1
+  if (largest <= (srcSize >> 7) + 4) return 0
+  let huffLog = fseOptimalTableLog(11, srcSize, maxSymbol, 1)
+  const nodes = zstdHufSort(count, maxSymbol)
+  const nonNullRank = zstdHufBuildTree(nodes, maxSymbol)
+  huffLog = zstdHufSetMaxHeight(nodes, nonNullRank, huffLog)
+  const ct = zstdHufCTableFromTree(nodes, nonNullRank, maxSymbol, huffLog)
+  const hSize = zstdHufWriteCTable(ct, maxSymbol, huffLog)
+  if (hSize + 12 >= srcSize) return 0
+  let cSize: number
+  if (srcSize < 256) cSize = hufStreamSize(ct, lits, 0, srcSize)
+  else {
+    if (srcSize < 12) return 0
+    const segment = (srcSize + 3) >> 2
+    cSize = 6
+    for (let i = 0; i < 3; i++) cSize += hufStreamSize(ct, lits, i * segment, segment)
+    cSize += hufStreamSize(ct, lits, 3 * segment, srcSize - 3 * segment)
+  }
+  const total = hSize + cSize
+  return total >= srcSize - 1 ? 0 : total
+}
+
+function zstdChooseTable(codes: number[], norm: number[], maxCode: number, normLog: number): { ct: ZFseTable; bytes: number; compressed: boolean } {
+  const count = new Array<number>(maxCode + 1).fill(0)
+  let max = 0
+  for (const c of codes) {
+    count[c] = (count[c] as number) + 1
+    if (c > max) max = c
+  }
+  let mostFrequent = 0
+  for (const c of count) if (c > mostFrequent) mostFrequent = c
+  const defaultAllowed = maxCode === 28 ? max <= 28 : true
+  if (mostFrequent === codes.length) {
+    // Two or fewer symbols are cheaper with the default table, which writes no table bytes.
+    if (defaultAllowed && codes.length <= 2) return { ct: zstdBuildCTable(norm, maxCode, normLog), bytes: 0, compressed: false }
+    return { ct: zstdRleTable(codes[0] as number), bytes: 1, compressed: false }
+  }
+  const dynMin = (((1 << normLog) * (10 - 2)) >> 3) as number
+  if (defaultAllowed && (codes.length < dynMin || mostFrequent < codes.length >> (normLog - 1)))
+    return { ct: zstdBuildCTable(norm, maxCode, normLog), bytes: 0, compressed: false }
+  const fseLog = maxCode === 28 ? 8 : 9
+  const tableLog = fseOptimalTableLog(fseLog, codes.length, max, 2)
+  let nbSeq1 = codes.length
+  const last = codes[codes.length - 1] as number
+  if ((count[last] as number) > 1) {
+    count[last] = (count[last] as number) - 1
+    nbSeq1--
+  }
+  const normalized = fseNormalizeCount(tableLog, count, nbSeq1, max, nbSeq1 >= 2048)
+  return { ct: zstdBuildCTable(normalized, max, tableLog), bytes: fseWriteNCount(normalized, max, tableLog), compressed: true }
+}
+
+/**
+ * The size of the ZSTD frame ZSTD_compress2 writes for one block at level 3:
+ * frame header, one block header, and the block's literals and sequences.
+ * Only the parts the estimator's small inputs reach are implemented.
+ */
+function zstdFrameSize(src: Uint8Array): number {
+  const n = src.length
+  // ZSTD_getCParams(3, n, 0) after ZSTD_adjustCParams_internal.
+  const row = n <= 16384 ? [14, 14, 15, 4] : n <= 131072 ? [17, 15, 16, 5] : n <= 262144 ? [18, 16, 16, 4] : [21, 16, 17, 5]
+  let windowLog = row[0] as number
+  let chainLog = row[1] as number
+  let hashLog = row[2] as number
+  const minMatch = row[3] as number
+  const srcLog = n < 64 ? 6 : zstdHighbit(n - 1) + 1
+  if (windowLog > srcLog) windowLog = srcLog
+  if (hashLog > windowLog + 1) hashLog = windowLog + 1
+  if (chainLog > windowLog) chainLog = windowLog
+  if (windowLog < 10) windowLog = 10
+  if (n > 131072) throw new CHError(48, 'fakehouse does not implement multi-block ZSTD frames')
+  // Frame header: a single segment when the window holds the source, content size included.
+  const windowSize = 2 ** windowLog
+  const singleSegment = windowSize >= n
+  const fcsCode = n >= 256 ? (n >= 65536 + 256 ? 2 : 1) : 0
+  const frame = 4 + 1 + (singleSegment ? 0 : 1) + (fcsCode === 0 ? (singleSegment ? 1 : 0) : fcsCode === 1 ? 2 : 4)
+  const { seqs, lits } = zstdDoubleFast(src, hashLog, chainLog, minMatch)
+  const litSize = lits.length
+  const nbSeq = seqs.length
+  // ZSTD_compressLiterals: raw below 64 literals at this strategy, then Huffman if it pays.
+  const litHeader = 1 + (litSize > 31 ? 1 : 0) + (litSize > 4095 ? 1 : 0)
+  let litSection = litHeader + litSize
+  if (litSize >= 64) {
+    const cLit = zstdHufCompress(lits, nbSeq, nbSeq === 0)
+    const minGain = (litSize >> 6) + 2
+    if (cLit === 1) litSection = litHeader + 1
+    else if (cLit !== 0 && cLit < litSize - minGain) litSection = 3 + (litSize >= 1024 ? 1 : 0) + (litSize >= 16384 ? 1 : 0) + cLit
+  }
+  // Even with no sequences the server writes the nbSeq byte before returning.
+  let seqSection = 1
+  if (nbSeq > 0) {
+    const ll = seqs.map((s) => zstdLLcode(s.litLength))
+    const ml = seqs.map((s) => zstdMLcode(s.mlBase))
+    const of = seqs.map((s) => zstdHighbit(s.offBase))
+    const LL = zstdChooseTable(ll, ZSTD_LL_DEFAULT, 35, 6)
+    const OF = zstdChooseTable(of, ZSTD_OF_DEFAULT, 28, 5)
+    const ML = zstdChooseTable(ml, ZSTD_ML_DEFAULT, 52, 6)
+    // The server remembers the header size of the last compressed table.
+    let lastCountSize = 0
+    for (const table of [LL, OF, ML]) if (table.compressed) lastCountSize = table.bytes
+    let bits = 0
+    const sML = zstdInitState(ML.ct, ml[nbSeq - 1] as number)
+    const sOF = zstdInitState(OF.ct, of[nbSeq - 1] as number)
+    const sLL = zstdInitState(LL.ct, ll[nbSeq - 1] as number)
+    bits += ZSTD_LL_BITS[ll[nbSeq - 1] as number] as number
+    bits += ZSTD_ML_BITS[ml[nbSeq - 1] as number] as number
+    bits += of[nbSeq - 1] as number
+    for (let i = nbSeq - 2; i >= 0; i--) {
+      bits += zstdEncodeSymbol(sOF, of[i] as number)
+      bits += zstdEncodeSymbol(sML, ml[i] as number)
+      bits += zstdEncodeSymbol(sLL, ll[i] as number)
+      bits += ZSTD_LL_BITS[ll[i] as number] as number
+      bits += ZSTD_ML_BITS[ml[i] as number] as number
+      bits += of[i] as number
+    }
+    bits += sML.tableLog + sOF.tableLog + sLL.tableLog
+    const bitstream = Math.ceil((bits + 1) / 8)
+    // A 1.3.4 decoder bug: a 2-byte table plus a tiny bitstream is emitted raw instead.
+    if (lastCountSize && lastCountSize + bitstream < 4) return frame + 3 + n
+    seqSection = (nbSeq < 128 ? 1 : nbSeq < 0x7f00 ? 2 : 3) + 1 + LL.bytes + OF.bytes + ML.bytes + bitstream
+  }
+  const cSize = litSection + seqSection
+  // A block that does not shrink enough is stored raw.
+  if (cSize >= n - ((n >> 6) + 2)) return frame + 3 + n
+  return frame + 3 + cSize
+}
+
 /** The compressed size of one block of serialized values under the aggregate's codec. */
 function compressedSize(bytes: number[], codec: string): number {
   const data = Uint8Array.from(bytes)
-  const payload = codec === 'NONE' ? data.length : lz4CompressedSize(data)
+  const payload = codec === 'NONE' ? data.length : codec === 'ZSTD' ? zstdFrameSize(data) : lz4CompressedSize(data)
   return COMPRESSED_BLOCK_OVERHEAD + payload
 }
 
 AGGREGATES.estimateCompressionRatio = {
   a: 'x',
+  nullAware: true,
+  rawArgs: true,
   ret: (_args, params, env) => {
     if (params.length > 2) throw new CHError(47, 'Aggregate function estimateCompressionRatio accepts at most two parameters')
     for (const p of params) {
       if (typeof p !== 'string' && !(typeof p === 'number' && Number.isInteger(p) && p > 0))
         throw new CHError(47, 'Invalid parameter type for estimateCompressionRatio. Expected String (codec) and/or UInt64 (block_size_bytes)')
     }
-    // 26.x defaults to ZSTD, which fakehouse does not compress; an explicit LZ4 or NONE works.
-    const codec = (params.find((p) => typeof p === 'string') as string | undefined) ?? (Number.parseInt(env?.version ?? '', 10) >= 26 ? 'ZSTD' : 'LZ4')
-    if (codec !== 'LZ4' && codec !== 'NONE') throw new CHError(48, 'fakehouse does not implement the ZSTD codec of aggregate function estimateCompressionRatio')
+    // 26.x defaults to the ZSTD(3) server codec; an explicit codec is LZ4, NONE or ZSTD(1),
+    // and only the default ZSTD level is modelled.
+    const given = params.find((p) => typeof p === 'string') as string | undefined
+    const codec = given ?? (Number.parseInt(env?.version ?? '', 10) >= 26 ? 'ZSTD' : 'LZ4')
+    if (codec !== 'LZ4' && codec !== 'NONE' && !(codec === 'ZSTD' && given === undefined))
+      throw new CHError(48, 'fakehouse does not implement this codec of aggregate function estimateCompressionRatio')
     return F64
   },
   run: (rows, params, args, env) => {
-    const codec = (params.find((p) => typeof p === 'string') as string | undefined) ?? (Number.parseInt(env.version, 10) >= 26 ? 'ZSTD' : 'LZ4')
+    const given = params.find((p) => typeof p === 'string') as string | undefined
+    const codec = given ?? (Number.parseInt(env.version, 10) >= 26 ? 'ZSTD' : 'LZ4')
     const blockSize = params.find((p) => typeof p === 'number') ?? 1048576
-    let total = 0
+    const stream = bulkBytes(
+      rows.map((r) => r[0]),
+      args[0] as CHType
+    )
+    // CompressedWriteBuffer compresses each full buffer; a large write splits at its capacity.
     let compressed = 0
-    let block: number[] = []
-    for (const r of rows) {
-      const bytes = nativeBytes(r[0], args[0] as CHType)
-      total += bytes.length
-      // CompressedWriteBuffer flushes a block when the next write does not fit.
-      if (block.length && block.length + bytes.length > blockSize) {
-        compressed += compressedSize(block, codec)
-        block = []
-      }
-      block.push(...bytes)
-    }
-    if (block.length) compressed += compressedSize(block, codec)
-    return compressed > 0 ? total / compressed : 0
+    for (let at = 0; at < stream.length; at += blockSize) compressed += compressedSize(stream.slice(at, at + blockSize), codec)
+    return compressed > 0 ? stream.length / compressed : 0
   },
 }
 
@@ -3350,12 +4446,7 @@ export function runAggregate(r: ResolvedAgg, rows: unknown[][], params: unknown[
       if (typeToString(ret) === 'Nullable(Nothing)') return null
       const data = r.def.nullAware ? rows : rows.filter((row) => row.every((x) => x !== null))
       if (data.length === 0 && stripLC(ret).base === 'Nullable' && r.base !== 'count') return null
-      return r.def.run(
-        data,
-        params,
-        args.map((t) => stripNullable(t)),
-        env
-      )
+      return r.def.run(data, params, r.def.rawArgs ? args : args.map((t) => stripNullable(t)), env)
     }
     case 'If':
       return next(

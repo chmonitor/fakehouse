@@ -66,8 +66,9 @@ import { join } from 'node:path'
 // seeded SipHash rewrite stream),
 // then to 390 KiB for the bit-exact math functions (FastOps exp/log/sigmoid/tanh, preciseExp10,
 // glibc cbrt/erf/erfc/tgamma and musl lgamma),
-// then to 396 KiB for LLVM libc's tan in 26.10.
-const SCRIPT_GZIP_KIB = 396
+// then to 396 KiB for LLVM libc's tan in 26.10,
+// then to 404 KiB for the ZSTD block compressor (match finder, FSE and Huffman sizes).
+const SCRIPT_GZIP_KIB = 404
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -133,8 +134,9 @@ const SCRIPT_GZIP_KIB = 396
 // then to 1370 KiB for the topK state reader and obfuscateQuery's noun dictionary,
 // then to 1372 KiB for the H3 reference algorithms (CI counts a little more than a local tree),
 // then to 1404 KiB for the bit-exact math functions in src/engine/fns/precise.ts,
-// then to 1422 KiB for LLVM libc's tan (26.10): its range-reduction and sin tables and polynomial.
-const SOURCE_KIB = 1422
+// then to 1422 KiB for LLVM libc's tan (26.10): its range-reduction and sin tables and polynomial,
+// then to 1470 KiB for the ZSTD block compressor, the long-double gini and the cross-tab theilsU.
+const SOURCE_KIB = 1472
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))
