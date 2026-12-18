@@ -1301,15 +1301,60 @@ AGGREGATES.exponentialMovingAverage = {
   },
 }
 
-// groupArraySample is not computed, but its parameters are checked before the "not implemented" error.
+/**
+ * ClickHouse's pcg32_fast (mcg_xsh_rs_64_32): a 64-bit multiplicative generator
+ * whose output is the previous state through XSH-RS.
+ */
+class Pcg32Fast {
+  private state: bigint
+  constructor(seed: bigint | number) {
+    this.state = (BigInt(seed) | 3n) & M64
+  }
+  next(): number {
+    const old = this.state
+    this.state = (old * 6364136223846793005n) & M64
+    const rshift = Number(old >> 61n)
+    const x = old ^ (old >> 22n)
+    return Number((x >> BigInt(22 + rshift)) & 0xffffffffn)
+  }
+  /** A uniform value below lim, as the sampler's genRandom draws it. */
+  bounded(lim: number): number {
+    if (lim <= 0xffffffff) return this.next() % lim
+    return Number(((BigInt(this.next()) << 32n) + BigInt(this.next())) % BigInt(lim))
+  }
+}
+
+// Every unseeded groupArraySample state gets a different seed, as the server seeds each
+// from a thread-local generator. A counter keeps fakehouse deterministic; 23.3 used one
+// fixed seed for every group instead.
+let sampleSeed = 0
+
 AGGREGATES.groupArraySample = {
-  a: 'x*:1',
+  a: 'x:1',
   ret: (args, params, env, paramTypes) => {
-    // A zero max_elements is answered (with nothing); sampling itself is not computed.
+    if (params.length > 2) throw new CHError(42, 'Incorrect number of parameters for aggregate function groupArraySample, should be 1 or 2.')
     if (zeroParam('groupArraySample', params, paramTypes, env)) return { base: 'Array', args: [stripNullable(args[0] as CHType)] }
-    throw new CHError(48, 'fakehouse does not implement aggregate function groupArraySample')
+    if (params.length > 1) positive('groupArraySample', params[1])
+    return { base: 'Array', args: [stripNullable(args[0] as CHType)] }
   },
-  run: () => [],
+  run: (rows, params, _args, env) => {
+    const max = toNumber(params[0])
+    if (max === 0) return []
+    const major = Number.parseInt(env.version, 10)
+    // 23.3's sampler kept the fixed ReservoirSampler seed, so every group sampled alike.
+    const seed = params.length > 1 ? BigInt(toNumber(params[1])) : major < 24 ? 123456n : (BigInt(sampleSeed++) * 0x9e3779b97f4a7c15n) & M64
+    const rng = new Pcg32Fast(seed)
+    const out: unknown[] = []
+    for (let total = 1; total <= rows.length; total++) {
+      const v = (rows[total - 1] as unknown[])[0]
+      if (out.length < max) out.push(v)
+      else {
+        const rnd = rng.bounded(total)
+        if (rnd < max) out[rnd] = v
+      }
+    }
+    return out
+  },
 }
 
 // Contingency-table statistics: cramersV, cramersVBiasCorrected, theilsU and contingency.
@@ -1646,13 +1691,13 @@ for (const s of (
     (
       'analysisOfVariance/xx contingency/xx cramersV/xx cramersVBiasCorrected/xx mannWhitneyUTest/xx studentTTest/xx theilsU/xx ' +
       'welchTTest/xx ' +
-      'approx_top_sum/xx kolmogorovSmirnovTest/xx ' +
+      'kolmogorovSmirnovTest/xx ' +
       'retention/uuu* intervalLengthSum/xs maxIntersections/xs maxIntersectionsPosition/xs ' +
       'distinctDynamicTypes/d distinctJSONPaths/d ' +
       'distinctJSONPathsAndTypes/d groupArrayIntersect/a sumMapFiltered/mm* sumMapFilteredWithOverflow/mm* sumMapWithOverflow/mm* sumMappedArrays/mm* ' +
       'minMappedArrays/mm* maxMappedArrays/mm* lagInFrame/x*# leadInFrame/x*# row_number/x*# lag/x*# lead/x*# cume_dist/x*# percentRank/x*# ntile/x# nth_value/xx# ' +
       'nonNegativeDerivative/xx# rank/# denseRank/# deltaSumTimestamp/nx gini/n ' +
-      'estimateCompressionRatio approx_top_k  ' +
+      '' +
       '' +
       '' +
       'quantileDD/!q:1 ' +
@@ -1860,6 +1905,322 @@ AGGREGATES.histogram = {
   },
 }
 
+// ---------------------------------------------------------------------------
+// The SpaceSaving sketch behind topK, topKWeighted, approx_top_k and approx_top_sum.
+
+/** One SpaceSaving counter: the value, its estimated count and how much may be overcount. */
+interface SSCounter {
+  key: unknown
+  keyId: string
+  hash: number
+  count: number
+  error: number
+  slot: number
+}
+
+/** Before 26: the count, and on a tie the smaller error first. */
+const ssGreaterOld = (a: SSCounter, b: SSCounter): boolean => a.count > b.count || (a.count === b.count && a.error < b.error)
+/** 26.x compares count - error first, then the raw count. */
+const ssGreater26 = (a: SSCounter, b: SSCounter): boolean =>
+  a.count - a.error > b.count - b.error || (a.count - a.error === b.count - b.error && a.count > b.count)
+
+/** nextAlphaSize: six alpha cells per counter, rounded up to a power of two. */
+function alphaSize(capacity: number): number {
+  const x = capacity * 6
+  return x <= 0 ? 1 : 2 ** (Math.floor(Math.log2(x)) + 1)
+}
+
+/** StringRefHash (CRC32Hash) over a key's serialized bytes, as ClickHouse hashes String keys. */
+function crcHashString(bytes: Uint8Array): number {
+  const size = bytes.length
+  if (size === 0) return 0
+  const K2 = 0x9ae16a3b2f90404fn
+  const K3 = 0xc949d7c7509e6557n
+  const load32 = (i: number) =>
+    ((bytes[i] as number) | ((bytes[i + 1] as number) << 8) | ((bytes[i + 2] as number) << 16) | ((bytes[i + 3] as number) << 24)) >>> 0
+  const load64 = (i: number) => leValue(bytes.subarray(i, i + 8))
+  const shiftMix = (x: bigint) => x ^ (x >> 47n)
+  if (size < 8) {
+    if (size >= 4) return Number(hash128to64(BigInt(size) + (BigInt(load32(0)) << 3n), BigInt(load32(size - 4))) & 0xffffffffn)
+    const a = bytes[0] as number
+    const b = bytes[size >> 1] as number
+    const c = bytes[size - 1] as number
+    const y = BigInt(a + (b << 8))
+    const z = BigInt(size + (c << 2))
+    return Number((shiftMix(((y * K2) ^ (z * K3)) & M64) * K2) & 0xffffffffn)
+  }
+  let res = 0xffffffff
+  let pos = 0
+  do {
+    res = crc32c(res, u64Bytes(load64(pos)))
+    pos += 8
+  } while (pos + 8 < size)
+  res = crc32c(res, u64Bytes(load64(size - 8)))
+  return res >>> 0
+}
+
+/** The hash SpaceSaving indexes its alpha filter with. Only the low bits matter. */
+function ssHash(v: unknown, t: CHType): number {
+  const b = bare(t)
+  if (numericSetType(b)) {
+    // HashCRC32: the value's bytes widened to 64 bits, hashed with the hardware CRC32C.
+    const raw = leValue(scalarBytesOf(v, b)) & M64
+    return Number(crc32c(0xffffffff, u64Bytes(raw)))
+  }
+  return crcHashString(setValueBytes(v, b))
+}
+
+/** The 25.8 SpaceSaving: a sorted counter list, percolated on every insert, with eviction. */
+class SpaceSavingOld {
+  private list: SSCounter[] = []
+  private map = new Map<string, SSCounter>()
+  private alpha = new Map<number, number>()
+  private mask: number
+  constructor(
+    private capacity: number,
+    private hashOf: (v: unknown) => number
+  ) {
+    this.mask = alphaSize(capacity) - 1
+  }
+  private percolate(c: SSCounter): void {
+    while (c.slot > 0) {
+      const prev = this.list[c.slot - 1] as SSCounter
+      if (!ssGreaterOld(c, prev)) break
+      const s = prev.slot
+      prev.slot = c.slot
+      c.slot = s
+      this.list[prev.slot] = prev
+      this.list[c.slot] = c
+    }
+  }
+  private push(v: unknown, id: string, hash: number, count: number, error: number): void {
+    const c: SSCounter = { key: v, keyId: id, hash, count, error, slot: this.list.length }
+    this.list.push(c)
+    this.map.set(id, c)
+    this.percolate(c)
+  }
+  private destroyLast(): void {
+    const l = this.list.pop() as SSCounter
+    this.map.delete(l.keyId)
+  }
+  insert(v: unknown, increment = 1, error = 0): void {
+    const id = valueKey(v)
+    const hash = this.hashOf(v)
+    const c = this.map.get(id)
+    if (c) {
+      c.count += increment
+      c.error += error
+      this.percolate(c)
+      return
+    }
+    if (this.list.length < this.capacity) {
+      this.push(v, id, hash, increment, error)
+      return
+    }
+    const min = this.list[this.list.length - 1] as SSCounter
+    if (increment > min.count) {
+      this.destroyLast()
+      this.push(v, id, hash, increment, error)
+      return
+    }
+    const at = hash & this.mask
+    const alpha = this.alpha.get(at) ?? 0
+    if (alpha + increment < min.count) {
+      this.alpha.set(at, alpha + increment)
+      return
+    }
+    this.alpha.set(min.hash & this.mask, min.count)
+    this.destroyLast()
+    this.push(v, id, hash, alpha + increment, alpha + error)
+  }
+  topK(k: number): SSCounter[] {
+    return this.list.slice(0, k)
+  }
+}
+
+/**
+ * The 26.x SpaceSaving: counters are appended without eviction and the list is
+ * truncated (nth_element) whenever it reaches twice the requested capacity.
+ */
+class SpaceSavingNew {
+  private list: SSCounter[] = []
+  private map = new Map<string, SSCounter>()
+  private alpha = new Map<number, number>()
+  private mask = 0
+  private requested = -1
+  private target = 0
+  constructor(private hashOf: (v: unknown) => number) {}
+  resize(capacity: number): void {
+    if (this.requested === capacity) return
+    this.alpha = new Map()
+    this.mask = alphaSize(capacity) - 1
+    this.requested = capacity
+    this.target = Math.max(64, capacity * 2)
+  }
+  private push(v: unknown, id: string, hash: number, count: number, error: number): void {
+    const c: SSCounter = { key: v, keyId: id, hash, count, error, slot: this.list.length }
+    if (!this.map.has(id)) this.map.set(id, c)
+    this.list.push(c)
+    this.truncate(false)
+  }
+  private truncate(force: boolean): void {
+    if (this.list.length >= this.target) {
+      floydRivestSelect(this.list, 0, this.list.length - 1, this.requested, ssGreater26)
+      for (let i = this.requested; i < this.list.length; i++) {
+        const c = this.list[i] as SSCounter
+        const at = c.hash & this.mask
+        this.alpha.set(at, Math.min((this.alpha.get(at) ?? 0) + c.count - c.error, 0xffffffff))
+      }
+      this.list.length = this.requested
+      force = true
+    }
+    if (force) {
+      this.map.clear()
+      this.list.forEach((c, i) => {
+        c.slot = i
+        this.map.set(c.keyId, c)
+      })
+    }
+  }
+  insert(v: unknown, increment = 1, error = 0): void {
+    const id = valueKey(v)
+    const hash = this.hashOf(v)
+    const c = this.map.get(id)
+    if (c) {
+      c.count += increment
+      c.error += error
+      return
+    }
+    if (this.list.length < this.requested) {
+      this.push(v, id, hash, increment, error)
+      return
+    }
+    const alpha = this.alpha.get(hash & this.mask) ?? 0
+    this.push(v, id, hash, alpha + increment, alpha + error)
+  }
+  topK(k: number): SSCounter[] {
+    const copy = this.list.slice()
+    const n = Math.min(copy.length, k)
+    floydRivestPartialSort(copy, n, ssGreater26)
+    copy.length = n
+    return copy
+  }
+}
+
+/**
+ * miniselect's Floyd-Rivest selection, the nth_element ClickHouse's base/sort.h uses.
+ * k is the index that ends up in place; the elements before it are not ordered.
+ */
+function floydRivestSelect<T>(a: T[], left: number, right: number, k: number, comp: (x: T, y: T) => boolean): void {
+  while (right > left) {
+    const size = right - left
+    if (size > 600) {
+      const n = right - left + 1
+      const i = k - left + 1
+      const z = Math.log(n)
+      const s = 0.5 * Math.exp((2 * z) / 3)
+      let sd = 0.5 * Math.sqrt((z * s * (n - s)) / n)
+      if (i < n / 2) sd *= -1
+      floydRivestSelect(a, Math.max(left, Math.trunc(k - (i * s) / n + sd)), Math.min(right, Math.trunc(k + ((n - i) * s) / n + sd)), k, comp)
+    }
+    let i = left
+    let j = right
+    ;[a[left], a[k]] = [a[k] as T, a[left] as T]
+    const toSwap = comp(a[left] as T, a[right] as T)
+    if (toSwap) [a[left], a[right]] = [a[right] as T, a[left] as T]
+    // t is a reference to a slot in C++, so it reads whatever the swaps put there.
+    const tAt = toSwap ? left : right
+    const swap = (x: number, y: number) => {
+      ;[a[x], a[y]] = [a[y] as T, a[x] as T]
+    }
+    while (i < j) {
+      swap(i, j)
+      i++
+      j--
+      while (comp(a[i] as T, a[tAt] as T)) i++
+      while (comp(a[tAt] as T, a[j] as T)) j--
+    }
+    if (toSwap) [a[left], a[j]] = [a[j] as T, a[left] as T]
+    else {
+      j++
+      ;[a[right], a[j]] = [a[j] as T, a[right] as T]
+    }
+    if (j <= k) left = j + 1
+    if (k <= j) right = j - 1
+  }
+}
+
+/** libstdc++'s insertion sort, which std::sort uses for the short ranges here. */
+function insertionSort<T>(a: T[], first: number, last: number, comp: (x: T, y: T) => boolean): void {
+  for (let i = first + 1; i < last; i++) {
+    const val = a[i] as T
+    if (comp(val, a[first] as T)) {
+      for (let j = i; j > first; j--) a[j] = a[j - 1] as T
+      a[first] = val
+    } else {
+      let j = i
+      while (j > first && comp(val, a[j - 1] as T)) {
+        a[j] = a[j - 1] as T
+        j--
+      }
+      a[j] = val
+    }
+  }
+}
+
+/** miniselect's Floyd-Rivest partial sort: select the first `mid`, then sort them. */
+function floydRivestPartialSort<T>(a: T[], mid: number, comp: (x: T, y: T) => boolean): void {
+  if (!a.length || mid === 0) return
+  floydRivestSelect(a, 0, a.length - 1, mid - 1, comp)
+  insertionSort(a, 0, mid, comp)
+}
+
+/** The top-K aggregates: SpaceSaving, with counts (and errors) for the approx_ forms. */
+function topKAgg(weighted: boolean, approx: boolean): AggDef {
+  const name = approx ? (weighted ? 'approx_top_sum' : 'approx_top_k') : weighted ? 'topKWeighted' : 'topK'
+  return {
+    a: weighted ? 'xi' : 'x',
+    ret: (args, params, _env) => {
+      if (weighted && !isInt(bare(args[1] as CHType))) throw new CHError(43, `The second argument for aggregate function '${name}' must have integer type`)
+      if (params.some((p) => toNumber(p) < 1 || toNumber(p) > 0xffffff)) throw new CHError(69, `Too large parameter for aggregate function ${name}`)
+      const item = stripNullable(args[0] as CHType)
+      const counts = approx || params.some((p) => p === 'counts')
+      if (!counts) return { base: 'Array', args: [item] }
+      // 26.x prints the tuple element names; earlier versions have them too for topK 'counts'.
+      return {
+        base: 'Array',
+        args: [
+          {
+            base: 'Tuple',
+            args: [
+              { field: 'item', type: item },
+              { field: 'count', type: U64 },
+              { field: 'error', type: U64 },
+            ],
+          },
+        ],
+      }
+    },
+    run: (rows, params, args, env) => {
+      const major = Number.parseInt(env.version, 10)
+      const threshold = params.length ? toNumber(params[0]) : 10
+      // approx_top_k takes `reserved`; topK takes a load factor. Both default to three times K.
+      const reserved = params.length > 1 ? toNumber(params[1]) : threshold * 3
+      const hashOf = (v: unknown) => ssHash(v, args[0] as CHType)
+      const set = major >= 26 ? new SpaceSavingNew(hashOf) : new SpaceSavingOld(reserved, hashOf)
+      if (set instanceof SpaceSavingNew) set.resize(reserved)
+      for (const r of rows) {
+        if (weighted) set.insert(r[0], toNumber(r[1]))
+        else set.insert(r[0])
+      }
+      const counters = set.topK(threshold)
+      const counts = approx || params.some((p) => p === 'counts')
+      return counters.map((c) => (counts ? [c.key, c.count, c.error] : c.key))
+    },
+    notNullable: true,
+  }
+}
+
 /** topK and topKWeighted: the most frequent values (by count or summed weight), ties in first-seen order. */
 function topK(weighted: boolean): AggDef {
   return {
@@ -1868,7 +2229,15 @@ function topK(weighted: boolean): AggDef {
       if (params.some((p) => toNumber(p) < 1 || toNumber(p) > 0xffffff)) throw new CHError(69, 'Too large parameter for aggregate function topK')
       return { base: 'Array', args: [stripNullable(args[0] as CHType)] }
     },
-    run: (rows, [n = 10]) => {
+    run: (rows, params, args, env) => {
+      const n = params.length ? toNumber(params[0]) : 10
+      // 26.x emits the sketch's own order (a Floyd-Rivest partial sort), not a stable one.
+      if (Number.parseInt(env.version, 10) >= 26) {
+        const set = new SpaceSavingNew((v) => ssHash(v, args[0] as CHType))
+        set.resize(n * 3)
+        for (const r of rows) set.insert(r[0], weighted ? toNumber(r[1]) : 1)
+        return set.topK(n).map((c) => c.key)
+      }
       const counts = new Map<string, [unknown, number]>()
       for (const r of rows) {
         const k = valueKey(r[0])
@@ -1882,6 +2251,184 @@ function topK(weighted: boolean): AggDef {
     },
     notNullable: true,
   }
+}
+
+AGGREGATES.approx_top_k = topKAgg(false, true)
+AGGREGATES.approx_top_sum = topKAgg(true, true)
+// The server registers approx_top_count as an alias of approx_top_k.
+AGGREGATES.approx_top_count = AGGREGATES.approx_top_k as AggDef
+
+// ---------------------------------------------------------------------------
+// estimateCompressionRatio: serialize the values and measure the compressed size.
+
+/** The bytes Serialization::serializeBinary writes for one value. */
+function nativeBytes(v: unknown, t: CHType): number[] {
+  if (t.base === 'Nullable') {
+    if (v === null) return [1]
+    return [0, ...nativeBytes(v, inner(t))]
+  }
+  const b = bare(t)
+  if (b.base === 'String') {
+    const str = stringBytes(String(v))
+    return [...varUInt(str.length), ...str]
+  }
+  if (b.base === 'FixedString') return [...scalarBytesOf(v, b)]
+  if (b.base === 'Array') {
+    const xs = v as unknown[]
+    return [...varUInt(xs.length), ...xs.flatMap((x) => nativeBytes(x, inner(b)))]
+  }
+  if (b.base === 'Map')
+    return [
+      ...varUInt((v as Map<unknown, unknown>).size),
+      ...[...(v as Map<unknown, unknown>)].flatMap(([k, x]) => [...nativeBytes(k, b.args[0] as CHType), ...nativeBytes(x, b.args[1] as CHType)]),
+    ]
+  if (b.base === 'Tuple') {
+    const els = tupleElements(b)
+    return els.flatMap((e, i) => nativeBytes((v as unknown[])?.[i], e.type))
+  }
+  return [...scalarBytesOf(v, b)]
+}
+
+/** LZ4_compress_default's output size, ported from the lz4.c ClickHouse vendors. */
+function lz4CompressedSize(src: Uint8Array): number {
+  const n = src.length
+  const MINMATCH = 4
+  const MFLIMIT = 12
+  const LASTLITERALS = 5
+  const ML_MASK = 15
+  const RUN_MASK = 15
+  const read32 = (i: number): number =>
+    ((src[i] as number) | ((src[i + 1] as number) << 8) | ((src[i + 2] as number) << 16) | ((src[i + 3] as number) << 24)) >>> 0
+  const read64 = (i: number): bigint => leValue(src.subarray(i, i + 8))
+  // Small inputs use byU16 (13-bit hash of 4 bytes); larger ones byU32 (12-bit hash of 5 bytes).
+  const u16 = n < 65547
+  const hash = u16
+    ? (i: number): number => Math.imul(read32(i), 2654435761) >>> 19
+    : (i: number): number => Number(((((read64(i) << 24n) & M64) * 889523592379n) & M64) >> 52n)
+  const matchLength = (a: number, b: number, limit: number): number => {
+    let c = 0
+    while (a + c < limit && src[a + c] === src[b + c]) c++
+    return c
+  }
+  let out = 0
+  let anchor = 0
+  const table = u16 ? new Uint16Array(8192) : new Uint32Array(4096)
+  const iend = n
+  const mflimitPlusOne = iend - MFLIMIT + 1
+  const matchlimit = iend - LASTLITERALS
+
+  const body = (): void => {
+    if (n < MFLIMIT + 1) return
+    table[hash(0)] = 0
+    let ip = 1
+    let forwardH = hash(ip)
+    for (;;) {
+      // Find a match.
+      let matchIndex = 0
+      let forwardIp = ip
+      let step = 1
+      let searchMatchNb = 1 << 6
+      for (;;) {
+        const h = forwardH
+        ip = forwardIp
+        forwardIp += step
+        step = searchMatchNb++ >> 6
+        if (forwardIp > mflimitPlusOne) return
+        matchIndex = table[h] as number
+        forwardH = hash(forwardIp)
+        table[h] = ip
+        // A match further than the 16-bit offset limit is unusable.
+        if (!u16 && matchIndex + 65535 < ip) continue
+        if (read32(matchIndex) === read32(ip)) break
+      }
+      // Catch up.
+      let match = matchIndex
+      if (match > 0 && src[ip - 1] === src[match - 1]) {
+        do {
+          ip--
+          match--
+        } while (ip > anchor && match > 0 && src[ip - 1] === src[match - 1])
+      }
+      // Encode literals.
+      const litLength = ip - anchor
+      out++ // token
+      out += litLength
+      if (litLength >= RUN_MASK) out += 1 + Math.floor((litLength - RUN_MASK) / 255)
+      // Sequences.
+      for (;;) {
+        out += 2 // offset
+        let matchCode = matchLength(ip + MINMATCH, match + MINMATCH, matchlimit)
+        ip += matchCode + MINMATCH
+        if (matchCode >= ML_MASK) {
+          matchCode -= ML_MASK
+          out += Math.floor(matchCode / 255) + 1
+        }
+        anchor = ip
+        if (ip >= mflimitPlusOne) return
+        table[hash(ip - 2)] = ip - 2
+        const h = hash(ip)
+        const current = ip
+        matchIndex = table[h] as number
+        table[h] = current
+        if ((u16 || matchIndex + 65535 >= current) && read32(matchIndex) === read32(ip)) {
+          out++ // the token of the next sequence, with no literals
+          match = matchIndex
+          continue
+        }
+        forwardH = hash(++ip)
+        break
+      }
+    }
+  }
+  body()
+  // Last literals.
+  const lastRun = iend - anchor
+  out += lastRun + 1 + (lastRun >= RUN_MASK ? 1 + Math.floor((lastRun - RUN_MASK) / 255) : 0)
+  return out
+}
+
+/** The 25 bytes CompressedWriteBuffer adds per block: a 16-byte checksum and the codec header. */
+const COMPRESSED_BLOCK_OVERHEAD = 25
+
+/** The compressed size of one block of serialized values under the aggregate's codec. */
+function compressedSize(bytes: number[], codec: string): number {
+  const data = Uint8Array.from(bytes)
+  const payload = codec === 'NONE' ? data.length : lz4CompressedSize(data)
+  return COMPRESSED_BLOCK_OVERHEAD + payload
+}
+
+AGGREGATES.estimateCompressionRatio = {
+  a: 'x',
+  ret: (_args, params, env) => {
+    if (params.length > 2) throw new CHError(47, 'Aggregate function estimateCompressionRatio accepts at most two parameters')
+    for (const p of params) {
+      if (typeof p !== 'string' && !(typeof p === 'number' && Number.isInteger(p) && p > 0))
+        throw new CHError(47, 'Invalid parameter type for estimateCompressionRatio. Expected String (codec) and/or UInt64 (block_size_bytes)')
+    }
+    // 26.x defaults to ZSTD, which fakehouse does not compress; an explicit LZ4 or NONE works.
+    const codec = (params.find((p) => typeof p === 'string') as string | undefined) ?? (Number.parseInt(env?.version ?? '', 10) >= 26 ? 'ZSTD' : 'LZ4')
+    if (codec !== 'LZ4' && codec !== 'NONE') throw new CHError(48, 'fakehouse does not implement the ZSTD codec of aggregate function estimateCompressionRatio')
+    return F64
+  },
+  run: (rows, params, args, env) => {
+    const codec = (params.find((p) => typeof p === 'string') as string | undefined) ?? (Number.parseInt(env.version, 10) >= 26 ? 'ZSTD' : 'LZ4')
+    const blockSize = params.find((p) => typeof p === 'number') ?? 1048576
+    let total = 0
+    let compressed = 0
+    let block: number[] = []
+    for (const r of rows) {
+      const bytes = nativeBytes(r[0], args[0] as CHType)
+      total += bytes.length
+      // CompressedWriteBuffer flushes a block when the next write does not fit.
+      if (block.length && block.length + bytes.length > blockSize) {
+        compressed += compressedSize(block, codec)
+        block = []
+      }
+      block.push(...bytes)
+    }
+    if (block.length) compressed += compressedSize(block, codec)
+    return compressed > 0 ? total / compressed : 0
+  },
 }
 
 /** groupArrayMovingSum and groupArrayMovingAvg over a window of the last N values (all of them by default). */
