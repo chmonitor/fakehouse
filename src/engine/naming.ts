@@ -137,7 +137,7 @@ export function exprNameInlined(e: Expr, aliases: Map<string, Expr>): string {
       const saved = x.params.map((p) => [p, shadow.has(p)] as const)
       for (const p of x.params) shadow.add(p)
       try {
-        return nameOf(x, go, true)
+        return nameOf(x, go, true, resolve)
       } finally {
         for (const [p, had] of saved) if (!had) shadow.delete(p)
       }
@@ -155,17 +155,20 @@ export function exprNameInlined(e: Expr, aliases: Map<string, Expr>): string {
         }
       }
     }
-    return nameOf(x, go, true)
+    return nameOf(x, go, true, resolve)
   }
   const top = e.k === 'fn' ? rewriteAgg(e) : null
   if (top) return top
   return e.k === 'fn' && /^if$/i.test(e.name) && e.args.length === 3 && e.args[0]?.k === 'lit' && e.args[0].v !== null ? go(e) : nameOf(e, go, true)
 }
 
-function nameOf(e: Expr, sub: (e: Expr) => string, old = false): string {
+function nameOf(e: Expr, sub: (e: Expr) => string, old = false, resolve: (e: Expr) => Expr = (x) => x): string {
   // What the old planner treats as a literal inside an array: literals, tuple constructors and text that renders as one.
-  const litEl = (x: Expr): boolean =>
-    isLit(x) || (x.k === 'fn' && /^tuple$/i.test(x.name)) || /^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(sub(x)) || /^'.*'$/s.test(sub(x))
+  // An alias is inlined first, so `[x]` with x = [[(1., 1.)]] prints as a nested literal.
+  const litEl = (x: Expr): boolean => {
+    const y = resolve(x)
+    return isLit(y) || (y.k === 'fn' && /^tuple$/i.test(y.name)) || /^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(sub(x)) || /^'.*'$/s.test(sub(x))
+  }
   switch (e.k) {
     case 'lit':
       return lit(e.v, e.raw)

@@ -55,8 +55,10 @@ import { join } from 'node:path'
 // then to 337 KiB for the sparseGrams/sparseGramsHashes winnowing over suffix hashes,
 // then to 338 KiB for exact DateTime64 ticks (sub-second parsing, arithmetic and formatting),
 // then to 340 KiB for exact Decimal values (scaled-bigint arithmetic, casts, formatting and aggregates),
-// then to 344 KiB for the S2 geometry functions (cell ids, caps and lat/lng rectangles).
-const SCRIPT_GZIP_KIB = 344
+// then to 344 KiB for the S2 geometry functions (cell ids, caps and lat/lng rectangles),
+// then to 350 KiB for the polygon geometry functions (Boost-compatible overlay, area,
+// convex hull and predicates over rings).
+const SCRIPT_GZIP_KIB = 350
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -109,8 +111,9 @@ const SCRIPT_GZIP_KIB = 344
 // then to 1170 KiB for the sparseGrams/sparseGramsHashes winnowing over suffix hashes,
 // then to 1179 KiB for exact DateTime64 ticks (sub-second parsing, arithmetic and formatting),
 // then to 1188 KiB for exact Decimal values (scaled-bigint arithmetic, casts, formatting and aggregates),
-// then to 1212 KiB for the S2 geometry functions (cell ids, caps and lat/lng rectangles).
-const SOURCE_KIB = 1212
+// then to 1212 KiB for the S2 geometry functions (cell ids, caps and lat/lng rectangles),
+// then to 1240 KiB for the polygon geometry functions.
+const SOURCE_KIB = 1240
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))
