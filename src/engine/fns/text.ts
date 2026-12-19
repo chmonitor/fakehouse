@@ -181,16 +181,19 @@ function pad(left: boolean, utf8: boolean): ScalarDef {
 
 /** Needle positions (0-based, -1 when absent) of every needle, as literals or as regular expressions. */
 const positions = (h: string, needles: unknown[], re: boolean, ci: boolean) =>
-  (needles as string[]).map((n) => {
-    if (!re) return lower(h, ci).indexOf(lower(n, ci))
-    // Hyperscan compiles patterns as C strings (a NUL ends one) with HS_FLAG_DOTALL.
-    return h.search(rx(n.split('\0')[0] as string, ci ? 'sui' : 'su'))
-  })
+  // The server finds nothing in an empty haystack, not even an empty needle.
+  h === '' && !re
+    ? (needles as string[]).map(() => -1)
+    : (needles as string[]).map((n) => {
+        if (!re) return lower(h, ci).indexOf(lower(n, ci))
+        // Hyperscan compiles patterns as C strings (a NUL ends one) with HS_FLAG_DOTALL.
+        return h.search(rx(n.split('\0')[0] as string, ci ? 'sui' : 'su'))
+      })
 
 const multiKinds: Record<string, [CHType, (p: number[]) => unknown]> = {
   Any: [U8, (p) => (p.some((x) => x >= 0) ? 1 : 0)],
   Index: [U64, (p) => 1 + p.indexOf(Math.min(...p.filter((x) => x >= 0)))],
-  FirstPosition: [U64, (p) => 1 + Math.min(...p.filter((x) => x >= 0), -2)],
+  FirstPosition: [U64, (p) => (p.some((x) => x >= 0) ? 1 + Math.min(...p.filter((x) => x >= 0)) : 0)],
   AllIndices: [AU64, (p) => p.flatMap((x, i) => (x >= 0 ? [i + 1] : []))],
   AllPositions: [AU64, (p) => p.map((x) => x + 1)],
 }
@@ -658,10 +661,11 @@ export const TEXT_FUNCTIONS: Record<string, ScalarDef> = {
     nulls: 'skip',
     lc: false,
     ret: fixed(S),
-    run: (_v, a) => {
+    run: (_v, a, _r, env) => {
       const { type, konst } = a[0] as Arg
-      const name = columnName(type)
-      return konst && type.base !== 'LowCardinality' ? `Const(${name})` : name
+      // Before 25.0 a LowCardinality column's type name was the old ColumnLowCardinality.
+      const name = type.base === 'LowCardinality' && Number.parseInt(env.version, 10) < 25 ? 'ColumnLowCardinality' : columnName(type)
+      return konst ? `Const(${name})` : name
     },
   },
   defaultValueOfArgumentType: { args: [1, 1], nulls: 'skip', ret: (a) => (a[0] as Arg).type, run: (_v, a) => defaultValue((a[0] as Arg).type) },

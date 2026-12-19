@@ -1137,14 +1137,21 @@ DATES_FUNCTIONS.timeSlots = {
     slotArg('timeSlots', a)
     check('timeSlots', a, 1, 'num')
     check('timeSlots', a, 2, 'num')
-    return T(`Array(${typeToString(dtType(typeTimezone((a[0] as Arg).type)))})`)
+    const t = (a[0] as Arg).type
+    const tz = typeTimezone(t)
+    const p = isDateTime64(t) ? dt64Precision(t) : 0
+    return T(`Array(${typeToString(p > 0 ? T(`DateTime64(${p}${tz ? `, '${tz}'` : ''})`) : dtType(tz))})`)
   },
-  run: (v) => {
-    const size = toNumber(v[2] ?? 1800)
-    if (size === 0) throw new CHError(44, 'Third argument for function timeSlots must be greater than zero')
-    const start = Math.floor(toNumber(v[0]))
-    const out: number[] = []
-    for (let t = Math.floor(start / size) * size; t <= Math.floor((start + toNumber(v[1])) / size) * size; t += size) out.push(t)
+  run: (v, a) => {
+    // The grid is computed in the argument's own ticks, so a fractional step stays exact.
+    const p = isDateTime64((a[0] as Arg).type) ? dt64Precision((a[0] as Arg).type) : 0
+    const unit = 10 ** p
+    const ticks = v[0] instanceof DateTime64Value ? (v[0] as DateTime64Value).ticks : BigInt(Math.round(toNumber(v[0]) * unit))
+    const size = BigInt(Math.round(toNumber(v[2] ?? 1800) * unit))
+    if (size <= 0n) throw new CHError(44, 'Third argument for function timeSlots must be greater than zero')
+    const end = ticks + BigInt(Math.round(toNumber(v[1]) * unit))
+    const out: unknown[] = []
+    for (let t = floorDivBig(ticks, size) * size; t <= end; t += size) out.push(p > 0 ? new DateTime64Value(t, p) : Number(t))
     return out
   },
 }

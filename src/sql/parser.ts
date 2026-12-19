@@ -49,7 +49,12 @@ export class Parser {
     private readonly version?: ClickHouseVersion
   ) {
     // Before 25.8 a one-digit \x escape was read as a byte; since then it is a syntax error.
-    this.t = tokenize(sql, this.version !== undefined && compareVersions(this.version, parseVersion('25.8')) < 0)
+    // Typographic quotes (‘…’, “…”) read as quotes from 24.8.
+    this.t = tokenize(
+      sql,
+      this.version !== undefined && compareVersions(this.version, parseVersion('25.8')) < 0,
+      this.version !== undefined && compareVersions(this.version, parseVersion('24.8')) >= 0
+    )
     // U+2212 MINUS SIGN reads as a minus from 24.8; before that it stays an unknown token.
     if (this.atLeast(24, 8)) for (const tok of this.t) if (tok.kind === 'op' && tok.value === '−') tok.value = '-'
   }
@@ -159,11 +164,9 @@ export class Parser {
     while (this.isKw('UNION') || this.isKw('INTERSECT') || this.isKw('EXCEPT')) {
       const op = this.ident().toUpperCase()
       if (op === 'UNION') {
+        // A bare UNION is UNION DISTINCT.
         if (this.acceptKw('DISTINCT')) modes.push('DISTINCT')
-        else {
-          this.acceptKw('ALL')
-          modes.push('ALL')
-        }
+        else modes.push(this.acceptKw('ALL') ? 'ALL' : 'DISTINCT')
       } else {
         // intersect_default_mode is ALL
         const distinct = this.acceptKw('DISTINCT')
@@ -572,8 +575,13 @@ export class Parser {
   }
 
   private not(): Expr {
-    if (this.isKw('NOT') && !this.isOp('(', this.peek())) {
+    // 24.8 and 25.8 read a parenthesized operand as the function call instead of the operator.
+    const parenCall = this.version !== undefined && this.atLeast(24) && !this.atLeast(26) && this.isOp('(', this.peek())
+    if (this.isKw('NOT') && !parenCall) {
       this.i++
+      // `not()` is the function with no arguments, not the operator over an empty tuple.
+      if (this.isOp('(') && this.isOp(')', this.peek()))
+        throw new CHError(this.atLeast(26) ? 43 : 42, "Number of arguments for function not doesn't match: passed 0")
       // NOT binds looser than comparisons: NOT 0 + NOT 0 is NOT (0 + NOT 0).
       return { k: 'fn', name: 'not', args: [this.isNull()], op: true }
     }
@@ -698,7 +706,12 @@ export class Parser {
   private fullGroups(subq: Expr & { k: 'subq' }): Expr {
     const sel = subq.q.selects[0] as Select
     const total: Expr = { k: 'subq', q: { ...subq.q, selects: [{ ...sel, columns: [{ k: 'fn', name: 'count', args: [] }] }] } }
-    const grouped: Select = { ...sel, groupBy: sel.columns, having: { k: 'fn', name: 'equals', args: [{ k: 'fn', name: 'count', args: [] }, total] } }
+    const grouped: Select = {
+      ...sel,
+      // materialize() keeps an integer literal from reading as a SELECT-list position.
+      groupBy: sel.columns.map((c): Expr => ({ k: 'fn', name: 'materialize', args: [c] })),
+      having: { k: 'fn', name: 'equals', args: [{ k: 'fn', name: 'count', args: [] }, total] },
+    }
     return { k: 'subq', q: { ...subq.q, selects: [grouped] } }
   }
 

@@ -157,6 +157,62 @@ const PICKS: Record<string, Pick> = {
   },
 }
 
+/** The Timing histogram holds 1024 exact milliseconds, then 16 ms buckets up to 30 s. */
+const TIMING_BIG = (30000 - 1024) / 16
+/** intHash32<0>: a 64-bit mix, used to spread the representative of a 16 ms bucket. */
+const intHash32Salt0 = (n: number): number => {
+  const M = 0xffffffffffffffffn
+  const rotr = (x: bigint, r: bigint) => ((x >> r) | (x << (64n - r))) & M
+  let k = BigInt(n)
+  k = ((~k & M) + (k << 18n)) & M
+  k ^= rotr(k, 31n)
+  k = (k * 21n) & M
+  k ^= rotr(k, 11n)
+  k = (k + (k << 6n)) & M
+  k ^= rotr(k, 22n)
+  return Number(k & 0xffffffffn)
+}
+/** quantileTiming: exact for a few thousand values, else the histogram with randomized bucket keys. */
+const timingPick =
+  (weighted: boolean): Pick =>
+  (p, w, l) => {
+    if (!w) return Number.NaN
+    // The weighted variant skips the exact-list stage once weights pass the tiny buffer.
+    if (w < (weighted ? 32 : 5672)) {
+      const n = l < 1 ? Math.floor(l * w) : w - 1
+      let acc = 0
+      for (const [v, c] of p) {
+        acc += c
+        if (acc > n) return v
+      }
+      return at(p, p.length - 1)
+    }
+    const small = new Float64Array(1024)
+    const big = new Float64Array(TIMING_BIG)
+    for (const [v, c] of p) {
+      // Values at or above 30 s are counted but not put in a bucket, as on the server.
+      if (v < 1024) small[v] = (small[v] as number) + c
+      else if (v < 30000) {
+        const j = Math.floor((v - 1024) / 16)
+        big[j] = (big[j] as number) + c
+      }
+    }
+    const pos = Math.ceil(w * l)
+    let acc = 0
+    for (let i = 0; i < 1024; i++) {
+      if (!small[i]) continue
+      acc += small[i] as number
+      if (acc >= pos) return i
+    }
+    for (let j = 0; j < TIMING_BIG; j++) {
+      if (!big[j]) continue
+      acc += big[j] as number
+      if (acc >= pos) return (j * 16 + 1024 + (intHash32Salt0(j) % 16) - 8) & 0xffff
+    }
+    return 30000
+  }
+const PICKS_TIMING: Record<string, Pick> = { timing: timingPick(false), timingW: timingPick(true) }
+
 const f32 = new Float32Array(1)
 const u32 = new Uint32Array(f32.buffer)
 const MAPS: Record<string, (x: number) => number> = {
@@ -854,7 +910,20 @@ export const AGGREGATES: Record<string, AggDef> = {
       )
     },
   },
-  sumWithOverflow: { a: 'n', ret: (args) => bare(args[0] as CHType), run: (rows) => rows.reduce((s, r) => s + toNumber(r[0]), 0) },
+  sumWithOverflow: {
+    a: 'n',
+    ret: (args) => bare(args[0] as CHType),
+    run: (rows, _p, args) => {
+      // The accumulator is the argument's own type, so integers wrap at its width.
+      const t = bare(args[0] as CHType)
+      return isInt(t) || t.base === 'Bool'
+        ? sumWrap(
+            rows.map((r) => r[0]),
+            t
+          )
+        : rows.reduce((s, r) => s + toNumber(r[0]), 0)
+    },
+  },
   avg: {
     a: 'n',
     ret: () => F64,
@@ -1328,12 +1397,13 @@ for (const [k, v] of Object.entries({ any: 'first', anyLast: 'last' }))
 
 for (const s of (
   '/lin/f64 Deterministic/lin/f64/d Exact/idx/same ExactLow/low/same ExactHigh/high/same ExactInclusive/lin/f64 ExactExclusive/exc/f64 ExactWeighted/cum/same/w ' +
-  'Timing/idx/f32//t TimingWeighted/idx/f32/w/t TDigest/td/f32 TDigestWeighted/td/f32/w BFloat16/cum/f64//b BFloat16Weighted/cum/f64/w/b ' +
+  'Timing/timing/f32//t TimingWeighted/timingW/f32/w/t TDigest/td/f32 TDigestWeighted/td/f32/w BFloat16/cum/f64//b BFloat16Weighted/cum/f64/w/b ' +
   'InterpolatedWeighted/iw/same/w ExactWeightedInterpolated/lin/f64/w'
 ).split(' ')) {
   const [k, pick, rt, second = '', map = ''] = s.split('/') as string[]
-  AGGREGATES[`quantile${k}`] = AGGREGATES[`median${k}`] = quantileDef(PICKS[pick as string] as Pick, rt as string, second, MAPS[map], false, k === '')
-  AGGREGATES[`quantiles${k}`] = quantileDef(PICKS[pick as string] as Pick, rt as string, second, MAPS[map], true, k === '')
+  const picker = PICKS[pick as string] ?? PICKS_TIMING[pick as string]
+  AGGREGATES[`quantile${k}`] = AGGREGATES[`median${k}`] = quantileDef(picker as Pick, rt as string, second, MAPS[map], false, k === '')
+  AGGREGATES[`quantiles${k}`] = quantileDef(picker as Pick, rt as string, second, MAPS[map], true, k === '')
 }
 
 /**

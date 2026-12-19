@@ -1603,10 +1603,42 @@ const leastGreatestType = (a: Arg[], env?: Env, least = true): CHType => {
 /** A least/greatest fold; a false comparison (NULL, NaN) keeps the later argument, as the server does. */
 const leastGreatest = (least: boolean): ScalarDef => ({
   ret: (a, env) => leastGreatestType(a, env, least),
-  run: (v, a, _r, env) =>
-    Number.parseInt(env.version, 10) < 25 && a.some((x) => bare(x.type).base === 'Nothing')
-      ? null
-      : v.reduce((m, x) => (m === null ? x : x === null ? m : (least ? compareValues(m, x) < 0 : compareValues(m, x) > 0) ? m : x)),
+  run: (v, a, _r, env) => {
+    if (!v.length) throw new CHError(42, `Function ${least ? 'least' : 'greatest'} cannot be called without arguments`)
+    const legacy = Number.parseInt(env.version, 10) < 25
+    if (legacy) {
+      if (a.some((x) => bare(x.type).base === 'Nothing')) return null
+      return v.reduce((m, x) => (m === null ? x : x === null ? m : (least ? compareValues(m, x) < 0 : compareValues(m, x) > 0) ? m : x))
+    }
+    // Since 25.0 a NULL element loses against any value, whichever function compares (the
+    // direction hint flips with it), and a tie keeps the earlier argument.
+    const dir = least ? 1 : -1
+    const cmp = (x: unknown, y: unknown): number => {
+      const xn = x === null || x === undefined
+      const yn = y === null || y === undefined
+      if (xn || yn) return xn && yn ? 0 : xn ? dir : -dir
+      if (Array.isArray(x) && Array.isArray(y)) {
+        for (let i = 0; i < Math.min(x.length, y.length); i++) {
+          const c = cmp(x[i], y[i])
+          if (c) return c
+        }
+        return Math.sign(x.length - y.length)
+      }
+      if (x instanceof Map && y instanceof Map) {
+        const [ex, ey] = [[...x], [...y]]
+        for (let i = 0; i < Math.min(ex.length, ey.length); i++) {
+          const c =
+            cmp((ex[i] as [unknown, unknown])[0], (ey[i] as [unknown, unknown])[0]) || cmp((ex[i] as [unknown, unknown])[1], (ey[i] as [unknown, unknown])[1])
+          if (c) return c
+        }
+        return Math.sign(ex.length - ey.length)
+      }
+      return compareValues(x, y)
+    }
+    let best = v[0]
+    for (let i = 1; i < v.length; i++) if (dir * cmp(v[i], best) < 0) best = v[i]
+    return best
+  },
   nulls: 'skip',
 })
 
@@ -1985,8 +2017,18 @@ function keyValuePairs(name: string): ScalarDef {
   }
 }
 
-/** arrayEnumerateDenseRanked / arrayEnumerateUniqRanked over a flat array. */
+/** arrayEnumerateDenseRanked / arrayEnumerateUniqRanked: rank the elements down to `depth` levels. */
 function rankedArray(name: string, dense: boolean): ScalarDef {
+  /** How many Array levels a type has. */
+  const arrayDepth = (t: CHType): number => (isArray(t) ? 1 + arrayDepth(inner(t)) : 0)
+  /** The depth argument: a constant integer, 1 when omitted. */
+  const depthOf = (a: Arg[]): number => {
+    const x = a[1]
+    if (!x) return 1
+    const d = Number(x.value)
+    if (!Number.isInteger(d) || d < 1) throw new CHError(36, `Incorrect argument 2 of function ${name}`)
+    return d
+  }
   return {
     ret: (a, env) => {
       if (!a.length)
@@ -1995,16 +2037,29 @@ function rankedArray(name: string, dense: boolean): ScalarDef {
       if (!isArray(t) && !isNothing(t)) throw illegal(name, (a[0] as Arg).type)
       // The depth argument must be a constant.
       if (a.slice(1).some((x) => !x.konst)) throw new CHError(36, `Argument #2 of function ${name} must be a constant`)
-      return T('Array(UInt32)')
+      const d = depthOf(a)
+      const want = arrayDepth(t)
+      if (d > want) throw new CHError(36, `Incorrect argument 2 of function ${name}. Required depth '${d}' is larger than the array depth (${want})`)
+      return parseType(`${'Array('.repeat(d)}UInt32${')'.repeat(d)}`)
     },
     run: (v) => {
-      const keys = (v[0] as unknown[]).map((x) => valueKey(x))
-      if (dense) {
-        const rank = new Map<string, number>()
-        return keys.map((k) => rank.get(k) ?? rank.set(k, rank.size + 1).size)
-      }
-      const seen = new Map<string, number>()
-      return keys.map((k) => seen.set(k, (seen.get(k) ?? 0) + 1).get(k))
+      const d = Number(v[1] ?? 1)
+      // One counter per level: an element is ranked among the elements at its own level, anywhere in the array.
+      const counters = Array.from({ length: d }, () => new Map<string, number>())
+      const walk = (arr: unknown[], depth: number): unknown[] =>
+        arr.map((x) => {
+          if (depth > 1) return walk(x as unknown[], depth - 1)
+          const m = counters[depth - 1] as Map<string, number>
+          const k = valueKey(x)
+          if (dense) {
+            if (!m.has(k)) m.set(k, m.size + 1)
+            return m.get(k)
+          }
+          const n = (m.get(k) ?? 0) + 1
+          m.set(k, n)
+          return n
+        })
+      return walk(v[0] as unknown[], d)
     },
   }
 }

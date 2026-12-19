@@ -142,8 +142,11 @@ const SCRIPT_GZIP_KIB = 414
 // then to 1495 KiB for the statistics aggregates (Kolmogorov-Smirnov, Mann-Whitney, stochastic
 // regression and the 192-bit incomplete beta behind the one-sample t-test),
 // then to 1530 KiB for the bitmap functions (the small-set/roaring bitmap type, its containers
-// and portable (64-bit) serialization, and the groupBitmap aggregate's state).
-const SOURCE_KIB = 1530
+// and portable (64-bit) serialization, and the groupBitmap aggregate's state),
+// then to 1535 KiB for SQL-suite fidelity: the server's directional NULL ordering in
+// least/greatest, DateTime64 timeSlots, depth-aware ranked arrays, the quantileTiming histogram
+// and typographic quotes.
+const SOURCE_KIB = 1535
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))

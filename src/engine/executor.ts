@@ -1116,8 +1116,15 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   const final: Scope = { ...base, grouped, slots: [] }
   if (grouped) {
     const keys = (groupExprs ?? []).map((g) => {
-      if (g.k === 'lit' && typeof g.v === 'number' && Number.isInteger(g.v) && g.v >= 1 && g.v <= selectItems.length)
-        return compile(selectItems[g.v - 1] as Expr, base)
+      // An integer constant is a position in the SELECT list, negative from the end (24.1+); others are keys.
+      if (g.k === 'lit' && (typeof g.v === 'number' || typeof g.v === 'bigint') && Number.isInteger(Number(g.v))) {
+        const pos = BigInt(g.v)
+        const n = BigInt(selectItems.length)
+        if (pos < 0n && base.s.version.major < 24) return compile(g, base)
+        if (pos === 0n || (pos > 0n ? pos > n : -pos > n))
+          throw new CHError(36, `Positional argument number ${pos} is out of bounds. Expected in range [1, ${n}]`)
+        return compile(selectItems[pos > 0n ? Number(pos) - 1 : selectItems.length + Number(pos)] as Expr, base)
+      }
       return compile(g, base)
     })
     // A JSON group key is rejected before 25.

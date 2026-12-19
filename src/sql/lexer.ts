@@ -163,7 +163,7 @@ function decodeString(sql: string, start: number, quote: string, legacyHexEscape
   throw syntaxError(sql, start)
 }
 
-export function tokenize(sql: string, legacyHexEscape = false): Token[] {
+export function tokenize(sql: string, legacyHexEscape = false, unicodeQuotes = false): Token[] {
   const tokens: Token[] = []
   let i = 0
   while (i < sql.length) {
@@ -214,6 +214,15 @@ export function tokenize(sql: string, legacyHexEscape = false): Token[] {
       }
       tokens.push({ kind: 'string', value, pos: i, end: i + len, binary })
       i += len
+      continue
+    }
+    if (unicodeQuotes && (c === '‘' || c === '’' || c === '“' || c === '”')) {
+      // 24.8+ also reads typographic quotes: ‘…’ for strings, “…” for identifiers.
+      const string = c === '‘' || c === '’'
+      const close = string ? (c === '‘' ? '’' : '‘') : c === '“' ? '”' : '“'
+      const { value, end } = decodeString(sql, i, close, legacyHexEscape)
+      tokens.push({ kind: string ? 'string' : 'qident', value, pos: i, end })
+      i = end
       continue
     }
     if (c === "'") {
