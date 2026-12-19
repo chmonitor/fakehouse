@@ -87,6 +87,7 @@ import {
   DateTime64Value,
   DecimalValue,
   DynamicValue,
+  dt64Convert,
   isDynamicValue,
   parseDate,
   parseDateTime,
@@ -313,8 +314,9 @@ export function castValue(v: unknown, from: CHType, to: CHType, env: Env): unkno
     }
     if (isDate(f)) return toNumber(v) * DAY
     if (isDateTime(t)) return Math.floor(toNumber(v))
-    // A DateTime64 target keeps the exact ticks of the source number.
+    // A DateTime64 target keeps the exact ticks of a DateTime64 source and scales the rest.
     const p = dt64Precision(to)
+    if (isDateTime64(f)) return new DateTime64Value(dt64Convert(v, p, Number.parseInt(env.version, 10)), p)
     return new DateTime64Value(scaleRound(toNumber(v), p), p)
   }
   if (isDecimal(t)) {
@@ -687,6 +689,12 @@ const AGG_UNCREATABLE_BEFORE_26 = new Set([
   'materialize',
   'identity',
   'ignore',
+  // A NULL argument of the encryption family answers Nullable(Nothing).
+  'encrypt',
+  'decrypt',
+  'aes_encrypt_mysql',
+  'aes_decrypt_mysql',
+  'trydecrypt',
 ])
 /** concat propagates Nothing when every argument is Nothing-ish, and rejects a mix with a real type. */
 const nothingArgOk = (name: string, args: Compiled[]): boolean =>
@@ -1182,6 +1190,8 @@ function compileIn(e: Expr & { k: 'fn' }, sc: Scope, negate: boolean, nullSafe =
   }
   return {
     type: nullSafe ? U8 : isNothing(bare(left.type)) ? T('Nullable(Nothing)') : hasNullable(left.type) ? makeNullable(U8) : U8,
+    // The old planner does not fold IN, so `1 IN 1` stays a non-constant expression there.
+    konst: sc.s.analyzer && left.konst && (keys !== null || Boolean(dynamic?.konst)),
     ev: (c) => {
       const raw = left.ev(c)
       const v = dateToSecs && typeof raw === 'number' ? raw * DAY : raw
@@ -1264,20 +1274,27 @@ function ifSupertype(ts: CHType[], version: string): CHType | null {
 }
 
 function compileIf(conds: Compiled[], branches: Compiled[], sc: Scope): Compiled {
-  const st = ifSupertype(
-    branches.map((b) => b.type),
-    sc.s.env.version
-  )
+  // 26.x falls back to a Variant when the branches have no common type.
+  const st =
+    ifSupertype(
+      branches.map((b) => b.type),
+      sc.s.env.version
+    ) ?? (sc.s.version.major >= 26 ? variantOf(branches.map((b) => b.type)) : null)
   if (!st) {
     throw new CHError(
       386,
       `There is no supertype for types ${branches.map((b) => typeToString(b.type)).join(', ')} because some of them are String/FixedString/Enum and some of them are not`
     )
   }
-  let type = st
+  // if() never returns LowCardinality: the branches are materialized into one column.
+  let type = stripLC(st)
   if (isNothing(bare(type)) && branches.length) type = makeNullable(T('Nothing'))
   const env = sc.s.env
-  const conv = branches.map((b) => (v: unknown) => (v === null ? null : sameKind(b.type, type) ? v : castValue(v, b.type, type, env)))
+  const conv = branches.map((b) => (v: unknown) => {
+    if (v === null) return null
+    if (bare(type).base === 'Variant' && !(v instanceof VariantValue)) return new VariantValue(v, b.type)
+    return sameKind(b.type, type) ? v : castValue(v, b.type, type, env)
+  })
   return {
     type,
     ev: (c) => {
@@ -1294,7 +1311,9 @@ function sameKind(a: CHType, b: CHType): boolean {
   if (isStringType(y)) return isStringType(x) && !(x.base !== y.base && (x.base === 'FixedString' || y.base === 'FixedString'))
   if (isInt(y) || isFloat(y)) return isInt(x) || isFloat(x)
   if (isDate(y)) return isDate(x)
-  if (isDateTime(y) || isDateTime64(y)) return isDateTime(x) || isDateTime64(x)
+  // A different DateTime64 precision (or a DateTime next to a DateTime64) needs the exact conversion.
+  if (isDateTime64(y)) return isDateTime64(x) && dt64Precision(x) === dt64Precision(y)
+  if (isDateTime(y)) return isDateTime(x)
   return true
 }
 

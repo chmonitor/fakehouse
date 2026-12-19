@@ -80,7 +80,7 @@ export const CONSTANTS_FUNCTIONS: Record<string, ScalarDef> = {
   currentHandler: nullary('String', ''),
   shardCount: nullary('UInt32', 0),
   shardNum: nullary('UInt32', 0),
-  indexHint: { ret: () => T('UInt8'), run: () => 1, nulls: 'skip' },
+  indexHint: { ret: () => T('UInt8'), run: () => 1, nulls: 'skip', lc: false },
   byteSize: sizeFn(false),
   blockSerializedSize: sizeFn(true),
   arrayZipUnaligned,

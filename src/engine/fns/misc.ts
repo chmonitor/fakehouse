@@ -5,6 +5,7 @@ import {
   bare,
   type CHType,
   decimalScale,
+  defaultValue,
   dt64Precision,
   enumValues,
   hasNullable,
@@ -53,6 +54,7 @@ import {
   toEpochSeconds,
   toNumber,
   tzOffset,
+  valueKey,
 } from '../values'
 import { swapGroups } from './convert'
 import { DATES_FUNCTIONS, weekOf } from './dates'
@@ -1273,19 +1275,37 @@ function partKey(v: unknown, t: CHType): string {
 }
 
 /** dumpColumnStructure's column description: each type's column class with its row count (a Date is a UInt16 column, a Decimal(18, 3) a Decimal64). */
-function dump(t: CHType, vals: unknown[]): string {
+function dump(t: CHType, vals: unknown[], old = false): string {
   const b = bare(t)
   const n = vals.length
   const rest = (...parts: string[]) => `${b.base}(size = ${n}, ${parts.join(', ')})`
+  // A LowCardinality column is a dictionary index plus the unique dictionary values, the
+  // type's default always first (index 0).
+  if (isLowCardinality(t)) {
+    const el = inner(t)
+    const def = defaultValue(el)
+    const seen = new Set([valueKey(def)])
+    const dict = [def]
+    for (const x of vals) {
+      const k = valueKey(x)
+      if (!seen.has(k)) {
+        seen.add(k)
+        dict.push(x)
+      }
+    }
+    const [lc, unique] = old ? ['ColumnLowCardinality', 'ColumnUnique'] : ['LowCardinality', 'Unique']
+    return `${lc}(size = ${n}, UInt8(size = ${n}), ${unique}(size = ${dict.length}, ${dump(el, dict, old)}))`
+  }
   // bare() would strip the Nullable.
-  if (stripLC(t).base === 'Nullable') return `Nullable(size = ${n}, ${dump(inner(stripLC(t)), vals)}, UInt8(size = ${n}))`
-  if (b.base === 'Array') return rest(`UInt64(size = ${n})`, dump(inner(b), vals.flat()))
+  if (stripLC(t).base === 'Nullable') return `Nullable(size = ${n}, ${dump(inner(stripLC(t)), vals, old)}, UInt8(size = ${n}))`
+  if (b.base === 'Array') return rest(`UInt64(size = ${n})`, dump(inner(b), vals.flat(), old))
   if (b.base === 'Tuple')
     return rest(
       ...tupleElements(b).map((e, i) =>
         dump(
           e.type,
-          vals.map((x) => (x as unknown[])[i])
+          vals.map((x) => (x as unknown[])[i]),
+          old
         )
       )
     )
@@ -2179,9 +2199,10 @@ export const MISC_FUNCTIONS: Record<string, ScalarDef> = {
   highlightQuery: def('highlightQuery', 's', HIGHLIGHT_TYPE, (v) => highlightQueryString(v[0] as string).map((t) => [t.begin, t.end, t.type])),
   tokenizeQuery: def('tokenizeQuery', 's', TOKENIZE_TYPE, (v) => tokenizeQueryString(v[0] as string).map((t) => [t.begin, t.end, t.type])),
   dumpColumnStructure: {
-    ...def('dumpColumnStructure', '.', S, (v, a) => {
+    ...def('dumpColumnStructure', '.', S, (v, a, _r, env) => {
       const x = a[0] as Arg
-      return `${typeToString(x.type)}, ${x.konst ? `Const(size = 1, ${dump(x.type, v)})` : dump(x.type, v)}`
+      const old = Number.parseInt(env.version, 10) < 25
+      return `${typeToString(x.type)}, ${x.konst ? `Const(size = 1, ${dump(x.type, v, old)})` : dump(x.type, v, old)}`
     }),
     nulls: 'skip',
   },

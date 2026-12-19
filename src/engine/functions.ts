@@ -53,6 +53,7 @@ import {
 import { BITMAP_FUNCTIONS } from './fns/bitmap'
 import { CONSTANTS_FUNCTIONS } from './fns/constants'
 import { CONVERT_FUNCTIONS, ip6Bytes, ip6Text } from './fns/convert'
+import { CRYPTO_FUNCTIONS } from './fns/crypto'
 import { DATES_FUNCTIONS } from './fns/dates'
 import { HASH_FUNCTIONS, hash128to64, normalizedQueryHashText, scalarBytesOf } from './fns/hash'
 import { MATH_FUNCTIONS } from './fns/math'
@@ -2329,6 +2330,7 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
   ...BITMAP_FUNCTIONS,
   ...CONSTANTS_FUNCTIONS,
   ...CONVERT_FUNCTIONS,
+  ...CRYPTO_FUNCTIONS,
   ...HASH_FUNCTIONS,
   ...DATES_FUNCTIONS,
   ...TEXT_FUNCTIONS,
@@ -2427,10 +2429,17 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         if (bare(y).base === 'Nothing') return makeNullable(x)
         return supertype([x, y]) ?? F64
       }
-      const st = supertype([x, y].filter((t) => bare(t).base !== 'Nothing')) ?? F64
+      const real = [x, y].filter((t) => bare(t).base !== 'Nothing')
+      // 26.x falls back to a Variant when the two have no common type (UInt64 and Float64).
+      const st = supertype(real) ?? (Number.parseInt(env?.version ?? '', 10) >= 26 ? variantOf(real) : null) ?? F64
       return [x, y].some((t) => hasNullable(t) || bare(t).base === 'Nothing') ? makeNullable(st) : st
     },
-    run: (v) => (v[0] === null ? v[1] : Number.isFinite(toNumber(v[0])) ? v[0] : v[1]),
+    run: (v, a, r) => {
+      const pick = v[0] === null || !Number.isFinite(toNumber(v[0])) ? 1 : 0
+      const x = v[pick]
+      // A Variant result carries the type of the branch it took.
+      return bare(r).base === 'Variant' && !(x instanceof VariantValue) ? new VariantValue(x, (a[pick] as Arg).type) : x
+    },
     nulls: 'skip',
   },
   nullIf: {
@@ -2731,11 +2740,15 @@ export const FUNCTIONS: Record<string, ScalarDef> = {
         // A sub-second interval truncates a DateTime64 to the interval's own precision.
         const pm: Record<string, number> = { Nanosecond: 9, Microsecond: 6, Millisecond: 3 }
         const p = pm[kind] ?? 0
-        if (p && bare(t).base === 'DateTime64') {
-          const tz = typeTimezone(t) ?? (a[2]?.value as string)
-          return T(`DateTime64(${p}${tz ? `, '${tz}'` : ''})`)
+        if (p) {
+          if (bare(t).base === 'DateTime64') {
+            const tz = typeTimezone(t) ?? (a[2]?.value as string)
+            return T(`DateTime64(${p}${tz ? `, '${tz}'` : ''})`)
+          }
+          if (bare(t).base === 'DateTime') throw new CHError(43, 'Illegal interval kind for argument data type DateTime')
         }
-        return bare(t)
+        // A second or coarser interval truncates a DateTime64 to whole seconds.
+        return bare(t).base === 'DateTime64' ? T('DateTime') : bare(t)
       }
       if (kind === 'Day') return T('DateTime')
       throw new CHError(43, 'Illegal type of argument #2 of function toStartOfInterval')

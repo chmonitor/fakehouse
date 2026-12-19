@@ -436,16 +436,22 @@ function numericSupertype(types: CHType[]): CHType | null {
       decs.length === ts.length ? Math.max(...decs.map((t) => Number((t.args[0] as { lit: string }).lit))) : ts.some((t) => /128|256/.test(t.base)) ? 38 : 18
     return T(`Decimal(${prec}, ${scale})`)
   }
-  if (ts.some(isFloat)) {
-    const allSmall = ts.every((t) => t.base === 'Float32' || (isInt(t) && (INT_BITS[t.base] as number) <= 16))
-    return T(allSmall ? 'Float32' : 'Float64')
-  }
-  const signed = ts.some((t) => !isUnsigned(t))
+  const ints = ts.filter(isInt)
+  const signed = ints.some((t) => !isUnsigned(t))
   let bits = 0
-  for (const t of ts) {
+  for (const t of ints) {
     const b = INT_BITS[t.base] as number
     // An unsigned type mixed with signed needs the next signed size.
     bits = Math.max(bits, signed && isUnsigned(t) ? b * 2 : b)
+  }
+  if (ts.some(isFloat)) {
+    // A float exactly represents integers up to its mantissa: 24 bits for Float32, 53 for Float64.
+    if (bits > 53) return null
+    if (bits > 24) return T('Float64')
+    if (ts.some((t) => t.base === 'Float64')) return T('Float64')
+    // BFloat16 has an 8-bit mantissa; anything wider needs Float32 (or Float64 above).
+    if (ts.some((t) => t.base === 'Float32') || bits > 8) return T('Float32')
+    return T('BFloat16')
   }
   if (signed && bits > 64 && bits < 128) bits = 128
   return intType(signed, bits)
@@ -489,7 +495,9 @@ export function supertype(types: CHType[], major = 999): CHType | null {
   if (strip.every((t) => typeToString(t) === typeToString(first))) out = first
   else if (strip.every((t) => isStringType(t))) out = T('String')
   else if (strip.every((t) => isTimeLike(t))) {
-    if (strip.some(isDateTime64)) out = strip.find(isDateTime64) as CHType
+    // The finest DateTime64 wins: DateTime64(3) and DateTime64(6) are DateTime64(6).
+    const d64 = strip.filter(isDateTime64)
+    if (d64.length) out = d64.reduce((x, y) => (dt64Precision(y) > dt64Precision(x) ? y : x))
     else if (strip.some(isDateTime)) out = strip.find(isDateTime) as CHType
     else out = T('Date')
   } else if (strip.every((t) => t.base === 'Array')) {

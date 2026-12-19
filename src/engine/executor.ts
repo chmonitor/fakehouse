@@ -653,7 +653,7 @@ function arrayJoin(rel: Relation, items: Expr[], left: boolean, s: Session, alia
     const e = items[i] as Expr
     const t = bare(c.type)
     const elType = isArray(t) ? inner(t) : isMap(t) ? ({ base: 'Tuple', args: [inner(t, 0), inner(t, 1)] } as CHType) : c.type
-    const name = e.alias ?? (e.k === 'id' ? e.parts.join('.') : s.analyzer ? exprName(e) : exprNameInlined(e, aliases))
+    const name = e.alias ?? (e.k === 'id' ? e.parts.join('.') : s.analyzer ? exprName(e, aliases) : exprNameInlined(e, aliases))
     const existing = e.alias ? -1 : cols.findIndex((x) => x.name === name)
     if (existing >= 0) {
       cols[existing] = { ...(cols[existing] as Col), type: elType }
@@ -772,7 +772,7 @@ function expandStar(e: Expr, cols: Col[]): Expr[] {
     const re = new RegExp(e.re)
     return visible
       .filter(({ c }) => re.test(c.name) && !e.except?.includes(c.name))
-      .map(({ c, i }) => ({ k: 'id', parts: [`__col${i}`], alias: c.name }) as Expr)
+      .map(({ c, i }) => ({ k: 'id', parts: [`__col${i}`], alias: aliasOf(c, i) }) as Expr)
   }
   if (e.k === 'tuple' || e.k === 'array') {
     let changed = false
@@ -1222,7 +1222,22 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
       const clash = sameName > 2 || (s.analyzer && own > rel.cols.findIndex((c) => c.name === field))
       if (!clash && rel.cols.some((c) => c.quals.includes(qual))) return field
     }
-    return s.analyzer ? exprName(e) : exprNameInlined(e, selectAliases)
+    // A qualified column in an expression is named short unless its qualifier is needed:
+    // all three of a.test/b.test/c.test keep theirs, the left one of two keeps none.
+    const display = (parts: string[]): string | null => {
+      if (parts.length < 2) return null
+      const field = parts[parts.length - 1] as string
+      const qual = parts.slice(0, -1).join('.')
+      const named = rel.cols.map((c, i) => [c, i] as const).filter(([c]) => c.name === field)
+      const own = named.find(([c]) => c.quals.includes(qual))?.[1]
+      if (own === undefined) return null
+      // An earlier SELECT alias of the same name counts as an occurrence before the column.
+      const aliasFirst = selectAliases.has(field)
+      const first = aliasFirst ? -1 : (named[0] as readonly [Col, number])[1]
+      const count = named.length + (aliasFirst ? 1 : 0)
+      return count > 2 || (s.analyzer && own > first) ? null : field
+    }
+    return s.analyzer ? exprName(e, aliases, display) : exprNameInlined(e, selectAliases)
   }
   // Compile before naming: a constant if() that folds to one branch is named after it.
   const outputs = selectItems.map((e) => {

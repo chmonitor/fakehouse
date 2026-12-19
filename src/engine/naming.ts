@@ -39,7 +39,7 @@ export const setSecretArgNames = (on: boolean): void => {
 }
 
 /** encrypt/decrypt and the MySQL AES pair: every argument after the mode is secret. */
-const SECRET_FUNCTIONS = new Set(['encrypt', 'decrypt', 'aes_encrypt_mysql', 'aes_decrypt_mysql', 'tryDecrypt'])
+const SECRET_FUNCTIONS = new Set(['encrypt', 'decrypt', 'aes_encrypt_mysql', 'aes_decrypt_mysql', 'trydecrypt'])
 /** The mask ids are per query: each distinct hidden constant gets the next number, starting at 1. */
 let secretMasks = new Map<string, number>()
 let secretMaskSeq = 0
@@ -95,7 +95,9 @@ export const setAliasNames = (on: boolean): void => {
   aliasNames = on
 }
 
-const sub = (e: Expr): string => (aliasNames ? e.alias : undefined) ?? exprName(e)
+// The mask ids are per top-level name: a nested name keeps the map of the call it belongs to.
+const nameOfExpr = (e: Expr): string => nameOf(e, sub, !aliasNames)
+const sub = (e: Expr): string => (aliasNames ? e.alias : undefined) ?? nameOfExpr(e)
 
 /**
  * if() calls the compiler folded to one branch because the other one cannot be analyzed.
@@ -110,16 +112,36 @@ const isLit = (x: Expr): boolean => x.k === 'lit' || ((x.k === 'array' || x.k ==
 /** An array literal with a NULL is parsed as the array() function, so `::` does not quote it. */
 const hasNull = (x: Expr): boolean => (x.k === 'lit' ? x.v === null : (x.k === 'array' || x.k === 'tuple') && x.items.some(hasNull))
 
-export function exprName(e: Expr): string {
+/** The aliases in scope, to see through a name that stands for a constant (the analyzer resolves them). */
+let nameAliases: Map<string, Expr> = new Map()
+/** How a qualified column id is displayed: the short name unless the qualifier is needed for a clash. */
+let displayId: (parts: string[]) => string | null = () => null
+function constLike(x: Expr, depth = 0): boolean {
+  if (isLit(x)) return true
+  if (depth > 20) return false
+  if (x.k === 'id' && x.parts.length === 1) {
+    const a = nameAliases.get(x.parts[0] as string)
+    return a !== undefined && a !== x && constLike(a, depth + 1)
+  }
+  if (x.k === 'cast') return constLike(x.e, depth + 1)
+  if (x.k === 'fn') return x.args.every((y) => constLike(y, depth + 1))
+  return false
+}
+
+export function exprName(e: Expr, aliases: Map<string, Expr> = new Map(), display?: (parts: string[]) => string | null): string {
   secretMasks = new Map()
   secretMaskSeq = 0
-  return nameOf(e, sub, !aliasNames)
+  nameAliases = aliases
+  displayId = display ?? (() => null)
+  return nameOfExpr(e)
 }
 
 /** The old planner names a column by the expression with its aliases inlined. */
 export function exprNameInlined(e: Expr, aliases: Map<string, Expr>): string {
   secretMasks = new Map()
   secretMaskSeq = 0
+  displayId = () => null
+  nameAliases = new Map()
   const seen = new Set<string>()
   const shadow = new Set<string>()
   // The alias inlined at an argument, without expanding it for the caller.
@@ -197,7 +219,7 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false, resolve: (e: Exp
     case 'lit':
       return lit(e.v, e.raw)
     case 'id':
-      return e.parts.join('.')
+      return displayId(e.parts) ?? e.parts.join('.')
     case 'star':
       return '*'
     case 'columns':
@@ -303,7 +325,7 @@ function nameOf(e: Expr, sub: (e: Expr) => string, old = false, resolve: (e: Exp
       const args = e.args
         .map((x, i) => {
           // A secret constant argument (a key or IV) is named by its mask id, never by its value.
-          if (secret && i >= 1 && isLit(x)) return `[HIDDEN id: ${secretMask(sub(x))}]`
+          if (secret && i >= 1 && constLike(x)) return `[HIDDEN id: ${secretMask(sub(x))}]`
           if (i === 0 && /^arrayElement$/i.test(e.name) && x.k === 'cast' && x.e.k === 'array' && !hasNull(x.e) && x.e.items.every(isLit))
             return castName(x, sub, old, true)
           // The old planner prints a numeric string index of tupleElement as a number.

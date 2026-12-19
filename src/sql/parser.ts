@@ -244,7 +244,7 @@ export class Parser {
         } while (this.acceptOp(','))
         this.expectOp(')')
         // 23.3 reported an equal key twice in one set as a logical error.
-        if (this.before('24') && sets.some((set) => new Set(set.map(exprName)).size !== set.length))
+        if (this.before('24') && sets.some((set) => new Set(set.map((e) => exprName(e))).size !== set.length))
           throw new CHError(49, 'Aggregate function grouping sets contain duplicate keys')
         s.groupSets = sets
         // The union keeps the first occurrence order, so a mask says which keys a set groups by.
