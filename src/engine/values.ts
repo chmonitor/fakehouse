@@ -334,9 +334,14 @@ export function parseDateTime64Text(text: string, tz: string, major: number, now
         if (dm) {
           const [d, mo] = [Number(dm[1]), Number(dm[2])]
           if (mo < 1 || mo > 12 || d < 1 || d > 31) return { code: 41 }
+          // day.month with no year is this year, or last year when that day is still ahead.
+          const at = (y: number) => {
+            const utc = Date.UTC(y, mo - 1, d) / 1000
+            return utc - tzOffset(utc, tz)
+          }
           const y = new Date(now * 1000).getUTCFullYear()
-          const local = Date.UTC(y, mo - 1, d) / 1000
-          return whole(local - tzOffset(local, tz), 0n)
+          const local = at(y)
+          return whole(local > now ? at(y - 1) : local, 0n)
         }
         const year = /^(\d{1,4})$/.exec(s)
         if (year) {

@@ -1,4 +1,7 @@
 import { expect, test } from 'bun:test'
+import { parseClusterConfig } from '../../src/cluster'
+import { runSql } from '../../src/engine/run'
+import { DateTime64Value } from '../../src/engine/values'
 import { json, query } from './http'
 
 // Clients branch on error codes. A function the real server has must never
@@ -85,6 +88,20 @@ test('highlightQuery marks a statement and returns nothing for a bare expression
     { headers: { 'X-ClickHouse-Version': '26.10' } }
   )
   expect(r.data).toEqual([{ h: '0:6=keyword 7:10=function 11:12=identifier 14:18=keyword 19:20=identifier', n: [] }])
+})
+
+test('toDateTime64 day.month is this year, or last year when that day is still ahead', () => {
+  // Recorded on 2026-09-23 this would stay in 2026; on 2027-01-01 the same text is still in the future.
+  const cluster = parseClusterConfig({ MOCK_CLICKHOUSE_VERSION: '26.10' }, '26.10')
+  const now = Date.UTC(2027, 0, 1, 6, 0, 0) / 1000
+  const ticks = (sql: string) => {
+    const v = runSql(sql, { cluster, instance: 0, now }).rows[0]?.[0]
+    if (!(v instanceof DateTime64Value)) throw new Error(`expected DateTime64, got ${typeof v}`)
+    return v.ticks
+  }
+  expect(ticks("SELECT toDateTime64('23.9', 3, 'UTC')")).toBe(BigInt(Date.UTC(2026, 8, 23)))
+  expect(ticks("SELECT toDateTime64('2.1', 3, 'UTC')")).toBe(BigInt(Date.UTC(2026, 0, 2)))
+  expect(ticks("SELECT toDateTime64('01.01', 3, 'UTC')")).toBe(BigInt(Date.UTC(2027, 0, 1)))
 })
 
 test('deltaSumTimestamp keeps arrival order and sorts only a merged state', async () => {
