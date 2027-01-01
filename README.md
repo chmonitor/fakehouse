@@ -325,7 +325,7 @@ finished `ok`.
 - **No union-level ORDER BY.** ClickHouse does not have one either. Without parentheses, `ORDER BY` binds
   to the last `SELECT` (and `LIMIT` does too). With parentheses, `(SELECT …) UNION ALL (SELECT …) ORDER BY x`
   is syntax error 62. `ORDER BY` on a query that reads a UNION subquery is applied.
-- **SQL suite: about 98.5% passes** (98.3-98.7% per version). What is left cannot be matched from the
+- **SQL suite: about 98.5% to 99.0% passes** (21038/21348, 21659/21916, 22057/22298, 22566/22800). What is left cannot be matched from the
   available information:
   - Random functions (`arrayShuffle`, `rand`, `uuid_v7`) were recorded from a single run.
   - Some system log tables are absent in the SQL-suite oracle (recorded on a cold server) but required by
