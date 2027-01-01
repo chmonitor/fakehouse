@@ -21,7 +21,7 @@ export type Expr =
   | { k: 'tuple'; items: Expr[]; alias?: string }
   | { k: 'subq'; q: Query; alias?: string; n?: number }
   | { k: 'param'; name: string; type: string; alias?: string }
-  | { k: 'cast'; e: Expr; type: string; op?: boolean; alias?: string; typeExpr?: Expr }
+  | { k: 'cast'; e: Expr; type: string; op?: boolean; alias?: string; typeExpr?: Expr; raw?: string }
   | { k: 'case'; base?: Expr; whens: [Expr, Expr][]; else?: Expr; alias?: string }
 
 export interface WindowSpec {
@@ -31,7 +31,7 @@ export interface WindowSpec {
   frame?: { unit: 'ROWS' | 'RANGE'; start: FrameBound; end: FrameBound }
 }
 
-export type FrameBound = { kind: 'unbounded' | 'current' } | { kind: 'preceding' | 'following'; n: number }
+export type FrameBound = { kind: 'unbounded' | 'current' } | { kind: 'preceding' | 'following'; n: number; raw?: string }
 
 export interface OrderItem {
   e: Expr

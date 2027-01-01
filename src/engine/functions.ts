@@ -139,6 +139,8 @@ export interface ScalarDef {
   lc?: boolean
   /** The result depends only on the argument types: with fixed-size types it is a constant. */
   constTypes?: boolean
+  /** Runs once over a whole block's argument columns and returns one value for every row. */
+  block?: (cols: unknown[][], a: Arg[], ret: CHType, env: Env) => unknown
   args?: [number, number]
 }
 

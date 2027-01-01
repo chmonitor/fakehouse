@@ -447,7 +447,7 @@ function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): 
   const right = resolveTable(j.table, s, ctes)
   // An outer join fills unmatched rows with defaults, so a joined column is not
   // constant even when the subquery that made it was.
-  const cols = [...left.cols, ...right.cols].map(({ konst, ...c }) => c)
+  const cols = [...left.cols, ...right.cols].map(({ konst, ...c }) => ({ ...c, constExpr: Boolean(konst) || c.constExpr }))
   if (j.kind === 'COMMA' || j.kind === 'CROSS') {
     return { cols, rows: left.rows.flatMap((l) => right.rows.map((r) => [...l, ...r])) }
   }
@@ -559,7 +559,9 @@ function doJoin(left: Relation, j: Join, s: Session, ctes: Map<string, Query>): 
       const lc = cols[a] as Col
       // The merged key stays addressable from both sides (b.* lists it as b.k).
       const quals = [...new Set([...lc.quals, ...(right.cols[b] as Col).quals])]
-      cols[a] = s.analyzer ? { ...lc, type: supertype([lc.type, (right.cols[b] as Col).type]) ?? lc.type, quals } : { ...lc, quals }
+      cols[a] = s.analyzer
+        ? { ...lc, type: supertype([lc.type, (right.cols[b] as Col).type]) ?? lc.type, quals, constExpr: lc.constExpr }
+        : { ...lc, quals, constExpr: lc.constExpr }
     }
     const drop = new Set(j.using.map((u) => left.cols.length + right.cols.findIndex((c) => c.name === u)))
     const keep = cols.map((_, i) => i).filter((i) => !drop.has(i))
@@ -728,7 +730,63 @@ function applyTransformer(f: Expr, item: Expr, col: Col): Expr {
   return { k: 'fn', name: 'identity', args: [item] }
 }
 
-function expandStar(e: Expr, cols: Col[]): Expr[] {
+function refQual(ref: TableRef | undefined): string | undefined {
+  if (!ref) return undefined
+  if (ref.k === 'subq') return ref.alias
+  return ref.alias ?? ref.name
+}
+
+/** Direct child expressions of a node, for the naming pre-passes. */
+function exprChildren(e: Expr): (Expr | undefined)[] {
+  switch (e.k) {
+    case 'fn':
+      return [...e.args, ...(e.params ?? [])]
+    case 'array':
+    case 'tuple':
+      return e.items
+    case 'cast':
+      return [e.e, e.typeExpr]
+    case 'case':
+      return [e.base, ...e.whens.flat(), e.else]
+    case 'lambda':
+      return [e.body]
+    case 'star':
+    case 'columns':
+      return e.apply ?? []
+    default:
+      return []
+  }
+}
+
+/** Whether an expression reads exactly this qualified column. */
+function mentions(e: Expr, target: string[]): boolean {
+  if (e.k === 'id' && e.parts.join('.') === target.join('.')) return true
+  return exprChildren(e).some((x) => x !== undefined && mentions(x, target))
+}
+
+/**
+ * The old planner replaces a qualified reference whose short name is a SELECT alias
+ * with the alias, then cannot find it: the alias only exists as its expression.
+ * A plain column alias still resolves, a qualifier that is itself an alias names the
+ * table, and an alias built from the same column is just a rename of it.
+ */
+function shadowedAlias(e: Expr, aliases: Map<string, Expr>, depth = 0, inAgg = false): string | null {
+  if (e.k === 'id' && depth > 0 && !inAgg && e.parts.length > 1) {
+    const field = e.parts[e.parts.length - 1] as string
+    const qual = e.parts.slice(0, -1).join('.')
+    const a = aliases.get(field)
+    if (a && a.k !== 'id' && !aliases.has(qual) && !mentions(a, e.parts)) return field
+  }
+  // Inside an aggregate argument the column wins over the alias.
+  const agg = e.k === 'fn' && !e.over && resolveAggregate(e.name) !== null
+  for (const x of exprChildren(e)) {
+    const r = x === undefined ? null : shadowedAlias(x, aliases, depth + 1, inAgg || agg)
+    if (r) return r
+  }
+  return null
+}
+
+function expandStar(e: Expr, cols: Col[], firstQual?: string, old?: boolean): Expr[] {
   const visible = cols.map((c, i) => ({ c, i })).filter(({ c }) => !c.hidden && !c.name.startsWith('__') && c.name !== '_table')
   // A name that occurs more than once is listed qualified, by its source.
   const counts = new Map<string, number>()
@@ -740,6 +798,9 @@ function expandStar(e: Expr, cols: Col[]): Expr[] {
   const aliasOf = (c: Col, i: number, qual?: string): string => {
     // A USING key merged from both sides is listed under the right table's qualifier in right.*.
     if (qual && c.quals.length > 1 && c.quals[0] !== qual) return `${qual}.${c.name}`
+    // The old planner prefixes a constant column of a later source; ordinary columns keep
+    // the short name unless their name repeats.
+    if (qual && old && (c.konst || c.constExpr) && qual !== firstQual) return `${qual}.${c.name}`
     const n = counts.get(c.name) ?? 0
     if (n < 2) return c.name
     // With exactly two columns of a name only the later one keeps its qualifier; more than two qualify all.
@@ -777,7 +838,7 @@ function expandStar(e: Expr, cols: Col[]): Expr[] {
   if (e.k === 'tuple' || e.k === 'array') {
     let changed = false
     const items = e.items.flatMap((a) => {
-      const r = expandStar(a, cols)
+      const r = expandStar(a, cols, firstQual, old)
       if (r.length !== 1 || r[0] !== a) changed = true
       return r
     })
@@ -790,7 +851,7 @@ function expandStar(e: Expr, cols: Col[]): Expr[] {
         changed = true
         return visible.map(({ c }) => ({ k: 'id', parts: [c.name] }) as Expr)
       }
-      const r = expandStar(a, cols)
+      const r = expandStar(a, cols, firstQual, old)
       if (r.length !== 1 || r[0] !== a) changed = true
       return r
     })
@@ -862,6 +923,7 @@ function computeWindows(slots: WindowSlot[], ctxs: Ctx[], s: Session): void {
       })
       const sorted = order.map((j) => idxs[j] as number)
       const sortedKeys = order.map((j) => rowKey(keys[j] as unknown[]))
+      const sortedValues = order.map((j) => keys[j] as unknown[])
       const argRows = sorted.map((i) => slot.args.map((a) => a.ev(ctxs[i] as Ctx)))
       const n = sorted.length
       const lname = slot.name.toLowerCase()
@@ -892,7 +954,7 @@ function computeWindows(slots: WindowSlot[], ctxs: Ctx[], s: Session): void {
           const r = n % k
           value = p < r * (q + 1) ? Math.floor(p / (q + 1)) + 1 : r + Math.floor((p - r * (q + 1)) / q) + 1
         } else {
-          const [lo, hi] = frameBounds(slot, p, n, sortedKeys)
+          const [lo, hi] = frameBounds(slot, p, n, sortedKeys, sortedValues)
           if (lname === 'laginframe' || lname === 'leadinframe') {
             const off = slot.args[1] ? toNumber((argRows[p] as unknown[])[1]) : 1
             const q = lname === 'laginframe' ? p - off : p + off
@@ -929,30 +991,68 @@ function computeWindows(slots: WindowSlot[], ctxs: Ctx[], s: Session): void {
   })
 }
 
-function frameBounds(slot: WindowSlot, p: number, n: number, keys: string[]): [number, number] {
+function frameBounds(slot: WindowSlot, p: number, n: number, keys: string[], values: unknown[][]): [number, number] {
   const f = slot.frame
+  const peerStart = (): number => {
+    let q = p
+    while (q > 0 && keys[q - 1] === keys[p]) q--
+    return q
+  }
+  const peerEnd = (): number => {
+    let q = p
+    while (q + 1 < n && keys[q + 1] === keys[p]) q++
+    return q
+  }
   if (!f) {
     if (!slot.order.length) return [0, n - 1]
-    let hi = p
-    while (hi + 1 < n && keys[hi + 1] === keys[p]) hi++
-    return [0, hi]
+    return [0, peerEnd()]
+  }
+  const desc = slot.order[0]?.desc ?? false
+  const cur = values[p]?.[0]
+  const curNull = cur === null || cur === undefined
+  // A numeric RANGE offset compares the single ORDER BY key with the current one.
+  const range = (off: number, kind: 'preceding' | 'following', isStart: boolean): number => {
+    // A NULL current key only matches its peers: arithmetic on NULL has no range.
+    if (curNull) return isStart ? peerStart() : peerEnd()
+    const x = toNumber(cur)
+    const thr = x + (kind === 'preceding' ? (desc ? off : -off) : desc ? -off : off)
+    // NaN compares false with everything; the server's search falls back to the start or before it.
+    if (Number.isNaN(thr)) return isStart ? 0 : -1
+    const at = (q: number): number | null => {
+      const v = values[q]?.[0]
+      return v === null || v === undefined ? null : toNumber(v)
+    }
+    // NULL keys sort at one end and never fall inside a numeric range.
+    let lo = 0
+    let hi = n - 1
+    while (lo < n && at(lo) === null) lo++
+    while (hi >= 0 && at(hi) === null) hi--
+    if (lo > hi) return isStart ? lo : hi
+    const first = (ok: (x: number) => boolean): number => {
+      let a = lo
+      let b = hi + 1
+      while (a < b) {
+        const m = (a + b) >> 1
+        if (ok(at(m) as number)) b = m
+        else a = m + 1
+      }
+      return a
+    }
+    if (isStart) return first(desc ? (x) => x <= thr : (x) => x >= thr)
+    return first(desc ? (x) => x < thr : (x) => x > thr) - 1
   }
   const bound = (b: NonNullable<WindowSlot['frame']>['start'], isStart: boolean): number => {
     switch (b.kind) {
       case 'unbounded':
         return isStart ? 0 : n - 1
       case 'current':
-        if (f.unit === 'RANGE') {
-          let q = p
-          if (isStart) while (q > 0 && keys[q - 1] === keys[p]) q--
-          else while (q + 1 < n && keys[q + 1] === keys[p]) q++
-          return q
-        }
-        return p
+        // RANGE includes the whole peer group; ROWS stops at the row.
+        if (f.unit !== 'RANGE') return p
+        return isStart ? peerStart() : peerEnd()
       case 'preceding':
-        return p - b.n
+        return f.unit === 'RANGE' ? range(b.n, 'preceding', isStart) : p - b.n
       case 'following':
-        return p + b.n
+        return f.unit === 'RANGE' ? range(b.n, 'following', isStart) : p + b.n
     }
   }
   return [Math.max(0, bound(f.start, true)), Math.min(n - 1, bound(f.end, false))]
@@ -1019,6 +1119,16 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   // The old planner inlines SELECT-list aliases in column names, but not WITH aliases.
   const selectAliases = new Map<string, Expr>()
   collectAliases(sel.columns, selectAliases)
+  const old = !s.analyzer
+  const firstQual = refQual(sel.from)
+  let lastRef = sel.from
+  let joinSources = sel.from ? 1 : 0
+  for (const j of sel.joins)
+    if (!('arrayJoin' in j)) {
+      lastRef = j.table
+      joinSources++
+    }
+  const lastQual = refQual(lastRef)
 
   let rel = sel.from ? resolveTable(sel.from, s, ctes, limitHint(sel)) : ONE
   for (const j of sel.joins) {
@@ -1108,7 +1218,16 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   }
 
   // untuple(x) expands a tuple into one tupleElement column per element, here or nested.
-  const selectItems = sel.columns.flatMap((e) => expandStar(e, rel.cols)).flatMap((e) => expandUntuple(e, base, s))
+  const selectItems = sel.columns.flatMap((e) => expandStar(e, rel.cols, firstQual, old)).flatMap((e) => expandUntuple(e, base, s))
+  if (old) {
+    // Only aliases of earlier SELECT items are in scope for this item's lookup.
+    const earlier = new Map<string, Expr>()
+    for (const e of selectItems) {
+      const f = shadowedAlias(e, earlier)
+      if (f) throw new CHError(47, `Unknown identifier: ${f}`)
+      if (e.alias) earlier.set(e.alias, e)
+    }
+  }
   const groupExprs = sel.groupBy === 'ALL' ? selectItems.filter((e) => !hasAggregate(e, base)) : sel.groupBy
   const grouped = Boolean(groupExprs) || [...selectItems, sel.having, ...(sel.orderBy ?? []).map((o) => o.e)].some((e) => e && hasAggregate(e, base))
 
@@ -1219,8 +1338,12 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
       // With three or more columns of one name every one of them is qualified (t1.dummy, t2.dummy, t3.dummy).
       const own = rel.cols.findIndex((c) => c.name === field && c.quals.includes(qual))
       const sameName = rel.cols.filter((c) => c.name === field).length
-      const clash = sameName > 2 || (s.analyzer && own > rel.cols.findIndex((c) => c.name === field))
-      if (!clash && rel.cols.some((c) => c.quals.includes(qual))) return field
+      const first = rel.cols.findIndex((c) => c.name === field)
+      // A later source of a two-source join keeps its qualifier; with three or more sources
+      // every qualified reference does. The old planner only strips it for the first source.
+      const clash = sameName > 2 || own > first || (!s.analyzer && joinSources >= 3)
+      // A clashing bare reference keeps the qualifier as written (never the old planner's `--`).
+      if (rel.cols.some((c) => c.quals.includes(qual))) return clash ? e.parts.join('.') : field
     }
     // A qualified column in an expression is named short unless its qualifier is needed:
     // all three of a.test/b.test/c.test keep theirs, the left one of two keeps none.
@@ -1237,7 +1360,23 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
       const count = named.length + (aliasFirst ? 1 : 0)
       return count > 2 || (s.analyzer && own > first) ? null : field
     }
-    return s.analyzer ? exprName(e, aliases, display) : exprNameInlined(e, selectAliases)
+    // The old planner names a nested reference by its short name, except for a repeated name
+    // inside a multi-join: all but the last source print as `--source.name`.
+    const displayOld = (parts: string[]): string | null => {
+      if (parts.length < 2) return null
+      const field = parts[parts.length - 1] as string
+      const qual = parts.slice(0, -1).join('.')
+      const named = rel.cols.map((c, i) => [c, i] as const).filter(([c]) => c.name === field)
+      const own = named.find(([c]) => c.quals.includes(qual))?.[1]
+      if (own === undefined) return null
+      if (named.length <= 1) return field
+      if (joinSources >= 3) {
+        const isLast = lastQual !== undefined && (rel.cols[own] as Col).quals.includes(lastQual)
+        return isLast ? field : `--${qual}.${field}`
+      }
+      return own === (named[0] as readonly [Col, number])[1] ? field : null
+    }
+    return s.analyzer ? exprName(e, aliases, display) : exprNameInlined(e, selectAliases, displayOld)
   }
   // Compile before naming: a constant if() that folds to one branch is named after it.
   const outputs = selectItems.map((e) => {
@@ -1287,8 +1426,13 @@ export function executeSelect(sel: Select, outerSession: Session, outer: Map<str
   if (final.slots.length) computeWindows(final.slots, ctxs, s)
   if (qualify) ctxs = ctxs.filter((c) => truthy(qualify.ev(c)))
 
-  let out = ctxs.map((c) => ({
-    vals: outputs.map((o) => o.c.ev(c)),
+  // Block-wide expressions (blockSerializedSize) are evaluated once over all rows.
+  const columns = outputs.map((o) => (o.c.evBlock ? o.c.evBlock(ctxs) : null))
+  let out = ctxs.map((c, i) => ({
+    vals: outputs.map((o, j) => {
+      const col = columns[j]
+      return col ? col[i] : o.c.ev(c)
+    }),
     keys: orderSpec.map((x) => (x.c ? x.c.ev(c) : undefined)),
     ctx: c,
   }))

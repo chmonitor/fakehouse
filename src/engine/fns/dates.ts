@@ -1113,7 +1113,11 @@ for (const [unit, k] of [
     },
     run: (v, a) => {
       const p = dt64Precision((a[0] as Arg).type)
-      return p > k ? Math.floor(Math.round(toNumber(v[0]) * 10 ** p) / 10 ** (p - k)) / 10 ** k : toNumber(v[0])
+      const x = v[0]
+      const ticks = x instanceof DateTime64Value ? x.ticks : BigInt(Math.round(toNumber(x) * 10 ** p))
+      // Widening is exact in ticks: the seconds double cannot hold nanoseconds.
+      if (p < k) return new DateTime64Value(ticks * 10n ** BigInt(k - p), k)
+      return p > k ? Math.floor(Math.round(toNumber(x) * 10 ** p) / 10 ** (p - k)) / 10 ** k : toNumber(x)
     },
   }
 }

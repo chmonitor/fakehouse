@@ -137,10 +137,10 @@ export function exprName(e: Expr, aliases: Map<string, Expr> = new Map(), displa
 }
 
 /** The old planner names a column by the expression with its aliases inlined. */
-export function exprNameInlined(e: Expr, aliases: Map<string, Expr>): string {
+export function exprNameInlined(e: Expr, aliases: Map<string, Expr>, display: (parts: string[]) => string | null = () => null): string {
   secretMasks = new Map()
   secretMaskSeq = 0
-  displayId = () => null
+  displayId = display
   nameAliases = new Map()
   const seen = new Set<string>()
   const shadow = new Set<string>()
@@ -374,6 +374,8 @@ function castName(e: Expr & { k: 'cast' }, sub: (e: Expr) => string, _old: boole
           e.e.k === 'lit' && typeof e.e.v === 'number' && e.e.raw !== undefined && /[.eE]/.test(e.e.raw)
           ? e.e.raw
           : sub(e.e)
+  // A tuple operand of `::` keeps the exact source text it was written with.
+  if (e.e.k === 'tuple' && e.raw !== undefined) inner = e.raw
   // From 26.x a wide-integer CAST quotes its literal too (a negative one stays an expression, unquoted).
   const wide =
     wideCastQuoted &&
@@ -419,8 +421,8 @@ function windowName(w: NonNullable<(Expr & { k: 'fn' })['over']>): string {
     const bound = (b: NonNullable<typeof w.frame>['start'], start: boolean): string => {
       if (b.kind === 'unbounded') return `UNBOUNDED ${start ? 'PRECEDING' : 'FOLLOWING'}`
       if (b.kind === 'current') return 'CURRENT ROW'
-      const off = b as { kind: 'preceding' | 'following'; n: number }
-      return `${lit(off.n)} ${off.kind === 'preceding' ? 'PRECEDING' : 'FOLLOWING'}`
+      const off = b as { kind: 'preceding' | 'following'; n: number; raw?: string }
+      return `${lit(off.n, off.raw)} ${off.kind === 'preceding' ? 'PRECEDING' : 'FOLLOWING'}`
     }
     parts.push(`${w.frame.unit} BETWEEN ${bound(w.frame.start, true)} AND ${bound(w.frame.end, false)}`)
   }

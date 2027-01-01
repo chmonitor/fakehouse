@@ -37,6 +37,7 @@ import {
   isNothing,
   isNumber,
   isStringType,
+  isTimeLike,
   isTuple,
   isUnsigned,
   literalIntType,
@@ -110,6 +111,8 @@ export interface Col {
   hidden?: boolean
   /** A constant column keeps its value: reading it gives a constant expression. */
   konst?: { value: unknown }
+  /** Was a constant before a join dropped the value: the old planner still names it like one. */
+  constExpr?: boolean
 }
 
 export interface Relation {
@@ -139,6 +142,8 @@ export interface Ctx {
 export interface Compiled {
   type: CHType
   ev: (c: Ctx) => unknown
+  /** Evaluates a whole block at once (blockSerializedSize sees every row); falls back to ev elsewhere. */
+  evBlock?: (cs: Ctx[]) => unknown[]
   konst?: boolean
 }
 
@@ -879,6 +884,22 @@ function compileScalar(name: string, args: Compiled[], sc: Scope, call?: string)
     return run(vals, plain, ret, (perInstance && rowEnv(c)) || env)
   }
   if (perInstance) return { type: ret, ev }
+  // A block-wide function sees every row of the block; expressions around it keep that shape.
+  if (def.block || args.some((a) => a.evBlock)) {
+    const evBlock = (cs: Ctx[]): unknown[] => {
+      const cols = args.map((a) => (a.evBlock ? a.evBlock(cs) : cs.map((c) => a.ev(c))))
+      if (def.block) {
+        const v = guarded(name, args.length, () => (def.block as NonNullable<typeof def.block>)(cols, plain, ret, env))
+        return cs.map(() => v)
+      }
+      return cs.map((c, i) => {
+        const vals = cols.map((col) => col[i])
+        if (!skip && vals.some((v) => v === null)) return null
+        return run(vals, plain, ret, (perInstance && rowEnv(c)) || env)
+      })
+    }
+    return { type: ret, ev, evBlock }
+  }
   // A function whose result depends only on types (byteSize over fixed-size values)
   // returns a constant column even when its arguments are not constant.
   if (!def.stateful && def.constTypes && plain.every((a) => fixedSizeType(a.type)))
@@ -1377,6 +1398,13 @@ function compileWindow(e: Expr & { k: 'fn' }, sc: Scope): Compiled {
   // 23.x has no RANGE offsets over a Nullable ORDER BY key.
   if (f?.unit === 'RANGE' && [f.start, f.end].some((b) => 'n' in b) && slot.order.some((o) => hasNullable(o.c.type)) && !meetsMinVersion(sc.s.version, 24))
     throw new CHError(48, 'The RANGE OFFSET frame for a Nullable ORDER BY column is not implemented')
+  // A RANGE offset compares one numeric ORDER BY key; strings and several keys are rejected.
+  if (f?.unit === 'RANGE' && [f.start, f.end].some((b) => 'n' in b)) {
+    if (slot.order.length !== 1) throw new CHError(36, `The RANGE OFFSET window frame requires exactly one ORDER BY column, ${slot.order.length} given`)
+    const ot = bare((slot.order[0] as WindowSlot['order'][number]).c.type)
+    if (!(isInt(ot) || isFloat(ot) || isDecimal(ot) || isTimeLike(ot)))
+      throw new CHError(48, `The RANGE OFFSET frame for ${typeToString(ot)} ORDER BY column is not implemented`)
+  }
   const id = sc.slots.length
   sc.slots.push(slot)
   return { type: ret, ev: (c) => c.win?.[id] }

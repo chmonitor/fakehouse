@@ -87,6 +87,19 @@ test('highlightQuery marks a statement and returns nothing for a bare expression
   expect(r.data).toEqual([{ h: '0:6=keyword 7:10=function 11:12=identifier 14:18=keyword 19:20=identifier', n: [] }])
 })
 
+test('deltaSumTimestamp keeps arrival order and sorts only a merged state', async () => {
+  // Positive deltas follow the rows as they arrive. Sorting by the timestamp would
+  // make this 3; a merge of the same rows, ordered by time, is a different sum.
+  const plain = await json(
+    'SELECT deltaSumTimestamp(x, t) AS d FROM (SELECT toUInt32(x) AS x, toUInt32(t) AS t FROM (SELECT [3, 1, 4, 2, 5] AS xs, [10, 30, 20, 40, 15] AS ts) ARRAY JOIN xs AS x, ts AS t)'
+  )
+  const merged = await json(
+    'SELECT deltaSumTimestampMerge(state) AS d FROM (SELECT deltaSumTimestampState(value, timestamp) AS state FROM (SELECT toDate(number) AS timestamp, [4, 5, 5, 5][number - 4] AS value FROM numbers(5, 4)) UNION ALL SELECT deltaSumTimestampState(value, timestamp) AS state FROM (SELECT toDate(number) AS timestamp, [0, 4, 8, 3][number] AS value FROM numbers(1, 4)))'
+  )
+  expect(plain.data).toEqual([{ d: 6 }])
+  expect(merged.data).toEqual([{ d: 10 }])
+})
+
 test('contingency counts empty cells from 26.1 and keeps the old n² divisor before', async () => {
   const sql = 'SELECT contingency(number, number % 3) AS c FROM numbers(10)'
   const before = await json(sql, { headers: { 'X-ClickHouse-Version': '25.8' } })

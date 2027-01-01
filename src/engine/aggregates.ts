@@ -1142,11 +1142,8 @@ export const AGGREGATES: Record<string, AggDef> = {
       }
       return bare(args[0] as CHType)
     },
-    run: (rows) =>
-      rows
-        .map((r, i) => [r, i] as const)
-        .sort((p, q) => compareValues(p[0][1], q[0][1]) || p[1] - q[1])
-        .reduce((s, [r], i, all) => s + Math.max(0, i ? toNumber(r[0]) - toNumber((all[i - 1] as readonly [unknown[], number])[0][0]) : 0), 0),
+    // Plain aggregation is deltaSum in row order; the timestamp only orders merged states.
+    run: (rows) => rows.reduce((s, r, i) => s + Math.max(0, i ? toNumber(r[0]) - toNumber((rows[i - 1] as unknown[])[0]) : 0), 0),
   },
   groupArrayMovingSum: moving(false),
   groupArrayMovingAvg: moving(true),
@@ -4606,7 +4603,7 @@ export interface ResolvedAgg {
 }
 
 function baseAgg(name: string): AggDef | undefined {
-  if (AGGREGATES[name]) return AGGREGATES[name]
+  if (Object.hasOwn(AGGREGATES, name)) return AGGREGATES[name]
   const lower = name.toLowerCase()
   if (CI_AGG.has(lower)) return AGGREGATES[lower]
   return undefined
@@ -4617,7 +4614,10 @@ export function resolveAggregate(name: string): ResolvedAgg | null {
   const combos: string[] = []
   let rest = name
   for (let guard = 0; guard < 6; guard++) {
-    const alias = ALIASES[rest] ?? ALIASES[rest.toLowerCase()] ?? (rest.toLowerCase() === 'countdistinct' ? 'uniqExact' : undefined)
+    const alias =
+      (Object.hasOwn(ALIASES, rest) ? ALIASES[rest] : undefined) ??
+      (Object.hasOwn(ALIASES, rest.toLowerCase()) ? ALIASES[rest.toLowerCase()] : undefined) ??
+      (rest.toLowerCase() === 'countdistinct' ? 'uniqExact' : undefined)
     const def = baseAgg(alias ?? rest)
     if (def) {
       const ordered = combos.reverse()
@@ -4806,6 +4806,19 @@ function serializeBaseText(base: string, rows: unknown[][], params: unknown[], a
     return byteText(out)
   }
   return ''
+}
+
+/**
+ * Rows of every merged state. deltaSumTimestamp sorts them by timestamp here:
+ * a plain aggregation stays in row order, and only a merge reorders.
+ */
+function mergedRows(base: string, rows: unknown[][]): unknown[][] {
+  const flat = rows.flatMap((row) => stateRows(row[0]))
+  if (base !== 'deltaSumTimestamp') return flat
+  return flat
+    .map((r, i) => [r, i] as const)
+    .sort((p, q) => compareValues((p[0] as unknown[])[1], (q[0] as unknown[])[1]) || p[1] - q[1])
+    .map(([r]) => r as unknown[])
 }
 
 /** The rows of a state; anything else (a state cast from bytes) is unreadable to fakehouse. */
@@ -5201,14 +5214,7 @@ export function runAggregate(r: ResolvedAgg, rows: unknown[][], params: unknown[
           env
         )
       }
-      return runAggregate(
-        st.r,
-        rows.flatMap((row) => stateRows(row[0])),
-        st.params,
-        st.args,
-        ret,
-        env
-      )
+      return runAggregate(st.r, mergedRows(st.r.base, rows), st.params, st.args, ret, env)
     }
     default:
       return next(rows)

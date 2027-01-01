@@ -329,9 +329,14 @@ export class Parser {
 
   private selectList(): Expr[] {
     const out: Expr[] = []
-    do {
+    for (;;) {
       out.push(this.aliased(this.expr()))
-    } while (this.acceptOp(',') && (!this.atLeast(24, 8) || !this.atListEnd()))
+      if (!this.acceptOp(',')) break
+      if (!this.atListEnd()) continue
+      // A trailing comma is accepted from 24.8; before it the parser wants another expression.
+      if (!this.atLeast(24, 8)) throw new CHError(62, 'Syntax error: expected expression after comma')
+      break
+    }
     return out
   }
 
@@ -500,10 +505,11 @@ export class Parser {
           return { kind: 'unbounded' }
         }
         if (this.acceptKw('CURRENT', 'ROW')) return { kind: 'current' }
-        const n = Number((this.expr() as { v: number }).v)
-        if (this.acceptKw('PRECEDING')) return { kind: 'preceding', n }
+        const x = this.expr() as { v?: number; raw?: string }
+        const n = Number(x.v)
+        if (this.acceptKw('PRECEDING')) return { kind: 'preceding', n, raw: x.raw }
         this.expectKw('FOLLOWING')
-        return { kind: 'following', n }
+        return { kind: 'following', n, raw: x.raw }
       }
       if (this.acceptKw('BETWEEN')) {
         const startB = bound()
@@ -765,6 +771,8 @@ export class Parser {
   }
 
   private postfix(): Expr {
+    // Where the operand started, for the raw text a `::` cast of a literal keeps in its name.
+    const start = this.cur.pos
     let e = this.primary()
     for (;;) {
       if (this.isOp('[')) {
@@ -780,8 +788,9 @@ export class Parser {
         // The same raw-text cast keeps a literal wider than 64 bits exact: CAST('314...872', 'UInt128').
         if (e.k === 'lit' && typeof e.v === 'bigint' && (e.v > 18446744073709551615n || e.v < -9223372036854775808n))
           e = { k: 'lit', v: e.raw ?? String(e.v), raw: e.raw }
+        const opPos = this.cur.pos
         this.i++
-        e = { k: 'cast', e, type: this.typeText(), op: true }
+        e = { k: 'cast', e, type: this.typeText(), op: true, raw: this.sql.slice(start, opPos).trim() }
       } else if (this.isOp('.') && this.peek().kind === 'number') {
         this.i++
         const n = Number(this.cur.value)
