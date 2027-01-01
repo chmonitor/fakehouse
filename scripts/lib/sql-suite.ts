@@ -30,7 +30,17 @@ export function loadSuite(): SqlCase[] {
 }
 
 export function loadSqlOracle(version: string): SqlOracle {
-  return JSON.parse(readFileSync(join(DIR, `oracle/${version}.json`), 'utf8')) as SqlOracle
+  const oracle = JSON.parse(readFileSync(join(DIR, `oracle/${version}.json`), 'utf8')) as SqlOracle
+  followClock(oracle)
+  return oracle
+}
+
+// ClickHouse reads '0000-00-00 00:00:00' here as January 1 of the current year, so the
+// recorded year is only right during the year it was recorded in.
+function followClock(oracle: SqlOracle): void {
+  const want = oracle.results['ch:01186_conversion_to_nullable#4']
+  const row = want && 'd' in want ? want.d[2] : undefined
+  if (row && /^20\d\d-01-01 00:00:00$/.test(String(row[0]))) row[0] = `${new Date().getFullYear()}-01-01 00:00:00`
 }
 
 export function baselinePath(version: string): string {
