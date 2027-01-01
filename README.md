@@ -114,7 +114,9 @@ print(query("SELECT hostName() AS host, uptime() AS up FORMAT JSONEachRow", inst
 
 Binary formats (Native, RowBinary, RowBinaryWithNames, RowBinaryWithNamesAndTypes) are byte-exact, so drivers
 such as Python's `clickhouse-connect` work. With `enable_http_compression=1` the Worker answers in gzip or
-deflate; if the client offers neither (zstd, lz4, br only) the response stays uncompressed.
+deflate; if the client offers neither (zstd, lz4, br only) the response stays uncompressed. `compress=1`
+(what clickhouse-go sends for LZ4 and ZSTD) frames the body as ClickHouse blocks. The method byte is NONE:
+the client accepts it, and the checksum is ClickHouse's CityHash128.
 
 ### chmonitor
 
@@ -164,8 +166,9 @@ and fan-out fails with error 279 unless the query sets `skip_unavailable_shards=
 - **HTTP interface.** GET and POST, the query in `?query=`, the body or both, `/ping`, `/replicas_status`,
   `default_format`, the `FORMAT` clause, the `X-ClickHouse-Format` header, `database`, `param_*` query
   parameters (a missing one is error 456), settings checked against the version's settings list (an unknown
-  one is error 115), CORS, and the `X-ClickHouse-*` response headers (format, timezone, display name, query
-  id, summary, exception code). Error bodies and HTTP statuses follow each version.
+  one is error 115), CORS, gzip/deflate (`enable_http_compression=1`), ClickHouse block framing
+  (`compress=1`, method NONE), and the `X-ClickHouse-*` response headers (format, timezone, display name,
+  query id, summary, exception code). Error bodies and HTTP statuses follow each version.
 - **SQL engine.** A real parser and executor, not canned answers: joins, subqueries, CTEs, UNION, GROUP BY,
   window functions, ARRAY JOIN, WITH FILL, LIMIT BY, about 400 functions, and the analyzer's type rules
   (LowCardinality, Nullable, exact 64-bit integers).
@@ -312,14 +315,16 @@ finished `ok`.
   shape-only.
 - **Other binary formats** (Parquet, Arrow, ORC, Avro and so on) return error 1 "fakehouse does not implement
   the binary format".
-- **ClickHouse block compression** (`compress=1`, which clickhouse-go uses for LZ4/ZSTD) is not implemented; the body is
-  sent uncompressed and such clients fail. Use gzip (`enable_http_compression=1`) or no compression.
+- **LZ4 and ZSTD codecs.** `compress=1` is framed, but every block is method NONE (the payload is not
+  compressed). clickhouse-go accepts that. A client that rejects NONE, or that sends `decompress=1` on the
+  request body, is not served.
 - **Syntax errors** end after the failing token. The "Expected one of: …" list and 26.x's "Maybe you meant" hint
   are not reproduced.
 - **A down instance** answers 502 with a text body. A real stopped server refuses the TCP connection, which a
   Worker cannot do.
-- **Union-level ORDER BY and LIMIT** (`(SELECT …) UNION ALL (SELECT …) ORDER BY x`) are not applied. The corpus
-  does not use them.
+- **No union-level ORDER BY.** ClickHouse does not have one either. Without parentheses, `ORDER BY` binds
+  to the last `SELECT` (and `LIMIT` does too). With parentheses, `(SELECT …) UNION ALL (SELECT …) ORDER BY x`
+  is syntax error 62. `ORDER BY` on a query that reads a UNION subquery is applied.
 - **SQL suite: about 98.5% passes** (98.3-98.7% per version). What is left cannot be matched from the
   available information:
   - Random functions (`arrayShuffle`, `rand`, `uuid_v7`) were recorded from a single run.

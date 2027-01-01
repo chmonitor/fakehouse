@@ -1,5 +1,5 @@
 // Drives fakehouse with clickhouse-go over HTTP. Read-only, so it is safe against the live deployment.
-// Block compression (LZ4/ZSTD) is a documented known gap, so only none and gzip are used.
+// compress=1 is framed as NONE blocks, which this client accepts for both LZ4 and ZSTD.
 package e2e
 
 import (
@@ -142,6 +142,27 @@ func TestClusterTopology(t *testing.T) {
 	}
 	if leaders != 1 || total != 3 {
 		t.Fatalf("zookeeper leaders=%d total=%d", leaders, total)
+	}
+}
+
+func TestBlockCompression(t *testing.T) {
+	cases := []struct {
+		name   string
+		method clickhouse.CompressionMethod
+	}{
+		{"lz4", clickhouse.CompressionLZ4},
+		{"zstd", clickhouse.CompressionZSTD},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := open(t, func(o *clickhouse.Options) {
+				o.Compression = &clickhouse.Compression{Method: tc.method}
+			})
+			var n uint64
+			if err := conn.QueryRowContext(ctx(t), "SELECT count() FROM numbers(1000)").Scan(&n); err != nil || n != 1000 {
+				t.Fatalf("%s n=%d err=%v", tc.name, n, err)
+			}
+		})
 	}
 }
 

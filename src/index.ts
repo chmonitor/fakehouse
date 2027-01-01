@@ -6,6 +6,7 @@
  */
 
 import { addressedInstance, type ClusterConfig, instanceInfo, parseClusterConfig } from './cluster'
+import { clickhouseBlocks } from './compress'
 import { profileFor, type SchemaProfile, SUPPORTED_VERSIONS } from './data/schema'
 import { unknownSetting } from './engine/messages'
 import { isWrite, runSql } from './engine/run'
@@ -137,11 +138,22 @@ export async function handle(req: Request, env: Env): Promise<Response> {
   const tz = settings.session_timezone || 'UTC'
   const headers = baseHeaders(inst.version, inst.hostName, tz, queryId)
   cors(headers, settings)
+  // clickhouse-go sets compress=1 for LZ4 and ZSTD. The block method may be NONE; the client reads it.
+  const blockCompress = ['1', 'true', 'yes'].includes(url.searchParams.get('compress') ?? '')
+
+  const finish = (status: number, body: string | Uint8Array | null): Response => {
+    if (blockCompress && body !== null && body.length > 0) {
+      const raw = typeof body === 'string' ? new TextEncoder().encode(body) : body
+      return new Response(clickhouseBlocks(raw), { status, headers })
+    }
+    if (status === 200) return encoded(body, compression(settings, req.headers), headers)
+    return new Response(body, { status, headers })
+  }
 
   const fail = (e: CHError) => {
     headers.set('X-ClickHouse-Exception-Code', String(e.code))
     headers.set('Content-Type', 'text/plain; charset=UTF-8')
-    return new Response(e.body(inst.version, profile.errorNames), { status: httpStatusFor(e.code), headers })
+    return finish(httpStatusFor(e.code), e.body(inst.version, profile.errorNames))
   }
 
   if (instance === null) return fail(new CHError(36, `fakehouse has ${cfg.instances} instances; address them as /i/0 .. /i/${cfg.instances - 1}`))
@@ -168,7 +180,7 @@ export async function handle(req: Request, env: Env): Promise<Response> {
     const write = isWrite(sql)
     if (write === 'insert' && req.method === 'POST') {
       headers.set('X-ClickHouse-Summary', summary(0, 0, 0, Date.now() - started))
-      return new Response('', { status: 200, headers })
+      return finish(200, '')
     }
     if (write) {
       throw new CHError(164, `${user}: Cannot execute query in readonly mode. fakehouse is a read-only demo server`)
@@ -211,7 +223,7 @@ export async function handle(req: Request, env: Env): Promise<Response> {
     // ClickHouse echoes the format name as written (TSV stays TSV), with its canonical case.
     headers.set('X-ClickHouse-Format', canonicalCase(formatName, resolved))
     headers.set('X-ClickHouse-Summary', summary(result.rows.length, bytesRead, result.rows.length, Date.now() - started))
-    return encoded(req.method === 'HEAD' ? null : out.body, compression(settings, req.headers), headers)
+    return finish(200, req.method === 'HEAD' ? null : out.body)
   } catch (e) {
     if (e instanceof CHError) return fail(e)
     console.error(e)
