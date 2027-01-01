@@ -73,7 +73,8 @@ import { join } from 'node:path'
 // then to 414 KiB for the bitmap functions (roaring containers and their portable serialization).
 // Raised to 418 KiB for the AES family: the block cipher (128/192/256), the ECB/CBC/CFB/OFB/CTR/GCM
 // modes with their padding and tag, and the MySQL key folding.
-const SCRIPT_GZIP_KIB = 418
+// Raised to 421 KiB for compress=1: ClickHouse's CityHash128 and the NONE block frame.
+const SCRIPT_GZIP_KIB = 421
 // Raised from 360 and then 420 KiB (owner, 2026-12-11) to work toward the whole SQL suite.
 // Raised to 715 KiB for the surrogateescape strings, alias-aware CAST parsing, window state and tuple functions.
 // Raised to 794 KiB for H3, Bool/DateTime64 rules and the special-function argument grammars.
@@ -150,7 +151,8 @@ const SCRIPT_GZIP_KIB = 418
 // and typographic quotes.
 // Raised to 1560 KiB for the AES family (src/engine/fns/crypto.ts) and the SQL-suite fidelity fixes
 // (LowCardinality propagation and column dumps, join column qualifiers, numeric/DateTime64 supertypes).
-const SOURCE_KIB = 1560
+// Raised to 1573 KiB for compress=1 (src/compress.ts): ClickHouse's CityHash128 and the NONE block frame.
+const SOURCE_KIB = 1573
 
 const root = join(import.meta.dir, '..')
 const out = mkdtempSync(join(tmpdir(), 'fakehouse-size-'))
